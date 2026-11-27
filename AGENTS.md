@@ -17,6 +17,8 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 5. **Artifacts in English.** Code, comments, docs, commit messages, and UI strings are English by default.
 6. **Commit the locks.** `uv.lock` and `.terraform.lock.hcl` are committed. Do not commit `.env`, raw data, or local state.
 7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
+8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value.
+9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type.
 
 ## Git workflow
 
@@ -29,6 +31,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 ## Environment & tooling
 
 - **Python**: managed with **uv** (Python 3.12). Use `uv add`, `uv sync --frozen`, `uv run`. Never `pip install` into the project.
+- **Pre-commit hooks**: run `uv run pre-commit install` once after cloning. Hooks live in `.git/hooks` and are not cloned or committed, so every fresh clone must install them.
 - **Fabric CLI**: `fab` from `ms-fabric-cli`, pinned as a dev dependency; run with `uv run fab`. Zero-install fallback: `uvx --from ms-fabric-cli fab` (note: `uvx fab` resolves to the wrong package). It is also pre-installed in Fabric notebooks.
 - **Deployment library**: `fabric-cicd` is a project dependency, imported by the deploy scripts.
 - **Control-plane IaC**: Terraform or `az`/Bicep (decision pending). Capacity and workspace are ARM/Fabric resources.

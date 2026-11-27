@@ -8,6 +8,7 @@ experiments and models — is created from code, not from the portal.
 
 ```powershell
 uv sync --frozen
+uv run pre-commit install
 uv run fab auth login
 uv run fab ls
 ```
