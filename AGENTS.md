@@ -19,6 +19,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
 8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value.
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type.
+10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
 
 ## Git workflow
 
