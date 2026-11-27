@@ -1,0 +1,103 @@
+# AGENTS.md
+
+> Project conventions and hard rules for AI coding agents working in this repository.
+
+## What this repository is
+
+A proof of concept for an **end-to-end supervised machine learning system on Microsoft Fabric**. It must be reproducible and **anti-clickops**: every resource, item, and deployment step is driven from code and the CLI, not from the Fabric portal.
+
+**The target platform is Microsoft Fabric. There is no alternative.** The Azure subscription is used only to obtain a Fabric capacity (an F-SKU) and a tenant identity; all data, notebooks, pipelines, and ML artifacts live in Fabric.
+
+## Non-negotiable rules
+
+1. **Anti-clickops.** Provisioning, deployment, and job execution go through `fab`, the Fabric REST APIs, `fabric-cicd`, and `az`/Terraform. No step may require a portal click.
+2. **Idempotent.** Running a bootstrap/deploy command twice must not break anything. Prefer create-or-update semantics.
+3. **Separate `destroy` from `deploy`.** Deleting a workspace deletes its data. Destroy is explicit and guarded.
+4. **No secrets in the repo.** Use environment variables, a local `.env` (gitignored), or a secret store. Never commit tokens, SPN secrets, or connection strings.
+5. **Artifacts in English.** Code, comments, docs, commit messages, and UI strings are English by default.
+6. **Commit the locks.** `uv.lock` and `.terraform.lock.hcl` are committed. Do not commit `.env`, raw data, or local state.
+7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
+
+## Git workflow
+
+- `main` is protected; changes arrive only through pull requests.
+- Branch from `main` with a descriptive name (`feat/...`, `fix/...`, `docs/...`).
+- Keep PRs small and reviewable; ship tests and docs alongside the code.
+- Use Conventional Commit messages.
+- Enforcement: enable branch protection on the remote (required reviews and checks). A rule in this file is a convention; branch protection is the guard.
+
+## Environment & tooling
+
+- **Python**: managed with **uv** (Python 3.12). Use `uv add`, `uv sync --frozen`, `uv run`. Never `pip install` into the project.
+- **Fabric CLI**: `fab` from `ms-fabric-cli`, pinned as a dev dependency; run with `uv run fab`. Zero-install fallback: `uvx --from ms-fabric-cli fab` (note: `uvx fab` resolves to the wrong package). It is also pre-installed in Fabric notebooks.
+- **Deployment library**: `fabric-cicd` is a project dependency, imported by the deploy scripts.
+- **Control-plane IaC**: Terraform or `az`/Bicep (decision pending). Capacity and workspace are ARM/Fabric resources.
+
+## Architecture: three planes, two environments
+
+### Three planes
+
+1. **Control plane** — capacity, workspace, workspace identity, service principal, RBAC, tenant settings, connections. Changes rarely. IaC + `az`.
+2. **Item plane** — notebooks, lakehouses, pipelines, environments, ML experiments/models. Changes every iteration. Git + `fabric-cicd` (`fab deploy`).
+3. **Data plane** — OneLake files, tables, shortcuts. Managed by Spark and pipelines, not by Git.
+
+### Two environments (do not conflate)
+
+- **Local/CI environment** (uv): lint, tests, and the deploy scripts.
+- **Fabric notebook runtime**: governed by the **Environment item** (published libraries), not by uv. `uv` does not travel to Fabric.
+
+Reproducibility requires both to be declared. A perfect local lockfile with an unpinned Fabric runtime is clickops in disguise.
+
+## Fabric constraints that bite
+
+- `fabric-cicd` deploys **definitions, not data**. A deployed lakehouse is empty; loading it is a pipeline/notebook job.
+- **Environments with libraries** can take 20+ minutes to publish, and `find_replace` is not applied to them.
+- **Shortcuts** need the `enable_shortcut_publish` feature flag; **dataflows** need an initial publish/refresh.
+- **Connections** are not source-controlled; create or parameterize them explicitly.
+- **Trial capacity**: 60 days, 64 CU, requires a work/school account and the tenant's trial setting enabled.
+- **F-SKU cost** is billed hourly; suspend the capacity when idle.
+
+## Repository layout (proposed, not final)
+
+```text
+infra/        # control plane (Terraform or Bicep) + thin az scripts
+fabric/       # Fabric item definitions in Git format: <Item>.<Type>/
+src/<pkg>/    # importable Python package: ingest, transform, train, score
+scripts/      # deploy / status / destroy wrappers
+conf/         # parameter.yml, deployment-config.yaml
+tests/        # pytest
+docs/
+justfile      # single entrypoint: bootstrap / deploy / run / status / destroy
+```
+
+## Commands (planned, not yet implemented)
+
+```bash
+uv sync --frozen
+uv run ruff check .
+uv run pytest
+uv run fab auth login                           # user; SPN for CI
+uv run fab ls
+uv run fab deploy --config conf/deployment-config.yaml
+just bootstrap|deploy|status|destroy
+```
+
+## Security
+
+- Least privilege for the service principal.
+- Secrets via environment/secret store, never in Git.
+- Treat Fabric item definitions as code: review the diff before deploying.
+
+## Open decisions
+
+- Supervised task: classification vs regression; dataset and target — **deferred by the user**.
+- Control-plane IaC: Terraform vs Bicep/`az`.
+- Git-integration-first vs `fabric-cicd` build-environment deploy.
+- Capacity region and SKU.
+
+## References
+
+- Fabric CLI: https://microsoft.github.io/fabric-cli/
+- fabric-cicd: https://microsoft.github.io/fabric-cicd/
+- Fabric trial: https://learn.microsoft.com/fabric/fundamentals/fabric-trial
+- End-to-end automation (two planes): https://learn.microsoft.com/fabric/cicd/tutorial-end-to-end-automation
