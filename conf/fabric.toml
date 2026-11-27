@@ -1,0 +1,6 @@
+# Fabric targets for the PoC.
+# capacity = "auto" picks the first Fabric capacity (FTL* trial or F* paid) visible to you.
+# Set an explicit capacity display name to override.
+capacity = "auto"
+workspace = "fabric-ml-poc"
+lakehouse = "lh_poc"
