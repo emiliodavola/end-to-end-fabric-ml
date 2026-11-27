@@ -1,0 +1,115 @@
+# =============================================================================
+# .gitignore — end-to-end-fabric-ml
+#
+# Principles:
+#   - Commit: uv.lock, .terraform.lock.hcl, Fabric item definitions (<Item>.<Type>/)
+#   - Ignore: secrets, raw data, caches, local state, build outputs
+# =============================================================================
+
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+sdist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# --- Virtual environments / uv ---------------------------------------------
+# Commit uv.lock; ignore only the environment itself.
+.venv/
+venv/
+env/
+ENV/
+
+# --- Tooling caches ---------------------------------------------------------
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# --- Jupyter / notebooks ----------------------------------------------------
+.ipynb_checkpoints/
+*.ipynb_checkpoints/
+
+# --- Secrets / local config -------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.template
+.envrc
+.direnv/
+secrets/
+*.pem
+*.key
+*.pfx
+*.p12
+
+# --- Infrastructure as code -------------------------------------------------
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Commit .terraform.lock.hcl for reproducibility.
+
+# Azure Developer CLI / local Azure state
+.azure/
+
+# --- Data (never commit raw data or model binaries) -------------------------
+data/*
+!data/.gitkeep
+*.parquet
+*.feather
+*.arrow
+*.h5
+*.hdf5
+*.pkl
+*.joblib
+*.onnx
+*.mlmodel
+*.pt
+*.pth
+
+# --- Logs & temporary files -------------------------------------------------
+*.log
+logs/
+tmp/
+.tmp/
+scratch/
+*.tmp
+*.bak
+.atl/
+
+# --- Fabric -----------------------------------------------------------------
+# Fabric item definitions live in <Item>.<Type>/ folders and MUST be committed.
+# Do not add ignore rules for *.Notebook/, *.Lakehouse/, *.DataPipeline/, etc.
+
+# --- OS / IDE ---------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+*.swp
+*.swo
+.vscode/
+!.vscode/settings.json
+!.vscode/extensions.json
