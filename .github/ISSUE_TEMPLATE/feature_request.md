@@ -5,6 +5,8 @@ title: "[feat] "
 labels: enhancement
 ---
 
+> Before submitting, set an **assignee** in the GitHub Assignees field. Do not open the issue without one.
+
 ## What do you want to do
 
 <!-- The outcome, not the implementation. One or two paragraphs. -->

@@ -5,6 +5,8 @@ title: "[bug] "
 labels: bug
 ---
 
+> Before submitting, set an **assignee** in the GitHub Assignees field. Do not open the issue without one.
+
 ## What happened
 
 ## What you expected

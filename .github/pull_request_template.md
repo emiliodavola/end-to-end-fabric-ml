@@ -27,6 +27,7 @@ Closes #
 
 ## Checks
 
+- [ ] The pull request has an assignee.
 - [ ] `uv sync --frozen`
 - [ ] `uv run ruff check .`
 - [ ] `uv run ruff format --check .`
