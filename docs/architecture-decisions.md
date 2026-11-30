@@ -361,6 +361,15 @@ plus `microsoft/fabric`, with `fabric-cicd` still owning the data plane.
 ### D19 — Time grid, timezone, DST and week `[decided]`
 
 - Timestamps in the dataset are **New York local wall time** (no UTC offset column).
+- **The reference timezone is `America/New_York`, not the operator's timezone (Argentina).** The
+  data was recorded in New York wall time; the business day, the holidays and the events (UN
+  General Assembly) are New York's. Converting to Argentina time would relabel the grid without
+  removing the source's DST ambiguity, because the timestamps carry no UTC offset: the duplicated
+  01:00 of the fall-back night would still be two different real instants with the same label.
+- **Schedules must use a timezone ID, never a fixed offset.** Fabric's scheduler takes
+  `localTimeZoneId`; use `Eastern Standard Time` (the Windows ID for `America/New_York`) so the
+  00:00 issuance stays at New York midnight across DST changes. A fixed UTC-3 offset would drift
+  the issuance by one hour twice a year.
 - The analysis grid is the **local wall-time hour**: slot `h` covers `[h, h + 1 h)`.
   Day = local calendar day. Week = **ISO week** (Monday 00:00 → Sunday 23:59 local).
 - **DST (daylight saving time)**: twice a year the clock shifts. In spring the 02:00 hour does not
@@ -416,8 +425,9 @@ This resolves the apparent conflict between “never auto-promote” (D10) and �
 The product is a **168-hour forecast** (7 days), because the user needs at least one week of
 visibility.
 
-- **Issuance**: once per day at **00:00 local**, covering `o+1 … o+168`. Each issuance is one
-  forecast path; the 15-minute cycle keeps the observed series and the monitoring up to date.
+- **Issuance**: once per day at **00:00 America/New_York**, covering `o+1 … o+168`. Each issuance
+  is one forecast path; the 15-minute cycle keeps the observed series and the monitoring up to
+  date.
 - **Levels**: hour (168 values) and day (7 values). The **week total is the sum of the 7 days**;
   no weekly model. Coherence is achieved bottom-up: the day values are the sum of the hourly
   values.
@@ -505,7 +515,7 @@ optimistic; the build must finish by ~2026-12-21 for a full real-time August run
   Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`; the week is `Σ_{d∈w} y_{c,d}` (derived, not modelled).
 - **Finality**: `y_{c,h}` is final at `h + 1 h + D_max`. The last finalized hour at origin `o` is
   `f = o − D_max − 1 h`.
-- **Forecast**: issued daily at `o = 00:00`; horizons `h = 1…168`; `ŷ_{c,o+h}`.
+- **Forecast**: issued daily at `o = 00:00 America/New_York`; horizons `h = 1…168`; `ŷ_{c,o+h}`.
 - **Features**: origin-relative only — `y[f−k]` for `k ≥ 0`, rolling means ending at `f`,
   calendar, and the horizon index `h`.
 - **Distribution**: `Y_{c,t} | x ~ Tweedie` or negative binomial with mean `μ_{c,t}`; test
