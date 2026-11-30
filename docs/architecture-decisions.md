@@ -14,6 +14,7 @@
   No step may require a portal click.
 - Capacity is a **Fabric trial FTL64**: 64 CUs, started 2026-11-27, **expires around
   2027-01-25**. Today is 2026-11-30, so ~56 days remain. The expiry is a hard deadline.
+- The team is **one person**, part-time. The plan must fit that, not an imaginary team.
 - Workspace `fabric-ml-poc`, lakehouse `lh_poc`.
 - The Fabric trial is the **only** manual (portal) step. It is one-time and already done.
 
@@ -32,7 +33,8 @@ Monthly parquet, published with a **~two-month delay**. The Hugging Face mirror
 | fhv | 140 | 2015-01 → 2026-08 | 2015-01 |
 | fhvhv | 92 | 2019-02 → 2026-09 | 2019-02 |
 
-The page listing is not fully reliable: five green months are advertised and missing.
+The page listing is not fully reliable: five green months are advertised and missing, and
+**fhv has no 2026-09 file**.
 
 **Schema boundary**: `2011-01` is the first month with modern column names **and populated zone
 IDs** (`PULocationID`/`DOLocationID` null count = 0). 2010-12 and earlier use a legacy schema
@@ -99,6 +101,7 @@ alone covers only ~16 % of the market.
 
 Estimated total size: **~70 GB** from 2011-01 to 2026-09, of which fhvhv is ~44 GB (~480 MB per
 month). From 2019-02: ~50 GB. From 2023-01: ~24 GB. These are estimates from measured samples.
+August 2026 yellow is 3,336,716 trips (56.3 MB).
 
 ### 2.5 Data quality (measured)
 
@@ -112,13 +115,14 @@ the **counting** rule of D3, which is deliberately different (it does not filter
 | + distance 0.1 – 50 mi | 4,077,500 | 94.32 |
 | + fare 2.5 – 300 | 3,834,348 | 88.70 |
 | + card only (`payment_type = 1`) | 2,510,603 | 58.08 |
-| **counting rule of D3** (duration > 0 and both zones valid) | **4,222,232** | **97.67** |
+| **counting rule of D3** (duration > 0 and ≤ D_max) | *(re-measure; no zone filter)* | — |
 
 - **Null clusters are structural.** Yellow: the 1,212,946 nulls in `RatecodeID` are exactly the
   `payment_type = 0` rows (Flex Fare); the same rows are null in `passenger_count`,
   `store_and_fwd_flag`, `congestion_surcharge` and `Airport_fee`.
 - **`ehail_fee` is 100 % null** in green.
-- **fhv has 80.53 % null pickup zone**, 15.62 % null drop-off, and only 19.47 % of rows have both.
+- **fhv has 80.53 % null pickup zone**, 15.62 % null drop-off, only 19.47 % with both. Zones are
+  therefore **not** a counting requirement (D24); they are a feature and a quality signal.
 - **Outliers dominate raw statistics.** `trip_distance` max = 261,262 miles; duration max =
   515,766 s (~6 days). Pearson(duration, distance) over the raw file = 0.0035; on a clean window
   (1–5 mi, 1–60 min) = 0.596. Pearson(fare, distance) on a clean window = 0.9296.
@@ -144,22 +148,20 @@ Train 2025-06-01 → 2025-06-20, test 2025-06-21 → 2025-06-30, MAE in trips pe
 These are the numbers the model must beat. Any evaluation that does not report against the
 lag-7 baseline is incomplete.
 
-### 2.7 September 2026: the live window's events
+### 2.7 Documented shocks kept for trigger testing
 
-The live month was chosen because it contains two documented, high-impact events:
+The live month is **August 2026** (D8) because all four services are published. September 2026 is
+kept as **test material**, not as the live window, because it contains two documented shocks:
 
-- **UN General Assembly, 2026-09-21 → 2026-09-25.** NYC DOT declared *Gridlock Alert Days* and
-  the NYPD announced street closures (First Avenue 41st–48th, 42nd Street, FDR exits) and daily
-  protests. Measured effect: 2026-09-21 had 106,667 trips, **−19.8 %** against the 7-day rolling
-  median; the 08–10 morning hours were **−35 %** versus other Mondays, while 19–21 were **+10 %**.
-- **Nor'easter, 2026-09-23 → 2026-09-29.** A state of emergency was declared for NYC, gusts
-  reached 81 mph at Montauk, 1.54 in of rain fell on 2026-09-27, streets and highways flooded.
-  Measured: Sunday 2026-09-27 had 122,204 trips versus 128,670 the previous Sunday.
-- **Year over year**: September 2026 (3,876,022 trips) is **8.8 % below** September 2025
-  (4,251,015).
+- **UN General Assembly, 2026-09-21 → 2026-09-25.** NYC DOT declared *Gridlock Alert Days*;
+  measured 2026-09-21 had 106,667 trips (**−19.8 %** against the 7-day rolling median), the
+  08–10 morning hours were **−35 %** versus other Mondays, and 19–21 were **+10 %**.
+- **Nor'easter, 2026-09-23 → 2026-09-29.** State of emergency for NYC, gusts to 81 mph, 1.54 in
+  of rain on 2026-09-27, flooded streets. Sunday 2026-09-27 had 122,204 trips versus 128,670 the
+  previous Sunday.
 
-These three signals are different in kind, and the monitoring policy (D21) must treat them
-differently: a recurring calendar event, a transient shock, and a slow regime shift.
+The monitoring design (D10, D21) uses them to test the trigger: a recurring calendar event, a
+transient shock and a slow regime shift must produce different decisions.
 
 ## 3. Decisions
 
@@ -168,39 +170,34 @@ differently: a recurring calendar event, a transient shock, and a slow regime sh
 NYC TLC trip records from the official CloudFront URLs. Monthly files, ~2-month lag. The HF
 mirror is only a CI fixture.
 
-### D2 — History window: from 2011-01 `[decided]`
+### D2 — History window `[decided]`
 
-Ingest from **2011-01** (first month with the modern schema and populated zones) for every
-channel from its own first month (yellow 2011-01, green 2014-01, fhv 2015-01, fhvhv 2019-02).
-The four-channel hierarchy is complete only from **2019-02**.
+The **ingestion** window runs from 2011-01 (first month with the modern schema and populated
+zones), each channel from its own first month. See D28 for the **staged** ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`
 
-The target is the **count of completed trips**, not "demand": the dataset only records trips
-that happened and cannot separate "nobody asked" from "no car was available".
+The target is the **count of completed trips**, not "demand": the dataset only records trips that
+happened and cannot separate "nobody asked" from "no car was available".
 
-- Counting rule per channel (see D24 for fhv):
-  - yellow, green, fhvhv: `duration > 0`, `duration <= D_max`, origin and destination zones in
-    1–263.
-  - fhv: `duration > 0`, `duration <= D_max`; **no zone condition** (80.5 % of pickups have no
-    zone, and requiring it would discard 4 of every 5 trips and turn a data-quality change into a
-    fake demand change).
-- Do **not** drop negative fares for counting: 91 % of them are real trips with a refund.
-- `D_max` = **2 hours** (`proposed`, D25): measured yellow p99 = 71 min and p99.9 = 109 min, so
-  2 h covers ~99.9 % of trips while bounding the truth delay.
+**Counting rule (all channels)**: `duration > 0` **and** `duration <= D_max = 2 h`.
 
-### D4 — Hierarchy: total → channel, hour → day → week `[proposed]`
+- **No zone condition.** Zones are not required to count a trip (D24); they are a feature.
+- Do **not** drop negative fares: 91 % of them are real trips with a refund.
+- `D_max = 2 h` is `[proposed]`: measured yellow p99 = 71 min and p99.9 = 109 min, so 2 h covers
+  ~99.9 % of trips while bounding the truth delay of an hour (D25).
+
+### D4 — Hierarchy `[decided]`
 
 - **Cross-sectional**: total → channel (yellow, green, fhv, fhvhv).
-- **Temporal**: hour → day → week.
+- **Temporal**: hour → day. The **week total is derived by summing the seven days**; there is no
+  separate weekly model and no weekly reconciliation. This was an explicit simplification: a
+  weekly level is hard to implement well and the value is low for a one-person PoC.
 - **Borough is dropped from phase 1.** A trip has two geographies; with no vehicle ID the
   destination borough has no downstream consumer; fhv has 80.6 % null pickup zones; and dropping
-  it makes every channel viable (green goes from 5 trips/month in Staten Island to ~69 trips/hour
-  city-wide).
-- The **168-hour window** is the *reconciliation* window (7 days → 1 week), not the forecast
-  horizon. The forecast horizon is defined in D23.
-
-**Consequence**: phase 1 has no spatial dimension. It is a scope decision, not a data limitation.
+  it makes every channel viable.
+- **Forecast horizon: 168 hours (7 days).** The product always forecasts `t` periods, `t` = 7 days
+  and their hours (D23).
 
 ### D5 — No target rescaling `[decided]`
 
@@ -220,7 +217,7 @@ Counts stay in trips.
 |---|---|---|
 | **Bronze** | The data as received | No business transformations. Only technical metadata: `_source_url`, `_etag`, `_ingested_at`, `_row_count`, `_batch_id` |
 | **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `valid_for_eta`, `rejection_reasons`) — rejected rows are kept |
-| **Gold** | Aggregates and features | `gold_demand_hourly`, `_daily`, `_weekly`, `gold_features`, `gold_predictions`, `gold_monitoring` |
+| **Gold** | Aggregates and features | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring` |
 
 Bronze must stay raw so silver can be rebuilt when the criteria change. In the replay there are
 **two bronze tables**: `bronze_file` (monthly ingestion, keyed by etag) and `bronze_slice`
@@ -238,31 +235,33 @@ Bronze must stay raw so silver can be rebuilt when the criteria change. In the r
 
 | Segment | Months | Use |
 |---|---|---|
-| train | 2011-01 → 2026-05 | fit (the channel split only exists from 2019-02; see D28) |
+| train | 2019-02 → 2026-05 | fit (all four channels; W1 in D28) |
 | val | 2026-06 → 2026-07 | selection and calibration |
-| live | **2026-09** (30 days) | real-time replay, monitoring, retraining trigger |
+| live | **2026-08** (31 days) | real-time replay, monitoring, retraining trigger |
 
-The live month is September 2026 because of its documented events (§2.7). The live window is
-30 days = 720 hours = 2,880 15-minute cycles = 2,880 channel-hour rows.
+August 2026 has all four services published. The live window is 31 days = 744 hours = **2,976
+15-minute cycles** and **2,976 channel-hour rows** (744 × 4; the two figures coincide by
+arithmetic, not by meaning).
 
 ### D9 — Replay cadence and execution `[decided]`
 
-The medallion runs every **15 minutes** during the live month.
+The medallion runs every **15 minutes** during the live month, in **real time**: one cycle every
+15 real minutes, for 31 real days.
 
-- **Cadence of processing ≠ granularity of the forecast.** Gold is updated 4× per hour; the
-  target and the forecast are hourly. An hour is scored only once its four slices have landed.
-- Each 15-minute slice carries ~9,200 trips (yellow ~1,500, fhvhv ~6,900, fhv ~775, green ~17).
-  That is a **Python-kernel job** (DuckDB/Polars), not a Spark job.
+- **Calendar**: a full 31-day real-time run must start by **2026-12-21** to end on 2027-01-21.
+  If the build finishes later, replay as many August days as fit before the freeze (2027-01-20)
+  and cover the rest with the walk-forward backtest. If it finishes after 2026-12-26, fall back to
+  **hybrid**: 7 days real-time (672 cycles) + the remaining days in a single long session.
+- **Capacity**: 2,976 cycles at ~1 CU and ~1 minute = **~50 CU-hours ≈ 0.05 %** of the trial's
+  ~90,600 CU-hours. Capacity is never the constraint; wall clock and reliability are.
+- Each cycle is a **Python-kernel notebook** (~1 CU, 2 vCores) that slices the historical file,
+  writes the slice to landing, runs bronze → silver → gold, and updates the observed series. It
+  does **not** re-fit the model: the model is issued on its own cadence (D23).
 - One notebook per cycle does bronze → silver → gold in a **single session**; stop the session at
   the end to avoid the 20-minute idle tail.
-- **Real-time is feasible for September**: 2,880 cycles at ~1 minute and ~1 CU ≈ **48 CU-hours**
-  (~0.05 % of the trial). One run every 15 real minutes for 30 days fits between the end of the
-  build phase and the trial expiry, provided the build finishes by ~2026-12-26.
 - The runner is a **Fabric scheduled pipeline every 15 minutes**, created through the REST
   scheduler API (no laptop, no VPS). Set the schedule end date before the trial expiry.
-- Fallback if the build slips: **hybrid mode** — 7 simulated days with faithful 15-minute
-  orchestration (672 runs ≈ 22 h) plus the remaining 23 days processed in a single long session.
-  A 30-day real-time run that starts too late cannot finish before the trial expires.
+- The cycle must be idempotent and skip when the previous one is still running (D20).
 
 ### D10 — Monitoring and retraining `[decided]`
 
@@ -295,7 +294,7 @@ The medallion runs every **15 minutes** during the live month.
 | On-demand runs | `POST /items/{id}/jobs/instances?jobType=Pipeline\|RunNotebook` | verified |
 | Environment with libraries | `fabric-cicd` | code; publishing takes 20+ minutes |
 | MLflow experiments / registry | `mlflow.set_experiment` / `register_model` | code |
-| Destroy | `fab rm` / `DELETE` | code |
+| Destroy | `fab rm` / `DELETE` | code; manual and guarded |
 
 **Escape hatch**: if the REST API supports an operation, `fab api` can call it.
 
@@ -329,9 +328,8 @@ smoothed over 24 hours.
 | Training | Spark single-node | 2 CUs |
 
 Ordered by impact: (1) stop the session at the end of every run; (2) use 2 CUs, not the 8-CU
-starter pool; (3) process incrementally; (4) measure real cycles in phase 0 and replace estimates
-with measurements. Capacity is never the constraint: 2,880 real-time cycles ≈ 48 CU-hours
-(~0.05 % of the trial's ~90,600 CU-hours over 59 days).
+starter pool; (3) process incrementally; (4) measure real cycles in phase 0. The full August
+real-time replay (2,976 cycles) is ~50 CU-hours (~0.05 % of the trial).
 
 ### D15 — Volume `[decided, estimate]`
 
@@ -360,7 +358,7 @@ supported by the `microsoft/fabric` Terraform provider; `azurerm_fabric_capacity
 `fab`/REST. Revisit on a paid F-SKU with several environments, using `azurerm_fabric_capacity`
 plus `microsoft/fabric`, with `fabric-cicd` still owning the data plane.
 
-### D19 — Time grid, timezone, DST and week `[proposed]`
+### D19 — Time grid, timezone, DST and week `[decided]`
 
 - Timestamps in the dataset are **New York local wall time** (no UTC offset column).
 - The analysis grid is the **local wall-time hour**: slot `h` covers `[h, h + 1 h)`.
@@ -369,10 +367,10 @@ plus `microsoft/fabric`, with `fabric-cicd` still owning the data plane.
   exist (that day has 23 hours); in autumn the 01:00 hour occurs twice (that day has 25 real
   hours). Rules: mark the duplicated hour (`is_dst_fold`), exclude it from metrics, and **always
   aggregate over the slots that exist** — never assume 24 hours/day or 168 hours/week.
-  September 2026 has no DST transition (US changes are 2026-03-08 and 2026-11-01), so the live
-  month is clean; the rule matters for the 2011–2026 training history.
+  The 2026 US transitions are 2026-03-08 and 2026-11-01, so the August live month is clean; the
+  rule matters for the 2019–2026 training history.
 
-### D20 — Slice ledger and replay idempotency `[proposed]`
+### D20 — Slice ledger and replay idempotency `[decided]`
 
 The monthly idempotency of D7 is not enough for a 15-minute replay.
 
@@ -385,7 +383,7 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Equivalence test**: the gold produced by replaying a period must equal the gold produced by
   bulk ingestion of the same period, exactly.
 
-### D21 — Evaluation protocol `[proposed]`
+### D21 — Evaluation protocol `[decided]`
 
 - **Baseline**: naive seasonal lag-7 (“same hour last week”) and lag-24. Measured lag-7 MAE for
   yellow June 2025 is **6.21**; any model that does not beat it is not useful.
@@ -397,8 +395,11 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Intervals**: pinball loss at τ = 0.1 / 0.5 / 0.9 and empirical coverage. Hierarchical
   intervals are produced by simulation from the hourly predictive distribution (quantiles do not
   add); means are coherent by construction (bottom-up).
+- **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
+  `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
+  Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 31 days.
 
-### D22 — Model promotion aliases `[proposed]`
+### D22 — Model promotion aliases `[decided]`
 
 Two registry aliases:
 
@@ -410,66 +411,86 @@ Two registry aliases:
 This resolves the apparent conflict between “never auto-promote” (D10) and “no human on call”
 (D9).
 
-### D23 — Forecast products: P1 and P2 `[proposed]`
+### D23 — Forecast product: a 168-hour path, issued daily `[decided]`
 
-The horizon and the lags must be consistent.
+The product is a **168-hour forecast** (7 days), because the user needs at least one week of
+visibility.
 
-- **P1 (operational, hourly)**: forecast the next hour, every hour. Features are lags relative to
-  the last finalized hour: `y[t-1]`, `y[t-24]`, `y[t-168]` plus rolling means ending at `t-1`.
-  This is the product the 15-minute cycle scores.
-- **P2 (weekly path)**: issued on Sunday 23:00 local, forecast the 168 hours of the next ISO week.
-  Only data known at the origin may be used: lags ≥ 168, rolling means ending at the origin,
-  calendar. P2 is what makes the hour → day → week hierarchy meaningful. A 1-hour lag is **not
-  admissible** for a target 24 or 168 hours ahead.
-- Build P1 first; P2 only if the calendar allows (D29).
+- **Issuance**: once per day at **00:00 local**, covering `o+1 … o+168`. Each issuance is one
+  forecast path; the 15-minute cycle keeps the observed series and the monitoring up to date.
+- **Levels**: hour (168 values) and day (7 values). The **week total is the sum of the 7 days**;
+  no weekly model. Coherence is achieved bottom-up: the day values are the sum of the hourly
+  values.
+- **Features are origin-relative, not target-relative.** For a target at `o+h`, a feature
+  `y[o−k]` (`k ≥ 0`) is known at the origin for every `h`. A target-relative lag like `y[t−1]`
+  would be in the future for `h > 1` and must not be used. Features: the last finalized hours
+  (`y[f]`, `y[f−1]`, …), rolling means ending at `f`, calendar (hour, weekday, month, holiday,
+  UNGA week) and the **horizon index `h`**.
+- `f = o − D_max` is the last finalized hour (D25). For a daily issuance at 00:00, `f` is 22:00 of
+  the previous day.
+- **Training rows**: origins × 168 horizons × 4 channels. From 2019-02 to 2026-05 (~2,660 days),
+  that is ~1.8 M rows — small for Spark.
+- The model is a single gradient-boosted model with `h` as a feature (a “direct” multi-horizon
+  model), not 168 separate models.
 
-### D24 — fhv counting rule `[decided]`
+### D24 — Zones are features, not filters `[decided]`
 
-fhv is counted **without** the zone condition (D3). Its pickup zone is null in 80.5 % of rows and
-the null rate can drift; requiring zones would turn a data-quality change into a fake demand
-change. The fhv volume per slice (~775) is measured **before** the zone filter.
+The counting target does **not** require valid origin/destination zones. Zones remain available
+as features and as a **quality signal** (null-zone rate per channel per hour), and become the
+spatial axis in phase 2. This supersedes the earlier per-channel exception for fhv: the rule is
+now uniform.
 
-### D25 — Counting timestamp and `D_max` `[proposed]`
+### D25 — Counting timestamp and `D_max` `[decided]`
 
-- Trips are attributed to the **pickup hour** (the business event: demand materializes at pickup).
+- Trips are attributed to the **pickup hour** (demand materializes at pickup).
 - A trip with `duration > D_max = 2 h` is rejected (`rejection_reasons = 'duration>D_max'`).
 - The count for hour `h` is **final at `h + D_max`**. That is the truth delay of the system, and
   it is realistic: a real operator does not know the hour until the trips end.
 - The alternative (attribute by drop-off) makes “completed” and “available” coincide but silently
   changes the business question to “where cars become free”. Rejected for phase 1.
 
-### D26 — Trial expiry and reproducibility drill `[proposed]`
+### D26 — Trial expiry, scheduled close and reproducibility drill `[decided]`
 
-- Freeze work on **2027-01-20** (5 days before expiry).
-- Export: final report, the manifest, the small gold tables, the MLflow run metadata and the
-  registered model.
-- Before the freeze, run **`destroy` + `bootstrap` + `deploy`** on a clean workspace (if the
-  tenant allows a second one) and record whether the system rebuilds from the repo. That is the
-  ultimate reproducibility proof and a real deliverable.
+- **Freeze** on **2027-01-20**.
+- **Scheduled export**: a notebook/pipeline that writes the final report, the manifest, the small
+  gold tables and the MLflow run metadata. It can be scheduled with the registry API.
+- **Reproducibility drill**: before the freeze, run `destroy` + `bootstrap` + `deploy` on a clean
+  workspace (if the tenant allows a second one) and record whether the system rebuilds from the
+  repo. `destroy` is destructive and therefore **manual and guarded** (`just drill`), not
+  scheduled.
 - After expiry, items and data may become unavailable; do not assume they survive.
 
 ### D27 — Storage footprint and maintenance `[open]`
 
 The ~70 GB of raw files become bronze + silver + gold + slice files; plan for ≥ 2× the raw size
-and check the trial's OneLake limit. 2,880 cycles create many small Delta files: schedule
+and check the trial's OneLake limit. 2,976 cycles create many small Delta files: schedule
 `OPTIMIZE`/`VACUUM` (e.g. daily) and measure. The SQL analytics endpoint used by an external app
 has metadata-sync latency (unverified): measure before promising freshness.
 
-### D28 — Training window `[proposed]`
+### D28 — Staged ingestion and training window `[decided]`
 
-The 4-channel hierarchy only exists from 2019-02. Treat the training window as a hyperparameter
-evaluated by rolling origin (D21): **W1** from 2019-02 (all four channels), **W2** from 2022-01
-(post-COVID), **W3** from 2023-01 (~24 GB). The 2011-01 → 2019-01 backfill is **optional**: it
-only adds total history (yellow, plus green from 2014 and fhv from 2015), not four-channel
-history.
+- **Stage 1 (critical path)**: ingest **2019-02 → 2026-08** (~50 GB). This is where all four
+  channels exist, and it is the training window W1.
+- **Stage 2 (optional)**: backfill 2011-01 → 2019-01 (~20 GB). It only adds *total* history
+  (yellow, plus green from 2014 and fhv from 2015), not four-channel history, so it is not on the
+  critical path.
+- The training window is a hyperparameter: **W1** from 2019-02, **W2** from 2022-01 (post-COVID),
+  **W3** from 2023-01 (~24 GB), evaluated by rolling origin (D21).
 
-### D29 — Scope under the trial deadline `[proposed]`
+### D29 — Scope for one person under the trial deadline `[decided]`
 
-With ~56 days, the critical path is: verification (week 1) → ingestion 2019-02+ → gold and
-baselines → model (P1) → real-time replay → close. P2, the graph, the ETA model, the external
-dashboard and the 2011–2019 backfill are **optional and off the critical path**. A week per phase
-is optimistic for one person; if the build slips past 2026-12-26, fall back to hybrid replay
-(D9).
+The team is one person. Only the critical path is in scope:
+
+1. Verify (months, etags, OneLake limit, scheduler limits).
+2. Ingest 2019-02 → 2026-08 and build silver.
+3. Gold hourly + daily, point-in-time features, lag-7 baseline.
+4. Model: the 168-hour path (D23), windows W1–W3.
+5. Real-time August replay (or hybrid if the build slips).
+6. Close: export and reproducibility drill.
+
+**Off the critical path**: a separate weekly model (the week is derived by summing days), the
+graph, the ETA model, the external dashboard and the 2011–2019 backfill. A week per phase is
+optimistic; the build must finish by ~2026-12-21 for a full real-time August run.
 
 ## 4. Formal definitions
 
@@ -477,39 +498,40 @@ is optimistic for one person; if the build slips past 2026-12-26, fall back to h
   Duplicated DST hours are flagged and excluded from metrics.
 - **Channel**: `c ∈ {yellow, green, fhv, fhvhv}`. Trip `i` has `pickup_i`, `dropoff_i`,
   `dur_i = dropoff_i − pickup_i`.
-- **Valid for counting**: `V_c(i) = dur_i > 0 ∧ dur_i ≤ D_max ∧ (c ≠ fhv ⇒ pu_zone_i, do_zone_i ∈
-  1…263)`.
-- **Target**: `y_{c,h} = Σ_i 1[V_c(i) ∧ pickup_i ∈ h]`. Total `y_{T,h} = Σ_c y_{c,h}`.
-  Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`, `y_{c,w} = Σ_{h∈w} y_{c,h}` (ISO week `w`).
+- **Valid for counting**: `V(i) = dur_i > 0 ∧ dur_i ≤ D_max` (no zone condition).
+- **Target**: `y_{c,h} = Σ_i 1[V(i) ∧ pickup_i ∈ h]`. Total `y_{T,h} = Σ_c y_{c,h}`.
+  Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`; the week is `Σ_{d∈w} y_{c,d}` (derived, not modelled).
 - **Finality**: `y_{c,h}` is final at `h + D_max`. The last finalized hour at origin `o` is
   `f = o − D_max`.
-- **Lags**: admissible for a target at `o + k` only if the lag is measured from `f`, i.e. use
-  `y[f]`, `y[f−23]`, `y[f−167]` (24 h and 168 h back).
-- **Products**: P1 = horizon 1, every hour. P2 = horizons 1…168, issued Sunday 23:00 local, only
-  data available at the origin.
+- **Forecast**: issued daily at `o = 00:00`; horizons `h = 1…168`; `ŷ_{c,o+h}`.
+- **Features**: origin-relative only — `y[f−k]` for `k ≥ 0`, rolling means ending at `f`,
+  calendar, and the horizon index `h`.
 - **Distribution**: `Y_{c,t} | x ~ Tweedie` or negative binomial with mean `μ_{c,t}`; test
-  overdispersion (deviance / df). Means are coherent by summation; intervals by simulation.
+  overdispersion (deviance / df). Day and week levels are sums of the hourly means; intervals are
+  produced by simulation from the hourly predictive distribution.
 - **Metrics**: `MASE_c = mean|y − ŷ| / mean_train|y_t − y_{t−168}|`; `WAPE = Σ|y − ŷ| / Σ y`;
   pinball `ρ_τ` for τ ∈ {0.1, 0.5, 0.9}.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
-  `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
-  Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 30 days.
+  `R_k > (1 + δ)·r0` for `N` consecutive windows.
 
-## 5. Execution plan (proposed)
-
-Assumes one to two people. Dates are targets, not promises.
+## 5. Execution plan for one person
 
 | Phase | Target | Content | Exit gate |
 |---|---|---|---|
-| 0. Verify | 12-01 → 12-06 | Confirm months/etags for 2026-06…09 (fhv 2026-09 is missing), OneLake limit, scheduler limits/identity, benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
-| 1. Ingest + silver | 12-07 → 12-13 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-09 into `bronze_file`, build silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
-| 2. Gold + baselines | 12-14 → 12-20 | Hourly/daily/weekly gold with the DST grid, point-in-time features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ slots = 0; leakage test passes |
-| 3. Model P1 + short replay | 12-21 → 12-27 | Tweedie/NB, window W1–W3, P1, one simulated day (96 cycles) | Replay ≡ bulk gold; MASE per channel beats lag-7 |
-| 4. Monitoring | 12-28 → 01-03 | `R_k`, calibrate δ/N, backtest on September, fault injection, staging/champion | Trigger fires on real shocks and stays quiet on normal weeks |
-| 5. Real-time replay | 01-04 → 01-15 (or from the end of phase 3) | September, 15-minute cadence, 2,880 cycles | Ledger complete; retraining decision recorded |
-| 6. Close | 01-16 → 01-20 | Report, exports, `destroy` + `bootstrap` + `deploy` drill | Reproducibility demonstrated |
+| 0. Verify | 12-01 → 12-05 | Months/etags 2026-06…08, OneLake limit, scheduler limits/identity, benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
+| 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-08 into `bronze_file`, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
+| 2. Gold + baselines | 12-13 → 12-18 | Hourly and daily gold with the DST grid, origin-relative features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ hours = 0; leakage test passes |
+| 3. Model | 12-19 → 12-21 | 168-hour path, windows W1–W3, intervals by simulation | MASE per channel beats lag-7 on val |
+| 4. Monitoring | 12-22 → 12-23 | `R_k`, calibrate δ/N, trigger tests on the September shocks and fault injection, staging/champion | Trigger fires on shocks and stays quiet on normal weeks |
+| 5. Real-time replay | **12-24 → 01-18** | As many August days as fit (26 days = 2,496 cycles); the rest by backtest | Ledger complete; retraining decision recorded |
+| 6. Close | 01-19 → 01-20 | Report, scheduled export, `destroy` + `bootstrap` + `deploy` drill | Reproducibility demonstrated |
 | Buffer | 01-21 → 01-25 | Contingency | — |
-| Optional | parallel | P2, graph, ETA, external dashboard, 2011–2019 backfill | — |
+| Optional | parallel | Graph, ETA, external dashboard, 2011–2019 backfill | — |
+
+A full 31-day real-time run must start by **2026-12-21**; starting on 12-24 covers 26 of the 31
+August days in real time and the rest by backtest. The replay is unattended: one person starts it
+and reviews the trace. With a single person, expect the early phases to slip; the hybrid fallback
+(D9) is the safety valve.
 
 ## 6. Repository layout
 
@@ -523,20 +545,19 @@ scripts/ingest.py       # read manifest, land files
 scripts/replay.py       # 15-minute slices + REST job runs
 scripts/status.py       # job status without the portal
 scripts/destroy.py      # explicit and guarded
-justfile                # bootstrap | deploy | ingest | replay | status | destroy
+justfile                # bootstrap | deploy | ingest | replay | status | drill | destroy
 src/<pkg>/              # importable Python: ingest, transform, train, score
 tests/
 ```
 
 ## 7. Open items
 
-- [ ] fhv 2026-09 is not published: accept a 3-channel live month (yellow, green, fhvhv) or move
-      the live window to 2026-08 (4 channels, no UNGA/storm events).
 - [ ] OneLake storage limit vs the total footprint (≥ 2× ~50 GB).
 - [ ] Scheduler limits: minimum interval, overlap behavior, identity without an operator, ForEach
       limits, whether a notebook can be scheduled directly.
 - [ ] Whether the trial supports Reflex (event triggers) and capacity suspend.
 - [ ] Exact gold feature list (D21 defines the protocol; the list is still open).
+- [ ] Re-measure the counting funnel without the zone filter (§2.5).
 - [ ] Visualization: notebooks only, or an external Streamlit/marimo/Shiny app.
 - [ ] Whether the zone flow graph ships as a gold artifact.
 
@@ -546,8 +567,11 @@ tests/
 - **Backfill**: loading older months after the main ingestion, to extend history backwards.
 - **Slice**: one 15-minute piece of the replay, identified by its scheduled start.
 - **Watermark**: the rule that decides when an hour is complete and can be scored.
-- **Lag**: a feature that uses a past value (`y[t-1]`, `y[t-24]`, `y[t-168]`).
-- **P1 / P2**: the hourly forecast (next hour) and the weekly path (next 168 hours).
+- **Origin**: the instant a forecast is issued. Features may only use data before it.
+- **Origin-relative feature**: a feature expressed from the origin (`y[o−k]`), valid for every
+  horizon. A target-relative lag (`y[t−1]`) is only valid for `h = 1`.
+- **Horizon**: how many hours ahead a forecast goes. Here, 168 hours (7 days).
+- **Issuance**: one run that produces a forecast path. Here, once per day at 00:00 local.
 - **DST**: daylight saving time; the clock shifts twice a year, so days are not always 24 hours.
 - **D_max**: the maximum trip duration accepted (2 h); it bounds the truth delay of an hour.
 - **MASE**: mean absolute error divided by the train error of a naive seasonal baseline; allows
