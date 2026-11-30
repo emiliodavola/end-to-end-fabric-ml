@@ -426,8 +426,8 @@ visibility.
   would be in the future for `h > 1` and must not be used. Features: the last finalized hours
   (`y[f]`, `y[f−1]`, …), rolling means ending at `f`, calendar (hour, weekday, month, holiday,
   UNGA week) and the **horizon index `h`**.
-- `f = o − D_max` is the last finalized hour (D25). For a daily issuance at 00:00, `f` is 22:00 of
-  the previous day.
+- `f = o − D_max − 1 h` is the last finalized hour (D25). For a daily issuance at 00:00 with
+  `D_max = 2 h`, `f` is 21:00 of the previous day.
 - **Training rows**: origins × 168 horizons × 4 channels. From 2019-02 to 2026-05 (~2,660 days),
   that is ~1.8 M rows — small for Spark.
 - The model is a single gradient-boosted model with `h` as a feature (a “direct” multi-horizon
@@ -444,8 +444,10 @@ now uniform.
 
 - Trips are attributed to the **pickup hour** (demand materializes at pickup).
 - A trip with `duration > D_max = 2 h` is rejected (`rejection_reasons = 'duration>D_max'`).
-- The count for hour `h` is **final at `h + D_max`**. That is the truth delay of the system, and
-  it is realistic: a real operator does not know the hour until the trips end.
+- The count for hour `h` is **final at `h + 1 h + D_max`**: a trip that starts in the last minute
+  of the hour can last up to `D_max`. With `D_max = 2 h`, the count for 21:00 is final at 00:00
+  and the count for 22:00 at 01:00. That is the truth delay of the system, and it is realistic: a
+  real operator does not know the hour until the trips end.
 - The alternative (attribute by drop-off) makes “completed” and “available” coincide but silently
   changes the business question to “where cars become free”. Rejected for phase 1.
 
@@ -501,8 +503,8 @@ optimistic; the build must finish by ~2026-12-21 for a full real-time August run
 - **Valid for counting**: `V(i) = dur_i > 0 ∧ dur_i ≤ D_max` (no zone condition).
 - **Target**: `y_{c,h} = Σ_i 1[V(i) ∧ pickup_i ∈ h]`. Total `y_{T,h} = Σ_c y_{c,h}`.
   Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`; the week is `Σ_{d∈w} y_{c,d}` (derived, not modelled).
-- **Finality**: `y_{c,h}` is final at `h + D_max`. The last finalized hour at origin `o` is
-  `f = o − D_max`.
+- **Finality**: `y_{c,h}` is final at `h + 1 h + D_max`. The last finalized hour at origin `o` is
+  `f = o − D_max − 1 h`.
 - **Forecast**: issued daily at `o = 00:00`; horizons `h = 1…168`; `ŷ_{c,o+h}`.
 - **Features**: origin-relative only — `y[f−k]` for `k ≥ 0`, rolling means ending at `f`,
   calendar, and the horizon index `h`.
