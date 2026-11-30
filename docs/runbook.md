@@ -5,7 +5,7 @@
 
 ## Status snapshot
 
-- **Updated**: 2026-11-27
+- **Updated**: 2026-11-30
 - **Tenant**: `estudiantes.untref.edu.ar` (UNTREF student tenant)
 - **Account**: student account (no Entra directory roles)
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active
@@ -14,6 +14,8 @@
   - started 2026-11-27, ~59 days left (expires ~2027-01-25)
 - **Workspace**: `fabric-ml-poc`, id `a0d89c17-b828-455b-9ecc-efd5a056129a`, licensing `Trial`
 - **Lakehouse**: `lh_poc`, id `e78d1147-d8c8-49f3-be5d-7b43cd4cb468`
+- **Dataset**: NYC TLC trip records (official source), history from 2011-01; target
+  `completed_trips` per channel × hour. See `docs/architecture-decisions.md`.
 
 ## Objective
 
@@ -30,6 +32,10 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-11-27 | Fabric CLI pinned in the repo (`ms-fabric-cli`, dev dependency) | `uvx` uses a global cache and ignores `uv.lock`; pinning guarantees the same `fab` locally and in CI. |
 | 2026-11-27 | `fabric-cicd` as runtime dependency | Deploy scripts import it; handles create-or-update and parameterization. |
 | 2026-11-27 | Start with the **Fabric trial** capacity | Free, 64 CU, no credit card, per-user — no tenant admin role needed. |
+| 2026-11-30 | Dataset: NYC TLC from 2011-01, target `completed_trips` | Monthly batches, real history, no clickops; see `docs/architecture-decisions.md`. |
+| 2026-11-30 | No Terraform in the PoC | The trial capacity is not an ARM resource and the Fabric provider does not support trials; `fab`/REST cover the control plane. |
+| 2026-11-30 | `fabric-cicd` for the data plane | Definitions deploy from Git without wiring the workspace to a repository. |
+| 2026-11-30 | Real-time replay window: **September 2026** | 30 days, ~2,880 cycles at 15 minutes; fits before the trial expires. |
 
 ## Environment layout (current)
 
@@ -43,7 +49,10 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
-docs/               # this runbook
+docs/               # documentation
+  runbook.md        # this file
+  nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
+  architecture-decisions.md     # decision record
 ```
 
 ## Setup from scratch (verified)
@@ -117,22 +126,24 @@ uv run pre-commit install
 
 - [x] Commit the foundation on `feat/repo-foundation` (never `main`).
 - [x] Add a minimal `README.md` and the `tests/` scaffold.
+- [x] Decide the dataset and target: NYC TLC, `completed_trips` per channel × hour.
 - [ ] Add `.github/workflows/ci.yml` (ruff, mypy, pytest) once there is code to run.
 - [ ] Branch protection on GitHub `main` — requires Pro/org or a public repo; the local guard is the pre-commit hook.
 - [ ] Turn the ad-hoc `fab` commands into an idempotent `bootstrap` script.
-- [ ] Add `conf/fabric.yaml` (capacity, workspace, lakehouse names) and parameterize the scripts.
 - [ ] Add `deploy` / `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
-- [ ] Decide the supervised task (classification vs regression) and dataset.
-- [ ] Build the pipeline: ingest -> transform -> train (MLflow) -> register -> batch score.
+- [ ] Build the medallion pipeline: bronze -> silver -> gold, then train (MLflow) -> register -> batch score.
 
 ## Open decisions
 
-- Supervised task: classification vs regression — deferred.
-- Dataset and target — deferred.
-- Control-plane IaC: Terraform vs Bicep/`az`.
-- Git-integration-first vs `fabric-cicd` build-environment deploy.
-- Capacity region/SKU (trial region is South Central US).
+- Modeling window for the channel hierarchy: 2019-02 or total from 2011
+  with the channel split from 2019-02.
+- Exact gold schema: feature list and target at hourly grain.
+- Trial OneLake storage limit vs the ~70 GB full-history ingestion.
+- Event triggers (Reflex) support on the trial; capacity suspend on `FTL`.
+- Visualization: notebooks only, or an external Python/R app.
+
+Resolved decisions are recorded in [`architecture-decisions.md`](architecture-decisions.md).
 
 ## References
 
