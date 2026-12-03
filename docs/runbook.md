@@ -11,11 +11,12 @@
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active
   - id: `f616ebbe-70ae-40e8-b65c-76d8a86d3216`
   - display name: `Trial-20261127T190037Z-wOCDp3Ohh0C6aWhtwhGQIA`
-  - started 2026-11-27, ~59 days left (expires ~2027-01-25)
+  - started 2026-11-27, ~56 days left as of 2026-11-30 (expires ~2027-01-25)
 - **Workspace**: `fabric-ml-poc`, id `a0d89c17-b828-455b-9ecc-efd5a056129a`, licensing `Trial`
 - **Lakehouse**: `lh_poc`, id `e78d1147-d8c8-49f3-be5d-7b43cd4cb468`
-- **Dataset**: NYC TLC trip records (official source), history from 2011-01; target
-  `completed_trips` per channel × hour. See `docs/architecture-decisions.md`.
+- **Dataset**: NYC TLC trip records (official source), history from 2011-01; critical-path bulk
+  ingestion 2019-02 → 2026-07, August 2026 produced by the replay; target `completed_trips` per
+  channel × hour. See `docs/architecture-decisions.md`.
 
 ## Objective
 
@@ -35,7 +36,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-11-30 | Dataset: NYC TLC from 2011-01, target `completed_trips` | Monthly batches, real history, no clickops; see `docs/architecture-decisions.md`. |
 | 2026-11-30 | No Terraform in the PoC | The trial capacity is not an ARM resource and the Fabric provider does not support trials; `fab`/REST cover the control plane. |
 | 2026-11-30 | `fabric-cicd` for the data plane | Definitions deploy from Git without wiring the workspace to a repository. |
-| 2026-11-30 | Real-time replay window: **September 2026** | 30 days, ~2,880 cycles at 15 minutes; fits before the trial expires. |
+| 2026-11-30 | Real-time replay window: **August 2026** | 31 days, 2,976 cycles at 15 minutes; bulk ingestion stops at 2026-07, August is produced by the replay. |
 
 ## Environment layout (current)
 
@@ -116,7 +117,7 @@ uv run pre-commit install
 
 ## Verified milestones
 
-- [x] Fabric trial active (59 days, 64 CU)
+- [x] Fabric trial active (64 CU, expires ~2027-01-25)
 - [x] CLI authenticated against the tenant
 - [x] Capacity discovery via REST
 - [x] Workspace created on the trial capacity, from CLI
@@ -136,12 +137,12 @@ uv run pre-commit install
 
 ## Open decisions
 
-- Modeling window for the channel hierarchy: 2019-02 or total from 2011
-  with the channel split from 2019-02.
-- Exact gold schema: feature list and target at hourly grain.
-- Trial OneLake storage limit vs the ~70 GB full-history ingestion.
-- Event triggers (Reflex) support on the trial; capacity suspend on `FTL`.
+- Exact gold feature list.
+- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
+  optional 2011–2019 backfill.
+- Scheduler minimum interval and overlap behavior; Reflex event triggers; capacity suspend on `FTL`.
 - Visualization: notebooks only, or an external Python/R app.
+- Whether the zone flow graph ships as a gold artifact.
 
 Resolved decisions are recorded in [`architecture-decisions.md`](architecture-decisions.md).
 

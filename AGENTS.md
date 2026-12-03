@@ -65,15 +65,17 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ## Repository layout (proposed, not final)
 
 ```text
-infra/        # control-plane scripts (fab / REST); Terraform only if a paid F-SKU is introduced
-fabric/       # Fabric item definitions in Git format: <Item>.<Type>/
-src/<pkg>/    # importable Python package: ingest, transform, train, score
-scripts/      # deploy / status / destroy wrappers
-conf/         # parameter.yml, deployment-config.yaml
-tests/        # pytest
+fabric/        # Fabric item definitions (notebooks, pipelines) in Git format: <Item>.<Type>/
+conf/          # manifest.csv (ingestion manifest), deploy.yaml (capacity/workspace/items)
+scripts/       # bootstrap, deploy, ingest, replay, status, destroy (idempotent, fab/REST)
+src/<pkg>/     # importable Python package: ingest, transform, train, score
+tests/         # pytest
 docs/
-justfile      # single entrypoint: bootstrap / deploy / run / status / destroy
+justfile       # single entrypoint: bootstrap | deploy | ingest | replay | status | drill | destroy
 ```
+
+There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
+REST). Terraform is reintroduced only on a paid F-SKU with several environments.
 
 ## Commands (planned, not yet implemented)
 
@@ -83,8 +85,9 @@ uv run ruff check .
 uv run pytest
 uv run fab auth login                           # user; SPN for CI
 uv run fab ls
-uv run fab deploy --config conf/deployment-config.yaml
-just bootstrap|deploy|status|destroy
+uv run python scripts/bootstrap.py              # workspace + lakehouses + schemas
+uv run python scripts/deploy.py                 # fabric-cicd create-or-update
+just bootstrap|deploy|ingest|replay|status|drill|destroy
 ```
 
 ## Security
@@ -98,7 +101,8 @@ just bootstrap|deploy|status|destroy
 The full record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md); the
 dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-- **Dataset**: NYC TLC trip records from the official source, history from 2011-01.
+- **Dataset**: NYC TLC trip records from the official source. Ingestion window from 2011-01;
+  critical-path bulk ingestion 2019-02 → 2026-07, August 2026 produced by the 15-minute replay.
 - **Target**: `completed_trips` per channel × hour (cross-sectional total → channel; temporal
   hour → day → week, 168-hour horizon). No borough in phase 1.
 - **Control-plane IaC**: no Terraform in the PoC. The capacity is a Fabric trial, which is not an
@@ -109,10 +113,11 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
 
 ## Open decisions
 
-- Exact gold schema: feature list and target at hourly grain.
-- Modeling window for the channel hierarchy: 2019-02 (all four channels) or total from 2011 with
-  the channel split from 2019-02.
-- Trial OneLake storage limit vs the ~70 GB full-history ingestion.
+- Exact gold feature list.
+- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
+  optional 2011–2019 backfill.
+- Scheduler minimum interval and overlap behavior; Reflex event triggers; capacity suspend on `FTL`.
+- Visualization and whether the zone flow graph ships as a gold artifact.
 
 ## References
 
