@@ -564,6 +564,22 @@ The team is one person. Only the critical path is in scope:
 graph, the ETA model, the external dashboard and the 2011–2019 backfill. A week per phase is
 optimistic; the build must finish by ~2026-12-20 for a full real-time August run.
 
+### D30 — Notebook format and item deployment `[decided]`
+
+- A Git-integrated Fabric notebook is stored as `notebook-content.py` in **Fabric Git source
+  format**: a `# Fabric notebook source` header, one `# CELL` / `# PARAMETERS CELL` / `# MARKDOWN`
+  marker per cell, and a `# METADATA` / `# META {...}` block per cell. It is a serialization, not
+  an importable module; a `# %%` script is not valid input.
+- Each item lives in `<ItemName>.<ItemType>/` with a `.platform` file. `fabric-cicd` publishes
+  create-or-update from that directory; `.platform` is passed through untouched and every other
+  text part is parameterized.
+- Default lakehouse and workspace are stored as **physical GUIDs** in notebook metadata. They must
+  be rewritten per environment with `parameter.yml` `find_replace`, using `$workspace.$id` and
+  `$items.Lakehouse.<name>.$id`.
+- The repository keeps `.py`; `.ipynb` is only for items exported through the Get Item Definition
+  API. Resources and cell outputs are not deployed.
+- Full reference: [`fabric-item-deployment.md`](fabric-item-deployment.md).
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.

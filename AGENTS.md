@@ -77,6 +77,11 @@ justfile       # single entrypoint: bootstrap | deploy | ingest | replay | statu
 There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
 REST). Terraform is reintroduced only on a paid F-SKU with several environments.
 
+Item definitions follow Fabric's Git format: `<ItemName>.<ItemType>/` with `.platform` and the item
+content file. A notebook `.py` is Fabric's Git serialization, not a plain script; see
+[`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) for the format, publishing and
+`parameter.yml` rules.
+
 ## Commands (planned, not yet implemented)
 
 ```bash

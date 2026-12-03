@@ -54,6 +54,7 @@ docs/               # documentation
   runbook.md        # this file
   nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
   architecture-decisions.md     # decision record
+  fabric-item-deployment.md     # notebook .py format, fabric-cicd publishing, parameterization
 ```
 
 ## Setup from scratch (verified)
@@ -133,6 +134,7 @@ uv run pre-commit install
 - [ ] Turn the ad-hoc `fab` commands into an idempotent `bootstrap` script.
 - [ ] Add `deploy` / `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
+- [ ] Reset to a clean slate: remove the current scaffold before building the pipeline.
 - [ ] Build the medallion pipeline: bronze -> silver -> gold, then train (MLflow) -> register -> batch score.
 
 ## Open decisions
