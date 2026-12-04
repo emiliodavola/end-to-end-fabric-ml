@@ -18,15 +18,26 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-# Fabric item definitions are serializations (notebook .ipynb / Git-format .py),
-# not importable Python modules; do not lint them as code.
-extend-exclude = ["fabric"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# Fabric notebooks are runtime serializations, not importable modules:
+# - `spark` is injected by the Fabric runtime as a global (F821).
+# - The module docstring convention maps to the .platform manifest, not the
+#   serialized file (D100).
+# - The Fabric runtime is not pinned yet, so `datetime.UTC` (py3.11+) is not
+#   assumed (UP017).
+"fabric/**/notebook-content.py" = ["D100", "F821", "UP017"]
 
 [tool.ruff.format]
 quote-style = "double"
+# Do not reformat Fabric item serializations.
+exclude = ["fabric/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

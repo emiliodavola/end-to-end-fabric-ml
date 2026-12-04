@@ -25,7 +25,8 @@ from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
 import pandas as pd
-from pyspark.sql import DataFrame, functions as F
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
 
 MANIFEST_PATH: str = "/lakehouse/default/Files/_config/manifest.csv"
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/ingest.json"
@@ -227,7 +228,7 @@ for _, row in manifest.iterrows():
         print(f"FAIL {service} {year_month}: {exc}")
 
 summary: dict[str, object] = {
-    "manifest_rows": int(len(manifest)),
+    "manifest_rows": len(manifest),
     "processed": processed,
     "skipped": skipped,
     "failed": failed,
