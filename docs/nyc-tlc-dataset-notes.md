@@ -36,7 +36,7 @@ The page listing is not fully reliable: five green months are advertised and mis
 | **2011-01** | 19 | **yes, 0 nulls** | modern names; `PULocationID`/`DOLocationID` fully populated |
 | 2019-01 | 19 | yes | |
 | 2025-06 | 20 | yes | + `cbd_congestion_fee` |
-| 2026-09 | 21 | yes | + `request_source` |
+| 2026-07 (measured) | 21 | yes | + `request_source` (already present in the ingested yellow file) |
 
 Retro-added columns exist in the old files: 2011-01 already carries `congestion_surcharge`
 (100 % null) and `airport_fee` (lowercase, unlike the later `Airport_fee`). The 2011-01 file
@@ -59,7 +59,8 @@ The four-channel hierarchy is only complete from **2019-02**:
 
 Before 2019-02 the **total** series still exists (yellow + green + fhv), but the channel split
 does not. Two options: model the total from 2011 and the split from 2019-02, or start the whole
-hierarchy at 2019-02 (92 months).
+hierarchy at 2019-02 (92 months). **Decided (D28): start the whole hierarchy at 2019-02; the
+2011–2019 backfill is optional.**
 
 ### 1.4 Ingestion manifest
 
@@ -75,9 +76,12 @@ fhvhv 2019-02 = 489 MB / 20.2 M rows; green 2015-01 = 21.7 MB; fhv 2015-01 = 11.
 
 | Window | Estimate |
 |---|---|
-| 2019-02 → 2026-09, all channels | ~50 GB |
-| 2023-01 → 2026-09, all channels | ~24 GB |
-| 2011-01 → 2026-09, all channels | ~70 GB |
+| 2019-02 → 2026-07, all channels | **~44.5 GiB measured** (360 files, `conf/manifest.csv`) |
+| 2023-01 → 2026-07, all channels | ~24 GB (estimate) |
+| 2011-01 → 2026-07, all channels | ~70 GB (estimate) |
+
+Bulk ingestion stops at 2026-07; August 2026 is produced by the replay (D9), not bulk loaded.
+The measured critical-path total is 47.75 GB decimal (44.5 GiB), of which `fhvhv` is 40.86 GB.
 
 fhvhv dominates (~480 MB/month). The storage limit of the trial capacity must be checked
 before ingesting the full window.
@@ -419,11 +423,16 @@ Decided:
 - **No rescaling of the target**: counts stay in trips; use a Poisson/Tweedie loss instead of
   dividing by 1,000.
 
-Open:
+Resolved since (see `architecture-decisions.md`):
 
-- [ ] Modeling window for the channel hierarchy: 2019-02 (all four channels) or total from 2011
-      with the split from 2019-02.
-- [ ] Staging of the backfill: ingest 2019-02+ first (~50 GB) and backfill 2011-2019 later.
+- [x] Modeling window: start the whole hierarchy at **2019-02** (D28).
+- [x] Backfill staging: critical path **2019-02 → 2026-07** first; 2011–2019 optional later (D28).
+- [x] Critical-path volume measured: **360/360 files present**, ~44.5 GiB raw (47.7 GB), recorded
+      in `conf/manifest.csv`.
+
+Still open:
+
 - [ ] Whether the zone flow graph ships as a gold artifact (`zone_edges`) or stays as an
-      exploration notebook.
-- [ ] Confirm the trial capacity's OneLake storage limit before ingesting the full window.
+      exploration notebook (D16).
+- [ ] Confirm the trial capacity's OneLake (storage) limit against the ~2× planning footprint
+      (D15/D27).
