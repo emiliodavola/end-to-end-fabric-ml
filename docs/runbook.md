@@ -34,7 +34,7 @@
   (4 services × 90 months), ~44.5 GiB raw (47.7 GB), `fhvhv` ≈ 40.9 GB.
 - **Bronze**: one table per service (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`),
   partitioned by `year_month`. The legacy `bronze_file` holds the yellow 2026-07 slice (3,530,109
-  rows, idempotent). Bulk ingestion is running: instance `98e64f9a-66b3-46b1-8464-2043e117d307`.
+  rows, idempotent). Bulk ingestion is running: instance `80bd740a-c05a-4919-953d-fe1945e4ec0d`.
 
 ## Objective
 
@@ -182,8 +182,11 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
   `fab cp "<ws>/<lh>.Lakehouse/Files/<path>" "<local>"`.
 - **Bronze schema drift.** Services change columns/types across months (fhv `PUlocationID`
   type/nullability in 2019-05/06, yellow `airport_fee`/`Airport_fee`, 2025 `cbd_congestion_fee`).
-  The ingester aligns each write to the table's existing schema (cast + nulls) and enables Delta
-  schema evolution; otherwise Delta fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
+  A column that is all-null in the first ingested month is written as `void` (NullType); a later
+  month with a concrete type then fails with `cast(... as void)`. The ingester drops `void` columns
+  when it creates a table and never casts to `void`; `reset_tables` recreates an affected table.
+  It also aligns each write to the table's existing schema (cast + nulls) and enables Delta schema
+  evolution; otherwise Delta fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
 - **The repository keeps the Fabric Git-format `notebook-content.py`**, not `.ipynb`. `.ipynb` is
   a temporary `fab import` artifact and is gitignored.
 
@@ -199,7 +202,7 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Vertical slice: `yellow` 2026-07 → `lh_bronze.dbo.bronze_file`, 3,530,109 rows; size/etag verified; idempotent rerun
 - [x] `fabric/bronze/Ingest_Bronze.Notebook/` deployed and run with `fab` (no clickops)
 - [x] Generalised bronze ingester: manifest+config driven, one table per service, resumable; Git-format `notebook-content.py` source
-- [ ] Bulk bronze ingestion (2019-02 → 2026-07, all services) — running, instance `98e64f9a-66b3-46b1-8464-2043e117d307`
+- [ ] Bulk bronze ingestion (2019-02 → 2026-07, all services) — running, instance `80bd740a-c05a-4919-953d-fe1945e4ec0d`
 
 ## Next steps
 

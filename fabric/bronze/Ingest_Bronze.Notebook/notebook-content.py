@@ -44,6 +44,9 @@ services: list[str] = [str(s).strip() for s in config.get("services", []) if str
 start_month: str = str(config.get("start_month", ""))
 end_month: str = str(config.get("end_month", ""))
 keep_landing: bool = bool(config.get("keep_landing", False))
+reset_tables: list[str] = [str(name) for name in config.get("reset_tables", [])]
+for table_name in reset_tables:
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 manifest: pd.DataFrame = pd.read_csv(MANIFEST_PATH, dtype=str).fillna("")
 manifest = manifest[manifest["status"] == "present"]
@@ -167,15 +170,26 @@ for _, row in manifest.iterrows():
             .withColumn("_ingested_at", F.lit(ingested_at))
             .withColumn("_batch_id", F.lit(batch_id))
         )
-        if spark.catalog.tableExists(table):
+        table_exists: bool = spark.catalog.tableExists(table)
+        if table_exists:
             target_fields: dict[str, object] = {
                 field.name: field.dataType for field in spark.table(table).schema.fields
             }
             for field_name, data_type in target_fields.items():
+                if data_type.typeName() == "void":
+                    continue
                 if field_name in enriched.columns:
                     enriched = enriched.withColumn(field_name, F.col(field_name).cast(data_type))
                 else:
                     enriched = enriched.withColumn(field_name, F.lit(None).cast(data_type))
+        else:
+            void_columns: list[str] = [
+                field.name
+                for field in enriched.schema.fields
+                if field.dataType.typeName() == "void"
+            ]
+            for column_name in void_columns:
+                enriched = enriched.drop(column_name)
         (
             enriched.write.mode("overwrite")
             .option("mergeSchema", "true")
