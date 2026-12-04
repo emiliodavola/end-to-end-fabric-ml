@@ -81,14 +81,18 @@ conf/
   fabric.toml       # capacity (deterministic), workspace, folders, medallion lakehouses
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
   ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
+  silver.json       # silver builder config (services, month range, target table, reset flag)
   reference/
     tlc_codes.csv           # (domain, service, code, label, source, as_of)
     taxi_zone_lookup.csv    # official LocationID -> Borough / Zone / service_zone
 fabric/             # item definitions in Git format; subfolders mirror workspace folders
   bronze/
     Ingest_Bronze.Notebook/
+  silver/
+    Build_Silver.Notebook/
   ops/
     Enable_Bronze_CDF.Notebook/
+    Validate_Silver.Notebook/
 scripts/
   bootstrap.py      # workspace + folders + 3 schema-enabled lakehouses (idempotent)
   deploy.py         # fabric-cicd create-or-update from fabric/
@@ -138,12 +142,16 @@ uv run python scripts/deploy.py
 uv run fab cp "conf/manifest.csv" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv" -f
 uv run fab cp "conf/ingest.json"  "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/ingest.json" -f
 
-# 11. Install pre-commit hooks (once)
+# 11. Upload the silver config to the silver lakehouse.
+uv run fab cp "conf/silver.json" "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/silver.json" -f
+
+# 12. Install pre-commit hooks (once)
 uv run pre-commit install
 ```
 
 The bronze notebook reads `/lakehouse/default/Files/_config/manifest.csv` and `ingest.json`; a fresh
-workspace has neither until step 10 runs. `fabric-cicd` deploys definitions, not runtime files.
+workspace has neither until step 10 runs. The silver notebooks read `silver.json` from `lh_silver`
+after step 11. `fabric-cicd` deploys definitions, not runtime files.
 
 The manual equivalent of step 6 (folders + schema-enabled lakehouses):
 
@@ -271,10 +279,10 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
-- [ ] Build silver: one canonical row per trip, `valid_for_count` + `rejection_reasons`, excluding
-      `bronze_file` and `bronze_ingest_log`; enable CDF.
-- [ ] Add a Fabric validation notebook (`ops/Validate_Silver.Notebook`) for reconciliation and
-      quality gates (row counts, rejection distribution, null-zone rate, duplicate rate).
+- [ ] Deploy and run `Build_Silver`: one canonical row per trip, `valid_for_count` +
+      `rejection_reasons`, excluding `bronze_file` and `bronze_ingest_log`; enable CDF.
+- [ ] Run `Validate_Silver` and attach `silver_validation.json`: row counts, rejection distribution,
+      null-zone rate, duplicate sample and the fhvhv total formula.
 - [ ] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone` when a consumer needs labels;
       then train (MLflow) -> register -> batch score.

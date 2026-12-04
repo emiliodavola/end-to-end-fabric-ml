@@ -1,0 +1,7 @@
+{
+  "services": [],
+  "start_month": "2019-02",
+  "end_month": "2026-07",
+  "target_table": "silver_trips",
+  "reset_table": false
+}

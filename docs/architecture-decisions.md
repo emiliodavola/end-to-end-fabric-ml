@@ -239,7 +239,7 @@ Counts stay in trips.
 | Layer | Content | Rules |
 |---|---|---|
 | **Bronze** | The data as received | No business transformations. Only technical metadata: `_source_url`, `_etag`, `_ingested_at`, `_batch_id`; the validated row count is recorded in `bronze_ingest_log` |
-| **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `valid_for_eta`, `rejection_reasons`); source codes are preserved as typed values and labels are not stored here — rejected rows are kept |
+| **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `rejection_reasons`); `valid_for_eta` stays deferred with D17; source codes are preserved as typed values and labels are not stored here — rejected rows are kept |
 | **Gold** | Aggregates, features and reference dimensions | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`; `gold_code_lookup` / `gold_taxi_zone` when a consumer needs labels |
 
 Bronze must stay raw so silver can be rebuilt when the criteria change. Monthly ingestion writes
@@ -677,7 +677,7 @@ One workspace, one schema-enabled lakehouse per medallion layer. This is the
   duties, where each layer needs its own security and capacity boundary. The same triggers apply to
   splitting additional data products into their own workspaces.
 
-### D34 — Code dictionaries and translation placement `[proposed]`
+### D34 — Code dictionaries and translation placement `[decided]`
 
 Silver preserves the source codes as typed values (`VendorID`, `RatecodeID`, `payment_type`,
 `trip_type`, `SR_Flag`, `hvfhs_license_num`) and does **not** store the human-readable labels. The
@@ -694,6 +694,11 @@ reference data at presentation time). The counting target does not need them.
 Rules:
 
 - `RatecodeID = 99` is the null/unknown sentinel; `payment_type = 0` is Flex Fare (not unknown).
+- Phase 1 builds `valid_for_count` only; `valid_for_eta` stays deferred with D17.
+- `total_amount` for fhvhv is derived:
+  `base_passenger_fare + tolls + bcf + sales_tax + congestion_surcharge + airport_fee + tips +
+  cbd_congestion_fee`, with null components coalesced to zero. `driver_pay` is not a passenger
+  charge and is excluded.
 - `SR_Flag = 1` is a shared ride chain; null is non-shared. Lyft (`HV0005`) also flags
   requested-but-not-matched shared rides, so its shared count is an overcount.
 - Taxi zones `1–263` are real zones; `264` is the Unknown sentinel (`Borough=Unknown`, `Zone=N/A`)
@@ -759,12 +764,13 @@ early phases to slip; the "replay what fits + backtest the rest" fallback (D9) i
 ```
 fabric/                 # item definitions in Git format; subfolders mirror workspace folders
   bronze/               # lh_bronze (via bootstrap) + Ingest_Bronze notebook
-  silver/               # lh_silver + Build_Silver notebook (planned)
+  silver/               # lh_silver + Build_Silver notebook
   gold/                 # lh_gold + gold notebooks (planned)
-  ops/                  # Enable_Bronze_CDF notebook; pipelines and monitoring (planned)
+  ops/                  # Enable_Bronze_CDF + Validate_Silver notebooks; pipelines (planned)
 conf/fabric.toml        # capacity, workspace, folders, medallion lakehouses
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
 conf/ingest.json        # bronze ingester config (services, month range, keep_landing, reset_tables)
+conf/silver.json        # silver builder config (services, month range, target table, reset flag)
 conf/reference/         # committed reference data: tlc_codes.csv, taxi_zone_lookup.csv
 scripts/bootstrap.py    # workspace + lakehouses + schemas (idempotent)
 scripts/deploy.py       # fabric-cicd create-or-update

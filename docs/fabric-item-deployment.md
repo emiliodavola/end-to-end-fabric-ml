@@ -230,8 +230,9 @@ get subtly wrong. Let Fabric produce the first copy.
   setup step 10). A deployed item is a definition, not its runtime files.
 - The same applies to `Files/reference/`: the committed TLC code and zone lookups under
   `conf/reference/` are uploaded with `fab cp` when a gold notebook consumes them.
-- Next: add `fabric/silver/Build_Silver.Notebook/` and publish it with
-  `scripts/deploy.py --types Notebook`.
+- `fabric/silver/Build_Silver.Notebook/` and `fabric/ops/Validate_Silver.Notebook/` are authored.
+  Publish them with `scripts/deploy.py --types Notebook`; run `Build_Silver` first, then
+  `Validate_Silver`.
 
 ## 9. Troubleshooting: `PyToIPynbFailure` on deploy
 
