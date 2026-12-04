@@ -14,7 +14,8 @@ repos:
       - id: check-added-large-files
       - id: detect-private-key
       - id: no-commit-to-branch
-        args: [--branch, main]
+        name: block commits to protected branches
+        args: [--branch, main, --branch, master]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6

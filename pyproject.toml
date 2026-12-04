@@ -18,6 +18,9 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Fabric item definitions are serializations (notebook .ipynb / Git-format .py),
+# not importable Python modules; do not lint them as code.
+extend-exclude = ["fabric"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
@@ -33,3 +36,5 @@ addopts = "-ra"
 python_version = "3.12"
 ignore_missing_imports = true
 warn_unused_ignores = true
+# Fabric item definitions are serializations, not importable modules.
+exclude = ["^fabric/"]
