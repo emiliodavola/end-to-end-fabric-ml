@@ -252,6 +252,8 @@ summary: dict[str, object] = {
 }
 with open(f"{RESULT_DIR}/bulk_summary.json", "w", encoding="utf-8") as handle:
     json.dump(summary, handle, indent=2)
+with open(f"{RESULT_DIR}/errors.json", "w", encoding="utf-8") as handle:
+    json.dump(failed, handle, indent=2)
 write_progress("done")
 print(json.dumps(summary, indent=2))
 
