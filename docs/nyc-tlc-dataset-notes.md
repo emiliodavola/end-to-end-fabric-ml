@@ -436,3 +436,84 @@ Still open:
       exploration notebook (D16).
 - [ ] Confirm the trial capacity's OneLake (storage) limit against the ~2× planning footprint
       (D15/D27).
+
+## Appendix A — Code dictionaries and translation placement
+
+Retrieved from the official TLC source on 2026-12-04: the
+[trip record page](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page), the yellow, green,
+FHV and HVFHS data dictionaries (dated 2025-03-18), the 2019 Trip Record User Guide, and the
+[Taxi Zone Lookup Table](https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv).
+
+The committed reference copies live in `conf/reference/`:
+
+- `tlc_codes.csv` — `(domain, service, code, label, source, as_of)` for the discrete code
+  enumerations below.
+- `taxi_zone_lookup.csv` — the official `LocationID` → `Borough` / `Zone` / `service_zone` table
+  (265 rows).
+
+**Placement rule.** Silver preserves the source codes as typed values and does **not** store the
+human-readable labels. The translations live in the committed reference data and, when a consumer
+needs them, in gold dimensions (`gold_code_lookup`, `gold_taxi_zone`) or a presentation join. The
+counting target does not need labels: this keeps silver lossless and avoids wide string columns in
+a trip-grain layer.
+
+### A.1 `VendorID`
+
+| Code | Yellow | Green |
+|---|---|---|
+| 1 | Creative Mobile Technologies, LLC | Creative Mobile Technologies, LLC |
+| 2 | Curb Mobility, LLC | Curb Mobility, LLC |
+| 6 | Myle Technologies Inc | Myle Technologies Inc |
+| 7 | Helix | — |
+
+### A.2 `RatecodeID` (yellow and green)
+
+`1` Standard rate · `2` JFK · `3` Newark · `4` Nassau or Westchester · `5` Negotiated fare ·
+`6` Group ride · `99` Null/unknown.
+
+### A.3 `payment_type` (yellow and green)
+
+`0` Flex Fare trip · `1` Credit card · `2` Cash · `3` No charge · `4` Dispute · `5` Unknown ·
+`6` Voided trip. Note that `0` is **Flex Fare**, not “unknown”.
+
+### A.4 `trip_type` (green only)
+
+`1` Street-hail · `2` Dispatch.
+
+### A.5 HVFHS license (`hvfhs_license_num`)
+
+`HV0002` Juno · `HV0003` Uber · `HV0004` Via · `HV0005` Lyft. This is the list published as of
+September 2019: keep the raw code and treat the lookup as a versioned snapshot, not a permanent
+enum.
+
+### A.6 Flags
+
+| Field | Service | Meaning |
+|---|---|---|
+| `store_and_fwd_flag` | yellow, green | `Y` store and forward; `N` not |
+| `SR_Flag` | fhv | `1` part of a shared ride chain; null non-shared. Lyft (`HV0005`) also flags requested-but-not-matched shared rides, so its shared count is an overcount |
+| `shared_request_flag` | fhvhv | `Y`/`N`: passenger agreed to a shared ride, matched or not |
+| `shared_match_flag` | fhvhv | `Y`/`N`: passenger actually shared with another separately booked passenger |
+| `access_a_ride_flag` | fhvhv | `Y`/`N`: trip administered on behalf of the MTA |
+| `wav_request_flag` | fhvhv | `Y`/`N`: passenger requested a wheelchair-accessible vehicle |
+| `wav_match_flag` | fhvhv | `Y`/`N`: trip occurred in a wheelchair-accessible vehicle |
+
+### A.7 Taxi zones
+
+`LocationID` 1–263 are real zones; `264` is the **Unknown** sentinel (`Borough=Unknown`,
+`Zone=N/A`) and `265` is **N/A / Outside of NYC** (`Zone=Outside of NYC`). The lookup also carries
+`Borough` and `service_zone` (`EWR`, `Boro Zone`, `Yellow Zone`, `N/A`). For zone features and
+quality metrics, treat 264 and 265 as unknown, not as real zones; the counting rule does not use
+zones (D3/D24).
+
+### A.8 Caveats that matter for silver
+
+- The data dictionaries are dated **2025-03-18**; the measured parquet is authoritative for column
+  names and casing. In particular, the yellow dictionary says `airport_fee` while the measured
+  2025-06 parquet has `Airport_fee`; silver handles both.
+- `request_source` appears in the measured 2026-07 yellow parquet but is not documented in the
+  official dictionary. It stays out of the canonical silver schema until TLC documents it.
+- `cbd_congestion_fee` was introduced on 2025-01-05. Negative values were observed (−0.75) and are
+  refunds/adjustments, not invalid rows.
+- The code mappings do **not** change `valid_for_count`: the counting rule remains
+  `duration > 0` and `duration <= 2 h`, with no zone condition.

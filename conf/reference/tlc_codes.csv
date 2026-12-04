@@ -1,0 +1,42 @@
+domain,service,code,label,source,as_of
+vendor,yellow,1,"Creative Mobile Technologies, LLC",yellow_dictionary,2025-03-18
+vendor,yellow,2,"Curb Mobility, LLC",yellow_dictionary,2025-03-18
+vendor,yellow,6,Myle Technologies Inc,yellow_dictionary,2025-03-18
+vendor,yellow,7,Helix,yellow_dictionary,2025-03-18
+vendor,green,1,"Creative Mobile Technologies, LLC",green_dictionary,2025-03-18
+vendor,green,2,"Curb Mobility, LLC",green_dictionary,2025-03-18
+vendor,green,6,Myle Technologies Inc,green_dictionary,2025-03-18
+ratecode,yellow,1,Standard rate,yellow_dictionary,2025-03-18
+ratecode,yellow,2,JFK,yellow_dictionary,2025-03-18
+ratecode,yellow,3,Newark,yellow_dictionary,2025-03-18
+ratecode,yellow,4,Nassau or Westchester,yellow_dictionary,2025-03-18
+ratecode,yellow,5,Negotiated fare,yellow_dictionary,2025-03-18
+ratecode,yellow,6,Group ride,yellow_dictionary,2025-03-18
+ratecode,yellow,99,Null/unknown,yellow_dictionary,2025-03-18
+ratecode,green,1,Standard rate,green_dictionary,2025-03-18
+ratecode,green,2,JFK,green_dictionary,2025-03-18
+ratecode,green,3,Newark,green_dictionary,2025-03-18
+ratecode,green,4,Nassau or Westchester,green_dictionary,2025-03-18
+ratecode,green,5,Negotiated fare,green_dictionary,2025-03-18
+ratecode,green,6,Group ride,green_dictionary,2025-03-18
+ratecode,green,99,Null/unknown,green_dictionary,2025-03-18
+payment_type,yellow,0,Flex Fare trip,yellow_dictionary,2025-03-18
+payment_type,yellow,1,Credit card,yellow_dictionary,2025-03-18
+payment_type,yellow,2,Cash,yellow_dictionary,2025-03-18
+payment_type,yellow,3,No charge,yellow_dictionary,2025-03-18
+payment_type,yellow,4,Dispute,yellow_dictionary,2025-03-18
+payment_type,yellow,5,Unknown,yellow_dictionary,2025-03-18
+payment_type,yellow,6,Voided trip,yellow_dictionary,2025-03-18
+payment_type,green,0,Flex Fare trip,green_dictionary,2025-03-18
+payment_type,green,1,Credit card,green_dictionary,2025-03-18
+payment_type,green,2,Cash,green_dictionary,2025-03-18
+payment_type,green,3,No charge,green_dictionary,2025-03-18
+payment_type,green,4,Dispute,green_dictionary,2025-03-18
+payment_type,green,5,Unknown,green_dictionary,2025-03-18
+payment_type,green,6,Voided trip,green_dictionary,2025-03-18
+trip_type,green,1,Street-hail,green_dictionary,2025-03-18
+trip_type,green,2,Dispatch,green_dictionary,2025-03-18
+hvfhs_license,fhvhv,HV0002,Juno,hvfhs_dictionary,2025-03-18
+hvfhs_license,fhvhv,HV0003,Uber,hvfhs_dictionary,2025-03-18
+hvfhs_license,fhvhv,HV0004,Via,hvfhs_dictionary,2025-03-18
+hvfhs_license,fhvhv,HV0005,Lyft,hvfhs_dictionary,2025-03-18

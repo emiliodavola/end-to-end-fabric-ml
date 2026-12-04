@@ -33,8 +33,11 @@
 - **Ingestion manifest**: `conf/manifest.csv` — 360/360 files present for 2019-02 → 2026-07
   (4 services × 90 months), ~44.5 GiB raw (47.7 GB), `fhvhv` ≈ 40.9 GB.
 - **Bronze**: one table per service (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`),
-  partitioned by `year_month`. The legacy `bronze_file` holds the yellow 2026-07 slice (3,530,109
-  rows, idempotent). Bulk ingestion is running: instance `80bd740a-c05a-4919-953d-fe1945e4ec0d`.
+  partitioned by `year_month`. Bulk ingestion for 2019-02 → 2026-07 **completed on 2026-12-04**:
+  **360/360 partitions** (4 tables × 90 months); `bulk_summary.json` reports 158 processed,
+  202 already present and **0 failures**. The legacy `bronze_file` still holds the yellow 2026-07
+  slice (3,530,109 rows, idempotent) and is excluded from silver; `bronze_ingest_log` is
+  operational metadata, not a data table.
 
 ## Objective
 
@@ -77,13 +80,20 @@ uv.lock             # committed lockfile
 conf/
   fabric.toml       # capacity (deterministic), workspace, folders, medallion lakehouses
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
+  ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
+  reference/
+    tlc_codes.csv           # (domain, service, code, label, source, as_of)
+    taxi_zone_lookup.csv    # official LocationID -> Borough / Zone / service_zone
 fabric/             # item definitions in Git format; subfolders mirror workspace folders
   bronze/
     Ingest_Bronze.Notebook/
+  ops/
+    Enable_Bronze_CDF.Notebook/
 scripts/
   bootstrap.py      # workspace + folders + 3 schema-enabled lakehouses (idempotent)
+  deploy.py         # fabric-cicd create-or-update from fabric/
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
-tests/              # pytest (bootstrap capacity/folder/lakehouse config, manifest helpers)
+tests/              # pytest (bootstrap, deploy and manifest helpers)
 docs/               # documentation
   runbook.md        # this file
   nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
@@ -123,9 +133,17 @@ az login --allow-no-subscriptions
 # 9. Publish the item definitions from Git (create-or-update)
 uv run python scripts/deploy.py
 
-# 10. Install pre-commit hooks (once)
+# 10. Upload the ingestion config to the bronze lakehouse.
+#     fabric-cicd deploys item definitions, not Files/: this is a separate, idempotent copy.
+uv run fab cp "conf/manifest.csv" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv" -f
+uv run fab cp "conf/ingest.json"  "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/ingest.json" -f
+
+# 11. Install pre-commit hooks (once)
 uv run pre-commit install
 ```
+
+The bronze notebook reads `/lakehouse/default/Files/_config/manifest.csv` and `ingest.json`; a fresh
+workspace has neither until step 10 runs. `fabric-cicd` deploys definitions, not runtime files.
 
 The manual equivalent of step 6 (folders + schema-enabled lakehouses):
 
@@ -208,6 +226,19 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
   evolution; otherwise Delta fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
 - **The repository keeps the Fabric Git-format `notebook-content.py`**, not `.ipynb`. `.ipynb` is
   a temporary `fab import` artifact and is gitignored.
+- **`bronze_file` and `bronze_ingest_log` are not silver inputs.** `bronze_file` is the legacy yellow
+  2026-07 slice (already present in `bronze_yellow`) and `bronze_ingest_log` is operational metadata.
+  Silver reads only the four `bronze_<service>` tables; iterating `Tables/dbo/*` would double-count.
+- **`Files/_config/` is not deployed by `fabric-cicd`.** `fabric-cicd` deploys item definitions, not
+  runtime files. The bronze notebook reads `manifest.csv` and `ingest.json` from the lakehouse
+  `Files/_config/`; upload them with `fab cp` (setup step 10), or a fresh workspace cannot ingest.
+- **Reference code dictionaries are committed reference data, not raw data.** `conf/reference/`
+  holds the TLC code labels and the taxi-zone lookup. Silver keeps the raw codes; gold joins the
+  labels. When a gold notebook reads them, upload them to `Files/reference/` with `fab cp` (same
+  pattern as `Files/_config`).
+- **`parameter.yml` is still missing.** Notebook metadata stores the current lakehouse/workspace
+  GUIDs. Publishing to this same workspace works; publishing to a recreated workspace needs the
+  `find_replace` rules in `fabric-item-deployment.md` before the reproducibility drill.
 
 ## Verified milestones
 
@@ -223,7 +254,9 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Generalised bronze ingester: manifest+config driven, one table per service, resumable; Git-format `notebook-content.py` source
 - [x] `scripts/deploy.py`: `fabric-cicd` create-or-update from `fabric/`, no orphan deletion
 - [x] `Enable_Bronze_CDF` deployed and run; `_delta_log` shows `delta.enableChangeDataFeed=true` on all four `bronze_*` tables
-- [ ] Bulk bronze ingestion (2019-02 → 2026-07, all services) — running, instance `80bd740a-c05a-4919-953d-fe1945e4ec0d`
+- [x] Bulk bronze ingestion (2019-02 → 2026-07, all services) — 360/360 partitions, 0 failures (2026-12-04)
+- [ ] Silver canonical layer (`lh_silver`) — not started
+- [ ] Gold hourly/daily aggregates (`lh_gold`) — not started
 
 ## Next steps
 
@@ -238,7 +271,13 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
-- [ ] Build the medallion pipeline: bronze -> silver -> gold, then train (MLflow) -> register -> batch score.
+- [ ] Build silver: one canonical row per trip, `valid_for_count` + `rejection_reasons`, excluding
+      `bronze_file` and `bronze_ingest_log`; enable CDF.
+- [ ] Add a Fabric validation notebook (`ops/Validate_Silver.Notebook`) for reconciliation and
+      quality gates (row counts, rejection distribution, null-zone rate, duplicate rate).
+- [ ] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
+      load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone` when a consumer needs labels;
+      then train (MLflow) -> register -> batch score.
 - [ ] Later: `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` (D33).
 
 ## Open decisions

@@ -218,14 +218,20 @@ get subtly wrong. Let Fabric produce the first copy.
 
 ## 8. Status in this repository and next step
 
-- `fabric-cicd` is already a runtime dependency (`pyproject.toml`).
-- There is no `fabric/` directory yet: no item is authored or deployed from Git at this point.
-- The next step is a **clean-slate restart** that implements the medallion architecture (D6) from
-  the documented layout. At that point the deployment work is:
-  1. Create `fabric/<ItemName>.<ItemType>/` per item, with the first copy authored in Fabric.
-  2. Write `scripts/deploy.py` around `FabricWorkspace` + `publish_all_items`.
-  3. Write `parameter.yml` with the lakehouse/workspace `find_replace` rules.
-  4. Declare `item_type_in_scope` per step in `conf/deploy.yaml`.
+- `fabric-cicd` is a runtime dependency (`pyproject.toml`).
+- `fabric/` exists and is deployed with `scripts/deploy.py` (`publish_all_items`, create-or-update):
+  - `fabric/bronze/Ingest_Bronze.Notebook/`
+  - `fabric/ops/Enable_Bronze_CDF.Notebook/`
+- **`parameter.yml` is still missing.** The notebook metadata stores the current lakehouse and
+  workspace GUIDs. Publishing to this same workspace works; publishing to a recreated workspace
+  requires the `find_replace` rules in section 5.
+- **`Files/_config/` is not part of `fabric-cicd`.** The bronze notebook reads `manifest.csv` and
+  `ingest.json` from the lakehouse `Files/_config/`; upload them with `fab cp` (see the runbook,
+  setup step 10). A deployed item is a definition, not its runtime files.
+- The same applies to `Files/reference/`: the committed TLC code and zone lookups under
+  `conf/reference/` are uploaded with `fab cp` when a gold notebook consumes them.
+- Next: add `fabric/silver/Build_Silver.Notebook/` and publish it with
+  `scripts/deploy.py --types Notebook`.
 
 ## 9. Troubleshooting: `PyToIPynbFailure` on deploy
 
