@@ -5,18 +5,36 @@
 
 ## Status snapshot
 
-- **Updated**: 2026-11-30
+- **Updated**: 2026-12-04
 - **Tenant**: `estudiantes.untref.edu.ar` (UNTREF student tenant)
 - **Account**: student account (no Entra directory roles)
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active
   - id: `f616ebbe-70ae-40e8-b65c-76d8a86d3216`
   - display name: `Trial-20261127T190037Z-wOCDp3Ohh0C6aWhtwhGQIA`
   - started 2026-11-27, ~56 days left as of 2026-11-30 (expires ~2027-01-25)
-- **Workspace**: `fabric-ml-poc`, id `a0d89c17-b828-455b-9ecc-efd5a056129a`, licensing `Trial`
-- **Lakehouse**: `lh_poc`, id `e78d1147-d8c8-49f3-be5d-7b43cd4cb468`
+- **Workspace**: `ws_dataplatform_dev`, id `a0d89c17-b828-455b-9ecc-efd5a056129a`, licensing `Trial`
+  - Renamed in place from `fabric-ml-poc`; the workspace id is unchanged.
+  - Layout (workspace folders, D33):
+    ```text
+    ws_dataplatform_dev
+    ├── bronze/   lh_bronze (schema-enabled) + Ingest_Bronze notebook
+    ├── silver/   lh_silver (schema-enabled)
+    ├── gold/     lh_gold (schema-enabled)
+    └── ops/      reserved for pipelines / monitoring
+    ```
+- **Lakehouses (one per medallion layer, D33)**: `lh_bronze`, `lh_silver`, `lh_gold`, each inside its
+  layer folder. All are **schema-enabled** (`enableSchemas=true`); the default `dbo` schema is
+  available and future source/domain schemas can be added.
+  - Gold is a **lakehouse**, not a Warehouse, because it feeds the Spark/ML pipeline (D33).
+  - The advanced-analytics/ML workspace (`ws_analytics_dev`) is deferred; it will consume `lh_gold`.
 - **Dataset**: NYC TLC trip records (official source), history from 2011-01; critical-path bulk
   ingestion 2019-02 → 2026-07, August 2026 produced by the replay; target `completed_trips` per
   channel × hour. See `docs/architecture-decisions.md`.
+- **Ingestion manifest**: `conf/manifest.csv` — 360/360 files present for 2019-02 → 2026-07
+  (4 services × 90 months), ~44.5 GiB raw (47.7 GB), `fhvhv` ≈ 40.9 GB.
+- **Bronze**: one table per service (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`),
+  partitioned by `year_month`. The legacy `bronze_file` holds the yellow 2026-07 slice (3,530,109
+  rows, idempotent). Bulk ingestion is running: instance `98e64f9a-66b3-46b1-8464-2043e117d307`.
 
 ## Objective
 
@@ -37,11 +55,16 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-11-30 | No Terraform in the PoC | The trial capacity is not an ARM resource and the Fabric provider does not support trials; `fab`/REST cover the control plane. |
 | 2026-11-30 | `fabric-cicd` for the data plane | Definitions deploy from Git without wiring the workspace to a repository. |
 | 2026-11-30 | Real-time replay window: **August 2026** | 31 days, 2,976 cycles at 15 minutes; bulk ingestion stops at 2026-07, August is produced by the replay. |
+| 2026-12-03 | Capacity resolution is **deterministic** | `auto` used to take the first `FTL*`/`F*` match; now an explicit name or `FABRIC_CAPACITY` wins and ambiguity is an error. |
+| 2026-12-03 | Ingestion **manifest generated** from the official source | 360/360 files present (4 services × 90 months), ~44.5 GiB raw; recorded in `conf/manifest.csv`. |
+| 2026-12-04 | Medallion topology: **one workspace, 3 lakehouses** (D33) | `lh_bronze` / `lh_silver` / `lh_gold`, all schema-enabled. Layer separation as items without the overhead of per-layer workspaces; gold stays a lakehouse for the ML path. Analytics workspace deferred. |
+| 2026-12-04 | Workspace folders `bronze` / `silver` / `gold` / `ops` | Items grouped per layer. Folders are organizational only (no permission or GUID-reference change); `fabric-cicd` mirrors repo subfolders into workspace folders. |
 
 ## Environment layout (current)
 
 ```text
 AGENTS.md           # agent conventions and hard rules
+.github/            # issue/PR templates (CI workflow pending)
 .gitignore
 .gitattributes      # EOL normalization
 .editorconfig       # editor defaults
@@ -50,6 +73,16 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
+conf/
+  fabric.toml       # capacity (deterministic), workspace, folders, medallion lakehouses
+  manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
+fabric/             # item definitions in Git format; subfolders mirror workspace folders
+  bronze/
+    Ingest_Bronze.Notebook/
+scripts/
+  bootstrap.py      # workspace + folders + 3 schema-enabled lakehouses (idempotent)
+  manifest.py       # regenerate conf/manifest.csv with one HEAD per file
+tests/              # pytest (bootstrap capacity/folder/lakehouse config, manifest helpers)
 docs/               # documentation
   runbook.md        # this file
   nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
@@ -75,17 +108,27 @@ uv run fab api -X get capacities --json
 # 5. Point the CLI at the trial capacity
 uv run fab config set default_capacity "<trial-display-name>"
 
-# 6. Create the workspace
-uv run fab mkdir "fabric-ml-poc.Workspace" --json
+# 6. Create the workspace, the folders, the three medallion lakehouses and (idempotently) everything else
+uv run python scripts/bootstrap.py
 
-# 7. Create the lakehouse
-uv run fab mkdir "fabric-ml-poc.Workspace/lh_poc.Lakehouse" --json
+# 7. Verify
+uv run fab ls "ws_dataplatform_dev.Workspace" --json
 
-# 8. Verify
-uv run fab ls "fabric-ml-poc.Workspace" --json
-
-# 9. Install pre-commit hooks (once)
+# 8. Install pre-commit hooks (once)
 uv run pre-commit install
+```
+
+The manual equivalent of step 6 (folders + schema-enabled lakehouses):
+
+```powershell
+uv run fab mkdir "ws_dataplatform_dev.Workspace" -P capacityName="<trial-display-name>" --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/bronze.Folder" --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/silver.Folder" --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder"   --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/ops.Folder"    --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse" -P enableSchemas=true --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse" -P enableSchemas=true --json
+uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"     -P enableSchemas=true --json
 ```
 
 ## Quality tooling
@@ -93,8 +136,9 @@ uv run pre-commit install
 - **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format .`
 - **mypy** — type checking (pragmatic, non-strict): `uv run mypy .`
 - **pytest** — tests: `uv run pytest`
-- **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`
+- **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`/`master`
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
+- `fabric/` is excluded from ruff/mypy: item definitions are serializations, not importable modules.
 
 ## Gotchas / lessons
 
@@ -115,35 +159,69 @@ uv run pre-commit install
   was applied.
 - **Two capacities exist in the tenant.** `FTL64` (trial, used here) and `PP3`
   ("Premium Per User - Reserved", unused).
+- **A REST-created lakehouse is not schema-enabled by default.** `fab mkdir` (and
+  `POST /lakehouses`) create a non-schema lakehouse unless `-P enableSchemas=true` is passed.
+  Fabric cannot enable schemas in place, so a lakehouse created without it must be recreated
+  (empty) before use. `scripts/bootstrap.py` detects this and prints the exact command instead of
+  deleting anything.
+- **`capacity = "auto"` is deterministic.** It resolves only when exactly one `FTL*`/`F*`
+  capacity exists; with several it errors and asks for `FABRIC_CAPACITY` or an explicit
+  `capacity` in `conf/fabric.toml`. `PP3` is not a Fabric capacity, so auto still resolves to
+  `FTL64` — but the explicit pin is preferred.
+- **Workspace rename without a console.** `fab set -q displayName` prompts interactively and fails
+  headless; use `fab api -X patch workspaces/{id} -i <json-file>`.
+- **Moving an item into a folder.** `fab mv` does not support same-workspace moves into a folder
+  (`UnsupportedCommand`). Use the REST Move Item API:
+  `POST /v1/workspaces/{wsId}/items/{itemId}/move` with `{"targetFolderId": "<folderId>"}`. Child
+  items (e.g. the lakehouse SQL endpoint) move with the parent. `fab exists` is the reliable way to
+  test for a folder.
+- **`rg` skips `.venv`** because it is gitignored; use `rg -uu` when inspecting installed packages.
+- **In a schema-enabled lakehouse, `Tables` lists schemas, not tables**; tables live under
+  `Tables/<schema>` (e.g. `Tables/dbo/bronze_yellow`).
+- **`fab job run` does not return notebook stdout**; write a result to `Files/` and fetch it with
+  `fab cp "<ws>/<lh>.Lakehouse/Files/<path>" "<local>"`.
+- **Bronze schema drift.** Services change columns/types across months (fhv `PUlocationID`
+  type/nullability in 2019-05/06, yellow `airport_fee`/`Airport_fee`, 2025 `cbd_congestion_fee`).
+  The ingester aligns each write to the table's existing schema (cast + nulls) and enables Delta
+  schema evolution; otherwise Delta fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
+- **The repository keeps the Fabric Git-format `notebook-content.py`**, not `.ipynb`. `.ipynb` is
+  a temporary `fab import` artifact and is gitignored.
 
 ## Verified milestones
 
 - [x] Fabric trial active (64 CU, expires ~2027-01-25)
 - [x] CLI authenticated against the tenant
 - [x] Capacity discovery via REST
-- [x] Workspace created on the trial capacity, from CLI
-- [x] Lakehouse created inside the workspace, from CLI
+- [x] Workspace `ws_dataplatform_dev` created on the trial capacity, from CLI
+- [x] Ingestion manifest generated: 360/360 files present, ~44.5 GiB (2019-02 → 2026-07)
+- [x] Medallion lakehouses `lh_bronze` / `lh_silver` / `lh_gold` created schema-enabled, from CLI
+- [x] Workspace folders `bronze` / `silver` / `gold` / `ops` created; items moved in; bootstrap folder-aware
+- [x] Vertical slice: `yellow` 2026-07 → `lh_bronze.dbo.bronze_file`, 3,530,109 rows; size/etag verified; idempotent rerun
+- [x] `fabric/bronze/Ingest_Bronze.Notebook/` deployed and run with `fab` (no clickops)
+- [x] Generalised bronze ingester: manifest+config driven, one table per service, resumable; Git-format `notebook-content.py` source
+- [ ] Bulk bronze ingestion (2019-02 → 2026-07, all services) — running, instance `98e64f9a-66b3-46b1-8464-2043e117d307`
 
 ## Next steps
 
 - [x] Commit the foundation on `feat/repo-foundation` (never `main`).
 - [x] Add a minimal `README.md` and the `tests/` scaffold.
 - [x] Decide the dataset and target: NYC TLC, `completed_trips` per channel × hour.
-- [ ] Add `.github/workflows/ci.yml` (ruff, mypy, pytest) once there is code to run.
+- [x] Idempotent `scripts/bootstrap.py`: workspace + folders + three schema-enabled medallion lakehouses.
+- [x] Generate `conf/manifest.csv`: 360/360 files present, 2019-02 → 2026-07 (~44.5 GiB raw).
+- [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
+- [ ] Add `.github/workflows/ci.yml` (ruff, mypy, pytest).
 - [ ] Branch protection on GitHub `main` — requires Pro/org or a public repo; the local guard is the pre-commit hook.
-- [ ] Turn the ad-hoc `fab` commands into an idempotent `bootstrap` script.
 - [ ] Add `deploy` / `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
-- [ ] Reset to a clean slate: remove the current scaffold before building the pipeline.
 - [ ] Build the medallion pipeline: bronze -> silver -> gold, then train (MLflow) -> register -> batch score.
+- [ ] Later: `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` (D33).
 
 ## Open decisions
 
 - Exact gold feature list.
-- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
-  optional 2011–2019 backfill.
-- Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
-  fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
+- Scheduler overlap behavior (the scheduler supports 1–720 min; there is no automatic
+  serialization) and schedule expiry after 90 days without a login; Reflex event triggers; capacity
+  suspend on `FTL`.
 - Visualization: notebooks only, or an external Python/R app.
 - Whether the zone flow graph ships as a gold artifact.
 

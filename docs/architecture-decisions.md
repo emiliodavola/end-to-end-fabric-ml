@@ -15,7 +15,8 @@
 - Capacity is a **Fabric trial FTL64**: 64 CUs, started 2026-11-27, **expires around
   2027-01-25**. Today is 2026-11-30, so ~56 days remain. The expiry is a hard deadline.
 - The team is **one person**, part-time. The plan must fit that, not an imaginary team.
-- Workspace `fabric-ml-poc`, lakehouse `lh_poc`.
+- Workspace `ws_dataplatform_dev`; lakehouses `lh_bronze`, `lh_silver`, `lh_gold` (one per
+  medallion layer, D33).
 - The Fabric trial is the **only** manual (portal) step. It is one-time and already done.
 
 ## 2. Dataset (self-contained summary)
@@ -50,7 +51,7 @@ IDs** (`PULocationID`/`DOLocationID` null count = 0). 2010-12 and earlier use a 
 | 2011-01 | 19 | modern names, zones populated |
 | 2019-01 | 19 | |
 | 2025-06 | 20 | + `cbd_congestion_fee` |
-| 2026-09 | 21 | + `request_source` |
+| 2026-07 | 21 | + `request_source` (measured in the bronze slice) |
 
 Column counts above are **yellow's**. Green has 21 columns (adds `ehail_fee`, `trip_type`, no
 `Airport_fee`); fhvhv has 25 (request/on-scene times, `trip_miles`/`trip_time`, `driver_pay`, the
@@ -241,10 +242,24 @@ Counts stay in trips.
 | **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `valid_for_eta`, `rejection_reasons`) — rejected rows are kept |
 | **Gold** | Aggregates and features | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring`, `gold_replay_ledger` |
 
-Bronze must stay raw so silver can be rebuilt when the criteria change. In the replay there are
-**two bronze tables**: `bronze_file` (monthly ingestion; **partitioned by `(service, year-month)`**,
-with the etag stored as metadata for change detection) and `bronze_slice` (replay slices, see D20).
-There is no separate “landing” zone: bronze is the raw landing.
+Bronze must stay raw so silver can be rebuilt when the criteria change. Monthly ingestion writes
+**one bronze table per service** — `bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv` —
+each partitioned by `year_month`, with the source schema untouched plus the technical metadata
+(`_source_url`, `_etag`, `_ingested_at`, `_batch_id`). Keeping one table per service avoids a union
+schema, which is a silver transformation. The replay uses `bronze_slice` (see D20). There is no
+separate “landing” zone: bronze is the raw landing.
+
+Each monthly write is aligned to the table's current schema (cast to the existing column types,
+fill missing columns with null) and enables Delta schema evolution for new columns. Month-to-month
+schema drift — for example fhv `PUlocationID` type/nullability in 2019-05/06, yellow's
+`airport_fee`/`Airport_fee` casing, and the 2025 `cbd_congestion_fee` — therefore does not break
+ingestion with `DELTA_FAILED_TO_MERGE_FIELDS`.
+
+The medallion is implemented as **three separate schema-enabled lakehouses** — `lh_bronze`,
+`lh_silver`, `lh_gold` — in one workspace (D33). Each lakehouse is schema-enabled
+(`enableSchemas=true`) so source or domain schemas can be added within a layer; the medallion
+layers themselves are separate items, not schemas inside a single lakehouse. Gold is a lakehouse,
+not a Warehouse (D33).
 
 ### D7 — Ingestion and idempotency (monthly) `[decided]`
 
@@ -387,6 +402,10 @@ is ≈ **50 GB**; 2023-01 → 2026-07 ≈ 24 GB; fhvhv dominates the full set (~
 August is not bulk-ingested (replay slices only). The stored footprint (bronze + silver + gold +
 slices) is larger than the raw files: plan the OneLake limit against **~2× the critical-path set
 (≈100 GB)**, and add the optional 2011–2019 backfill (~20 GB raw) only if it is done (D27).
+
+**Measured (2026-12-03, `conf/manifest.csv`)**: the 2019-02 → 2026-07 set is 360 files and
+**47.75 GB decimal (44.5 GiB)** raw, of which `fhvhv` is 40.86 GB. All 360 files were present
+(no missing month in the critical-path range).
 
 ### D16 — Zone flow graph `[open]`
 
@@ -556,9 +575,10 @@ measure before promising freshness.
 
 ### D28 — Staged ingestion and training window `[decided]`
 
-- **Stage 1 (critical path)**: bulk-ingest **2019-02 → 2026-07** (~50 GB: train + val) into
-  `bronze_file` and build silver. **August 2026 is not bulk-ingested**: it is produced by the
-  15-minute replay (D9) into `bronze_slice`. Within this range every channel has every month
+- **Stage 1 (critical path)**: bulk-ingest **2019-02 → 2026-07** (~50 GB: train + val) into the
+  per-service bronze tables (`bronze_<service>`) and build silver. **August 2026 is not
+  bulk-ingested**: it is produced by the 15-minute replay (D9) into `bronze_slice`. Within this
+  range every channel has every month
   (yellow, green, fhv and fhvhv are continuous 2019-02 → 2026-07).
 - **Stage 2 (optional)**: backfill 2011-01 → 2019-01 (~20 GB). It only adds *total* history
   (yellow, plus green from 2014 and fhv from 2015), not four-channel history, so it is not on the
@@ -623,6 +643,40 @@ injection asserts a decision:
 | Data-quality fault | force a null-zone spike for some hours | data-quality alert, not a model retrain |
 | Pipeline outage | skip a block of slices | ledger marks them missing, backfill in order, no false alarm |
 
+### D33 — Workspace and medallion topology `[decided]`
+
+One workspace, one schema-enabled lakehouse per medallion layer. This is the
+"multiple lakehouses for layers" variant of the one-workspace-per-data-product pattern.
+
+| Layer | Item | Type |
+|---|---|---|
+| Bronze | `lh_bronze` | Lakehouse (schema-enabled) |
+| Silver | `lh_silver` | Lakehouse (schema-enabled) |
+| Gold | `lh_gold` | Lakehouse (schema-enabled) |
+
+- **Why one workspace:** a one-person / one-data-product PoC does not need per-layer workspace
+  isolation. Workspaces are the unit of permission, capacity assignment and deployment; splitting
+  the medallion into three workspaces multiplies that overhead without a present benefit.
+- **Why separate lakehouses (not one lakehouse with `bronze`/`silver`/`gold` schemas):** item-level
+  separation gives clearer boundaries, independent OneLake paths, and the option of different
+  permissions or compute per layer, at a small operational cost. Schemas inside one lakehouse remain
+  a valid simpler alternative.
+- **Gold is a lakehouse, not a Warehouse.** The gold layer feeds the Spark/ML pipeline (features,
+  predictions, monitoring); a Warehouse is T-SQL-first and is the right choice only for a SQL/BI-first
+  gold (star schema, RLS/CLS, Power BI). A Warehouse can be added on top later for BI; it does not
+  replace the ML-serving gold.
+- **Advanced analytics is deferred.** The ML/analytics data product will get its own workspace
+  (`ws_analytics_dev`) that consumes `lh_gold` via a shortcut or four-part referencing, because
+  Fabric ML experiments and models are workspace items and their lifecycle/permissions differ from
+  ingestion. That split is not part of this phase.
+- **Workspace folders.** Items are grouped into `bronze`, `silver`, `gold` and `ops` workspace
+  folders. Folders are organizational only: they do not change permissions (workspace-level) or
+  item references (GUID-based). `fabric-cicd` mirrors the repository folder hierarchy into
+  workspace folders, so the repository layout should match.
+- **When to move to workspace-per-layer:** only for regulatory requirements or strict separation of
+  duties, where each layer needs its own security and capacity boundary. The same triggers apply to
+  splitting additional data products into their own workspaces.
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.
@@ -650,7 +704,7 @@ injection asserts a decision:
 | Phase | Target | Content | Exit gate |
 |---|---|---|---|
 | 0. Verify | 12-01 → 12-05 | Months/etags for the full 2019-02 → 2026-07 range (manifest built programmatically, one HEAD per month), OneLake limit, scheduler limits/identity (confirm the 15-minute cadence and overlap behavior), benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
-| 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-07 into `bronze_file`, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
+| 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-07 into per-service `bronze_<service>` tables, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
 | 2. Gold + baselines | 12-13 → 12-18 | Hourly and daily gold with the DST grid, origin-relative features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ hours = 0; leakage test passes |
 | 3. Model | 12-19 → 12-21 | 168-hour path, windows W1–W3, intervals by simulation | MASE per channel beats lag-7 on val |
 | 4. Monitoring | 12-22 → 12-23 | `R_k`, calibrate δ/N, trigger tests via fault injection on the August replay, staging/champion | Trigger fires on injected faults and stays quiet on normal August weeks |
@@ -667,7 +721,12 @@ early phases to slip; the "replay what fits + backtest the rest" fallback (D9) i
 ## 6. Repository layout
 
 ```
-fabric/                 # item definitions (notebooks, pipelines) in Git format
+fabric/                 # item definitions in Git format; subfolders mirror workspace folders
+  bronze/               # lh_bronze (via bootstrap) + Ingest_Bronze notebook
+  silver/               # lh_silver
+  gold/                 # lh_gold
+  ops/                  # pipelines and monitoring (future)
+conf/fabric.toml        # capacity, workspace, folders, medallion lakehouses
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
 conf/deploy.yaml        # capacity, workspace, lakehouses, item names
 scripts/bootstrap.py    # workspace + lakehouses + schemas (idempotent)

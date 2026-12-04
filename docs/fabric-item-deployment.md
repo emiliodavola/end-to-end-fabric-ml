@@ -121,6 +121,9 @@ fabric/
   at the repository root.
 - Fabric item definitions may be nested in workspace subfolders; the folder immediately around each
   item must still be `<ItemName>.<ItemType>`.
+- Workspace folders: `fabric-cicd` creates the workspace folder hierarchy from the repository
+  subfolders (supported since v0.1.13). Folder-level publish filters (`folder_path_to_include`,
+  `folder_path_exclude_regex`) are experimental and mutually exclusive.
 
 ## 4. Publishing
 
