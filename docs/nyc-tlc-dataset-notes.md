@@ -254,6 +254,8 @@ not the `int32`/`int64` mismatch, and it will not merge `Airport_fee` with `airp
 
 - 68,352 zero-duration rows and 231 negative durations.
 - 275,565 negative fares (**6.37 %**), concentrated in Flex Fare (73 %) and dispute (17 %).
+- Of the negative-fare rows, ≈91 % still have positive duration and distance (they are refunds of
+  real trips, not corrupt rows).
 - `cbd_congestion_fee`: 3.12 M rows at 0.75, 1.15 M at 0.00, and **49,930 at −0.75**.
 - FHV: 80.53 % null pickup zone, so FHV contributes almost nothing to zone-level analysis.
 

@@ -137,8 +137,9 @@ the **counting** rule of D3, which is deliberately different (it does not filter
 - **Outliers dominate raw statistics.** `trip_distance` max = 261,262 miles; duration max =
   515,766 s (~6 days). Pearson(duration, distance) over the raw file = 0.0035; on a clean window
   (1–5 mi, 1–60 min) = 0.596. Pearson(fare, distance) on a clean window = 0.9296.
-- **Negative fares are real trips.** 6.37 % of yellow rows have `fare_amount < 0`, and 91 % of
-  them have positive duration and distance (refunds). Money filters belong to ETA, not counting.
+- **Negative fares are real trips.** 6.37 % of yellow rows have `fare_amount < 0`, and most of
+  them have positive duration and distance (refunds; measured ≈91 %, dataset-notes §6.4). Money
+  filters belong to ETA, not counting.
 - **`cbd_congestion_fee`** in yellow June 2025: 3.12 M at 0.75, 1.15 M at 0.00, and 49,930 at
   **−0.75** (negative fee).
 - **Stray rows outside the file month.** September 2026 has 22 rows outside September (3,876,044
@@ -204,7 +205,7 @@ happened and cannot separate "nobody asked" from "no car was available".
 **Counting rule (all channels)**: `duration > 0` **and** `duration <= D_max = 2 h`.
 
 - **No zone condition.** Zones are not required to count a trip (D24); they are a feature.
-- Do **not** drop negative fares: 91 % of them are real trips with a refund.
+- Do **not** drop negative fares: most of them are real trips with a refund (dataset-notes §6.4).
 - `D_max = 2 h` is `[decided]`: measured yellow p99 = 71 min and p99.9 = 109 min, so 2 h covers
   ~99.9 % of trips while bounding the truth delay of an hour (D25).
 
@@ -269,7 +270,10 @@ There is no separate “landing” zone: bronze is the raw landing.
 August 2026 has all four services published. The live window is 31 days = 744 hours = **2,976
 15-minute cycles** and **2,976 channel-hour rows** (744 × 4; the two figures coincide by
 arithmetic, not by meaning). Train and val are **bulk-ingested**; **August is not bulk-ingested**
-— it is produced by the 15-minute replay (D9). Bulk ingestion therefore stops at 2026-07.
+— it is produced by the 15-minute replay (D9). Bulk ingestion therefore stops at 2026-07. `val`
+(2026-06 → 2026-07) is used for **selection and calibration only**; the promotion holdout is
+**August live itself** (unseen by every model, walk-forward), so no part of `val` is reserved
+(D22, M3).
 
 ### D9 — Replay cadence and execution `[decided]`
 
@@ -295,10 +299,10 @@ The medallion runs every **15 minutes** during the live month, in **real time**:
   end to avoid the 20-minute idle tail.
 - The runner is a **Fabric scheduled pipeline every 15 minutes**, created through the REST
   scheduler API (no laptop, no VPS). Set the schedule end date before the trial expiry.
-- **Cadence contingency**: the 15-minute interval is confirmed in Phase 0 (scheduler minimum
-  interval and overlap behavior, §7). If the platform enforces a longer minimum, fall back to the
-  longest allowed interval and scale the cycle count and slice size accordingly; never run a
-  laptop-driven loop.
+- **Cadence (A5, decided)**: Phase 0 creates a throwaway pipeline scheduled every 15 minutes for
+  ~1 hour and counts firings and overlap behavior. If Fabric supports a ≤ 15-minute minimum, use
+  15 minutes (primary). If the minimum is longer, fall back to the longest allowed interval and
+  batch `interval/15` slices per cycle (adaptive cadence) — never run a laptop-driven loop.
 - The cycle must be idempotent and skip when the previous one is still running (D20).
 
 ### D10 — Monitoring and retraining `[decided]`
@@ -317,12 +321,13 @@ The medallion runs every **15 minutes** during the live month, in **real time**:
   - *Regime shift* (a sustained year-over-year decline measured on the series) → this is what
     justifies retraining.
 - Retraining is **champion/challenger**: train, compare against the current model on a holdout,
-  promote only if it wins (D22). Never auto-promote.
+  promote only if it wins. Promotion is the **guarded auto-promotion in D22**: a winner can become
+  `champion` automatically only when every guard passes; otherwise it stays in `staging`.
 - **Orchestration**: when the trigger fires, the monitoring step calls the `train-challenger`
-  pipeline via `POST /items/{id}/jobs/instances`. The challenger is registered to `staging`
-  automatically (D22); promotion to `champion` is a manual CLI step the operator performs while
-  reviewing the trace. During the unattended month the champion stays fixed unless the operator
-  promotes a staging model.
+  pipeline via `POST /items/{id}/jobs/instances`. The challenger trains on the frozen training
+  window plus the observed series up to the trigger origin (point-in-time; never on the holdout),
+  is registered to `staging` automatically, and is **auto-promoted to `champion` only through the
+  guards in D22**.
 
 ### D11 — Anti-clickops map `[decided]`
 
@@ -462,17 +467,29 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
   `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
   Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 31 days.
 
-### D22 — Model promotion aliases `[decided]`
+### D22 — Model promotion: aliases and guarded auto-promotion `[decided]`
 
-Two registry aliases:
+Registry aliases:
 
-- `staging`: assigned automatically when a challenger passes a pre-registered rule on a **holdout
-  later than both models' training cut** (e.g. the last 14 days), with a minimum relative
-  improvement (Diebold–Mariano or a fixed margin; ties go to the champion).
-- `champion`: promoted **manually** by CLI/REST, recording who and when.
+- `staging`: assigned automatically when a challenger passes the pre-registered rule.
+- `champion`: the model that issues the daily forecast.
+- `champion_prev`: the previous champion, kept for one-step rollback.
 
-This resolves the apparent conflict between “never auto-promote” (D10) and “no human on call”
-(D9).
+**Holdout (M3)**: promotion is judged on a **holdout neither model saw**. Because no part of `val`
+is reserved, the holdout is the **August live series** (walk-forward from the trigger origin), not
+June–July. `val` stays for selection and calibration only.
+
+**Guarded auto-promotion (A3)**: a challenger becomes `champion` automatically only when **all**
+of these hold:
+
+1. it wins on the unseen holdout by at least the pre-registered relative margin;
+2. the gain is significant (Diebold–Mariano; ties go to the champion);
+3. at most **one promotion per 7 days**;
+4. the previous champion is kept as `champion_prev` for a one-step rollback;
+5. the decision is logged with the trigger context and the metric snapshot.
+
+Anything that fails a guard stays in `staging`. The operator can still promote or roll back
+manually via CLI/REST, recording who and when.
 
 ### D23 — Forecast product: a 168-hour path, issued daily `[decided]`
 
@@ -580,6 +597,32 @@ optimistic; the build must finish by ~2026-12-20 for a full real-time August run
   API. Resources and cell outputs are not deployed.
 - Full reference: [`fabric-item-deployment.md`](fabric-item-deployment.md).
 
+### D31 — Schedules `[decided]`
+
+Three schedules plus maintenance, all created through the REST scheduler API (no laptop):
+
+| Schedule | Cadence | Purpose | Ref |
+|---|---|---|---|
+| Replay pipeline | every 15 min (primary; Phase 0-confirmed, adaptive fallback) | one `bronze_slice` → silver → gold cycle | D9 |
+| Forecast issuance | daily 00:00 America/New_York (`Eastern Standard Time`) | one 168-hour forecast path | D23 |
+| Retraining | on demand, invoked by the monitor when the trigger fires | `train-challenger` → `staging` → guarded promote | D10, D22 |
+| Maintenance | daily | `OPTIMIZE` / `VACUUM` on the Delta tables | D27 |
+
+Set every schedule's end date before the freeze (D26).
+
+### D32 — Fault-injection test plan `[decided]`
+
+The trigger is validated on the August replay (and a copy), not on September data (§2.7). Each
+injection asserts a decision:
+
+| Injection | How | Expected decision |
+|---|---|---|
+| Transient dip | drop one day's volume to ~50 % (one 24-h window) | alert, no retraining (below `N = 3` windows) |
+| Sustained regime shift | drop three consecutive 24-h windows to ~50 % | retraining trigger, then challenger evaluation (D22) |
+| Recurring calendar | inject a holiday-like weekday pattern | feature fix, no retraining |
+| Data-quality fault | force a null-zone spike for some hours | data-quality alert, not a model retrain |
+| Pipeline outage | skip a block of slices | ledger marks them missing, backfill in order, no false alarm |
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.
@@ -606,7 +649,7 @@ optimistic; the build must finish by ~2026-12-20 for a full real-time August run
 
 | Phase | Target | Content | Exit gate |
 |---|---|---|---|
-| 0. Verify | 12-01 → 12-05 | Months/etags for the full 2019-02 → 2026-07 range (manifest built programmatically, one HEAD per month), OneLake limit, scheduler limits/identity, benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
+| 0. Verify | 12-01 → 12-05 | Months/etags for the full 2019-02 → 2026-07 range (manifest built programmatically, one HEAD per month), OneLake limit, scheduler limits/identity (confirm the 15-minute cadence and overlap behavior), benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
 | 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-07 into `bronze_file`, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
 | 2. Gold + baselines | 12-13 → 12-18 | Hourly and daily gold with the DST grid, origin-relative features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ hours = 0; leakage test passes |
 | 3. Model | 12-19 → 12-21 | 168-hour path, windows W1–W3, intervals by simulation | MASE per channel beats lag-7 on val |
@@ -641,8 +684,9 @@ tests/
 ## 7. Open items
 
 - [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the optional 2011–2019 backfill.
-- [ ] Scheduler limits: minimum interval, overlap behavior, identity without an operator, ForEach
-      limits, whether a notebook can be scheduled directly.
+- [ ] Scheduler limits (verify in Phase 0): minimum interval, overlap behavior, identity without an
+      operator, ForEach limits, whether a notebook can be scheduled directly. Primary plan: 15 min
+      (D9); fallback: adaptive cadence (D31).
 - [ ] Whether the trial supports Reflex (event triggers) and capacity suspend.
 - [ ] Exact gold feature list (D21 defines the protocol; the list is still open).
 - [ ] Re-measure the counting funnel without the zone filter (§2.5).

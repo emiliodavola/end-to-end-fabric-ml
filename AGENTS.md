@@ -121,7 +121,8 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
 - Exact gold feature list.
 - Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
   optional 2011–2019 backfill.
-- Scheduler minimum interval and overlap behavior; Reflex event triggers; capacity suspend on `FTL`.
+- Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
+  fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
 - Visualization and whether the zone flow graph ships as a gold artifact.
 
 ## References
