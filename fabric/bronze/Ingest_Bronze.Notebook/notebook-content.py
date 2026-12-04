@@ -75,6 +75,19 @@ processed: int = 0
 skipped: int = 0
 failed: list[dict[str, str]] = []
 per_service: dict[str, int] = {}
+cdf_enabled: set[str] = set()
+
+
+def ensure_cdf(table: str) -> None:
+    """Enable Delta change data feed on an existing table, once per run.
+
+    Args:
+        table: Target table name.
+    """
+    if table in cdf_enabled or not spark.catalog.tableExists(table):
+        return
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
+    cdf_enabled.add(table)
 
 
 def write_progress(current: str) -> None:
@@ -114,6 +127,11 @@ def already_ingested(service: str, year_month: str, etag: str, table: str) -> bo
         return False
     return spark.table(table).where(f"year_month = '{year_month}'").count() > 0
 
+
+# Existing tables keep CDF enabled even when all their months are skipped.
+target_tables: set[str] = {f"bronze_{service}" for service in manifest["service"].unique()}
+for target_table in sorted(target_tables):
+    ensure_cdf(target_table)
 
 for _, row in manifest.iterrows():
     service: str = str(row["service"])
@@ -197,6 +215,7 @@ for _, row in manifest.iterrows():
             .format("delta")
             .saveAsTable(table)
         )
+        ensure_cdf(table)
 
         dest_count: int = spark.table(table).where(f"year_month = '{year_month}'").count()
         if dest_count != src_count:

@@ -1,0 +1,11 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Notebook",
+        "displayName": "Enable_Bronze_CDF"
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "039417a8-3659-49dc-b33c-a65d9ba98d9b"
+    }
+}
