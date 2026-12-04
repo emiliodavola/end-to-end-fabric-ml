@@ -1,0 +1,230 @@
+# Fabric item deployment and notebook format
+
+> Operational reference for authoring and deploying Fabric items from Git with `fabric-cicd`.
+> Complements [`architecture-decisions.md`](architecture-decisions.md) (D30) and the repository
+> rules in [`../AGENTS.md`](../AGENTS.md).
+>
+> Verified against: fabric-cicd 1.4+, Fabric notebook item definition (REST API) and Fabric
+> notebook Git integration docs, 2026-12-03.
+> Units: comma thousands, dot decimals. Dates are ISO (`YYYY-MM-DD`).
+
+## 1. What `fabric-cicd` does
+
+`fabric-cicd` reads a directory containing Fabric item definitions in the **Git representation**
+and calls the Fabric REST API to create or update each item.
+
+- **Create-or-update.** Publishing is idempotent: an existing item is updated in place.
+- **Definitions, not data.** A deployed lakehouse is empty; loading it is a pipeline/notebook job.
+- **Item types are explicit.** Only the types listed in `item_type_in_scope` are touched.
+- **Git integration is optional.** `fabric-cicd` does not need the workspace wired to a repository;
+  it uploads definitions directly.
+- **Orphan deletion is separate and destructive.** `unpublish_all_orphan_items` removes items that
+  exist in the workspace but not in the repository. Call it only in an explicit mode.
+
+## 2. The notebook `.py` is Fabric's Git source format
+
+A Git-integrated Fabric notebook is **not** an importable Python module and **not** a jupytext
+`# %%` script. It is a serialization of the notebook: a header, one marker block per cell, and a
+metadata block per cell.
+
+```text
+# Fabric notebook source
+
+# METADATA ********************
+
+# META {
+# META   "kernel_info": {
+# META     "name": "synapse_pyspark"
+# META   },
+# META   "dependencies": {
+# META     "lakehouse": {
+# META       "default_lakehouse": "47592d55-9a83-41a8-9b21-e1ef44264161",
+# META       "default_lakehouse_name": "Example_LH",
+# META       "default_lakehouse_workspace_id": "2190baad-a374-4114-addd-0dcf0533e69d"
+# META     },
+# META     "environment": {
+# META       "environmentId": "a277ea4a-e87f-8537-4ce0-39db11d4aade",
+# META       "workspaceId": "00000000-0000-0000-0000-000000000000"
+# META     }
+# META   }
+# META }
+
+# CELL ********************
+
+df = spark.sql("SELECT * FROM Example_LH.Table1 LIMIT 1000")
+display(df)
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+```
+
+| Marker | Meaning |
+|---|---|
+| `# Fabric notebook source` | Required first line of the file |
+| `# METADATA` + `# META {...}` | Item metadata (kernel, lakehouse, environment) or cell metadata (language, language group) |
+| `# CELL ********************` | Starts a code cell |
+| `# PARAMETERS CELL ********************` | Starts the parameter cell (the one a pipeline can override) |
+| `# MARKDOWN ********************` | Starts a Markdown cell; its lines are prefixed with `# ` |
+| `# MAGIC` | Prefix for lines of a non-Python cell (SQL, Scala, R) |
+
+The definition part file name depends on the cell language:
+
+| Notebook language | Definition part |
+|---|---|
+| PySpark / Python | `notebook-content.py` |
+| Spark SQL | `notebook-content.sql` |
+| Spark (Scala) | `notebook-content.scala` |
+| SparkR (R) | `notebook-content.r` |
+
+Consequences that matter:
+
+- Editing the `.py` in a normal editor works, but the markers must survive. Dropping or reordering
+  a marker changes the cell structure when Fabric reconstructs the notebook.
+- Cell outputs are never written to Git. Diffs are clean; do not expect outputs in the repository.
+- Local execution of the file is meaningless: the metadata comments are inert to Python, but the
+  file is not the pipeline code — it is the notebook container.
+
+## 3. Repository layout expected by `fabric-cicd`
+
+The `repository_directory` must be the same layout the Fabric Git integration produces: one folder
+per item, named `<ItemName>.<ItemType>`, plus an optional `parameter.yml` at the root.
+
+```text
+fabric/
+├── Gold_Features.Notebook/
+│   ├── .platform
+│   └── notebook-content.py
+├── Train_Model.Notebook/
+│   ├── .platform
+│   └── notebook-content.py
+├── ML_Lakehouse.Lakehouse/
+│   └── ...
+├── Replay_Pipeline.DataPipeline/
+│   ├── .platform
+│   └── pipeline-content.json
+├── ML_Runtime.Environment/
+│   └── ...
+└── parameter.yml
+```
+
+- The folder name supplies the **item name** and **item type**. The type must match a value of
+  `item_type_in_scope` (`Notebook`, `Lakehouse`, `DataPipeline`, `Environment`, ...).
+- `.platform` is the item metadata file Fabric writes. `fabric-cicd` passes it through untouched:
+  it is excluded from text processing (logical-ID, parameter and workspace-ID replacement) and
+  appended as a raw part.
+- `parameter.yml` must sit at the **root** of `repository_directory`, not inside an item folder.
+- The directory must contain **only** source-controlled items plus `parameter.yml`. Do not point it
+  at the repository root.
+- Fabric item definitions may be nested in workspace subfolders; the folder immediately around each
+  item must still be `<ItemName>.<ItemType>`.
+
+## 4. Publishing
+
+All `FabricWorkspace` parameters are keyword arguments.
+
+```python
+from azure.identity import AzureCliCredential
+from fabric_cicd import FabricWorkspace, publish_all_items, unpublish_all_orphan_items
+
+credential = AzureCliCredential()
+
+workspace = FabricWorkspace(
+    workspace_id="<workspace-id>",
+    environment="PROD",
+    repository_directory="fabric",
+    item_type_in_scope=["Notebook", "Lakehouse", "Environment"],
+    token_credential=credential,
+)
+
+publish_all_items(workspace)  # create-or-update every in-scope item
+# unpublish_all_orphan_items(workspace)  # destructive: explicit mode only
+```
+
+- `environment` is required for parameter replacement and must match a key in `parameter.yml`.
+  If the key is absent, replacements are skipped silently.
+- `item_type_in_scope` is the blast radius. Publish the smallest set the step needs; a full
+  workspace publish on every run is unnecessary and slows the loop.
+- `token_credential` can be any `azure.identity` credential (`AzureCliCredential` locally, a
+  service principal in CI).
+
+## 5. Parameterization: the lakehouse and workspace GUIDs
+
+The notebook metadata stores **physical GUIDs** for the default lakehouse and the workspace. If the
+same repository is deployed to a recreated lakehouse or another workspace, the notebook points at
+the old one. `parameter.yml` rewrites those values per environment.
+
+```yaml
+find_replace:
+  - find_value: \#\s*META\s+"default_lakehouse":\s*"([0-9a-fA-F-]{36})"
+    replace_value:
+      PROD: "$items.Lakehouse.ML_Lakehouse.$id"
+    is_regex: "true"
+    item_type: "Notebook"
+
+  - find_value: \#\s*META\s+"default_lakehouse_workspace_id":\s*"([0-9a-fA-F-]{36})"
+    replace_value:
+      PROD: "$workspace.$id"
+    is_regex: "true"
+    item_type: "Notebook"
+```
+
+Rules and gotchas:
+
+- **A regex `find_value` must contain a capture group, and the match must be group 1.** The
+  replacement targets group 1 only; surrounding context is kept.
+- Dynamic tokens resolve at publish time: `$workspace.$id` for the target workspace and
+  `$items.<ItemType>.<ItemName>.$id` for an item in the same deployment.
+- Filters are optional (`item_type`, `item_name`, `file_path`); without a filter the rule applies
+  to every text part, which is a good way to corrupt a pipeline definition. Scope every rule.
+- `.platform` files are **not** parameterized.
+- Notebooks attached to a lakehouse keep the original lakehouse unless this replacement is applied.
+- Environments are **not** parameterized with `find_replace` and can take 20+ minutes to publish.
+
+## 6. Constraints and gotchas
+
+| Constraint | Consequence |
+|---|---|
+| `.py` and `.ipynb` are both valid definitions, but Git-integrated notebooks only support `.py` | The repository keeps `.py`; `.ipynb` is for items exported through the Get Item Definition API |
+| `Resources/` is not source-controlled and is not deployed | A notebook that depends on a manually uploaded resource is hidden clickops |
+| Cell outputs are not stored in Git | Expected; do not try to preserve them |
+| Default lakehouse/workspace are physical IDs | Must be rewritten with `parameter.yml` (section 5) |
+| Environment publishing takes 20+ minutes and ignores `find_replace` | Keep Environments out of the fast deploy loop |
+| `fabric-cicd` deploys definitions, not data | A deployed lakehouse starts empty; loading is a separate job |
+| Folder name is the item identity | A typo creates or updates the wrong item; the diff does not catch it |
+| Publishing is create-or-update | Re-running is safe; the dangerous operation is orphan deletion |
+
+## 7. Recommended authoring workflow
+
+1. Create the notebook once in Fabric, attach the lakehouse/environment, and save it.
+2. Connect the workspace to Git (or export the item definition) and commit it, so Fabric writes the
+   `.platform` and the correctly formatted `notebook-content.py`.
+3. Pull those files into `fabric/<ItemName>.Notebook/` and edit them in the repository from then on.
+4. Add the `find_replace` rules for the lakehouse and workspace IDs before the first deploy to a
+   different workspace.
+5. Publish with `fabric-cicd`; the workspace Git integration stays optional.
+
+Writing the `.platform` and metadata blocks by hand is possible, but the metadata shape is easy to
+get subtly wrong. Let Fabric produce the first copy.
+
+## 8. Status in this repository and next step
+
+- `fabric-cicd` is already a runtime dependency (`pyproject.toml`).
+- There is no `fabric/` directory yet: no item is authored or deployed from Git at this point.
+- The next step is a **clean-slate restart** that implements the medallion architecture (D6) from
+  the documented layout. At that point the deployment work is:
+  1. Create `fabric/<ItemName>.<ItemType>/` per item, with the first copy authored in Fabric.
+  2. Write `scripts/deploy.py` around `FabricWorkspace` + `publish_all_items`.
+  3. Write `parameter.yml` with the lakehouse/workspace `find_replace` rules.
+  4. Declare `item_type_in_scope` per step in `conf/deploy.yaml`.
+
+## References
+
+- Fabric notebook definition (REST): https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/notebook-definition
+- Notebook source control and deployment: https://learn.microsoft.com/en-us/fabric/data-engineering/notebook-source-control-deployment
+- fabric-cicd — Getting started: https://microsoft.github.io/fabric-cicd/latest/how_to/getting_started/
+- fabric-cicd — Item types: https://microsoft.github.io/fabric-cicd/latest/reference/item_types/
+- fabric-cicd — Parameterization: https://microsoft.github.io/fabric-cicd/latest/how_to/parameterization/

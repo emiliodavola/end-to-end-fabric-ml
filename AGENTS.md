@@ -10,12 +10,12 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 
 ## Non-negotiable rules
 
-1. **Anti-clickops.** Provisioning, deployment, and job execution go through `fab`, the Fabric REST APIs, `fabric-cicd`, and `az`/Terraform. No step may require a portal click.
+1. **Anti-clickops.** Provisioning, deployment, and job execution go through `fab`, the Fabric REST APIs, `fabric-cicd`, and `az`. No step may require a portal click. Terraform is not used in the PoC (see "Decisions").
 2. **Idempotent.** Running a bootstrap/deploy command twice must not break anything. Prefer create-or-update semantics.
 3. **Separate `destroy` from `deploy`.** Deleting a workspace deletes its data. Destroy is explicit and guarded.
 4. **No secrets in the repo.** Use environment variables, a local `.env` (gitignored), or a secret store. Never commit tokens, SPN secrets, or connection strings.
 5. **Artifacts in English.** Code, comments, docs, commit messages, and UI strings are English by default.
-6. **Commit the locks.** `uv.lock` and `.terraform.lock.hcl` are committed. Do not commit `.env`, raw data, or local state.
+6. **Commit the locks.** `uv.lock` is committed (and `.terraform.lock.hcl` if Terraform is ever introduced). Do not commit `.env`, raw data, or local state.
 7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
 8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value.
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type.
@@ -36,13 +36,13 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 - **Pre-commit hooks**: run `uv run pre-commit install` once after cloning. Hooks live in `.git/hooks` and are not cloned or committed, so every fresh clone must install them.
 - **Fabric CLI**: `fab` from `ms-fabric-cli`, pinned as a dev dependency; run with `uv run fab`. Zero-install fallback: `uvx --from ms-fabric-cli fab` (note: `uvx fab` resolves to the wrong package). It is also pre-installed in Fabric notebooks.
 - **Deployment library**: `fabric-cicd` is a project dependency, imported by the deploy scripts.
-- **Control-plane IaC**: Terraform or `az`/Bicep (decision pending). Capacity and workspace are ARM/Fabric resources.
+- **Control-plane IaC**: **no Terraform in the PoC**. The capacity is a Fabric trial (portal-only, one-time); the workspace and lakehouse are created with `fab` / REST. Terraform is revisited only on a paid F-SKU with several environments — see [`docs/architecture-decisions.md`](docs/architecture-decisions.md) (D18).
 
 ## Architecture: three planes, two environments
 
 ### Three planes
 
-1. **Control plane** — capacity, workspace, workspace identity, service principal, RBAC, tenant settings, connections. Changes rarely. IaC + `az`.
+1. **Control plane** — capacity, workspace, workspace identity, service principal, RBAC, tenant settings, connections. Changes rarely. `fab` / REST (`az` only if a paid F-SKU capacity must be created).
 2. **Item plane** — notebooks, lakehouses, pipelines, environments, ML experiments/models. Changes every iteration. Git + `fabric-cicd` (`fab deploy`).
 3. **Data plane** — OneLake files, tables, shortcuts. Managed by Spark and pipelines, not by Git.
 
@@ -65,15 +65,22 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ## Repository layout (proposed, not final)
 
 ```text
-infra/        # control plane (Terraform or Bicep) + thin az scripts
-fabric/       # Fabric item definitions in Git format: <Item>.<Type>/
-src/<pkg>/    # importable Python package: ingest, transform, train, score
-scripts/      # deploy / status / destroy wrappers
-conf/         # parameter.yml, deployment-config.yaml
-tests/        # pytest
+fabric/        # Fabric item definitions (notebooks, pipelines) in Git format: <Item>.<Type>/
+conf/          # manifest.csv (ingestion manifest), deploy.yaml (capacity/workspace/items)
+scripts/       # bootstrap, deploy, ingest, replay, status, destroy (idempotent, fab/REST)
+src/<pkg>/     # importable Python package: ingest, transform, train, score
+tests/         # pytest
 docs/
-justfile      # single entrypoint: bootstrap / deploy / run / status / destroy
+justfile       # single entrypoint: bootstrap | deploy | ingest | replay | status | drill | destroy
 ```
+
+There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
+REST). Terraform is reintroduced only on a paid F-SKU with several environments.
+
+Item definitions follow Fabric's Git format: `<ItemName>.<ItemType>/` with `.platform` and the item
+content file. A notebook `.py` is Fabric's Git serialization, not a plain script; see
+[`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) for the format, publishing and
+`parameter.yml` rules.
 
 ## Commands (planned, not yet implemented)
 
@@ -83,8 +90,9 @@ uv run ruff check .
 uv run pytest
 uv run fab auth login                           # user; SPN for CI
 uv run fab ls
-uv run fab deploy --config conf/deployment-config.yaml
-just bootstrap|deploy|status|destroy
+uv run python scripts/bootstrap.py              # workspace + lakehouses + schemas
+uv run python scripts/deploy.py                 # fabric-cicd create-or-update
+just bootstrap|deploy|ingest|replay|status|drill|destroy
 ```
 
 ## Security
@@ -93,12 +101,29 @@ just bootstrap|deploy|status|destroy
 - Secrets via environment/secret store, never in Git.
 - Treat Fabric item definitions as code: review the diff before deploying.
 
+## Decisions
+
+The full record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md); the
+dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
+
+- **Dataset**: NYC TLC trip records from the official source. Ingestion window from 2011-01;
+  critical-path bulk ingestion 2019-02 → 2026-07, August 2026 produced by the 15-minute replay.
+- **Target**: `completed_trips` per channel × hour (cross-sectional total → channel; temporal
+  hour → day → week, 168-hour horizon). No borough in phase 1.
+- **Control-plane IaC**: no Terraform in the PoC. The capacity is a Fabric trial, which is not an
+  ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
+  lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
+- **Deployment**: `fabric-cicd` from `fabric/`; workspace Git integration is optional.
+- **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
+
 ## Open decisions
 
-- Supervised task: classification vs regression; dataset and target — **deferred by the user**.
-- Control-plane IaC: Terraform vs Bicep/`az`.
-- Git-integration-first vs `fabric-cicd` build-environment deploy.
-- Capacity region and SKU.
+- Exact gold feature list.
+- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
+  optional 2011–2019 backfill.
+- Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
+  fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
+- Visualization and whether the zone flow graph ships as a gold artifact.
 
 ## References
 
