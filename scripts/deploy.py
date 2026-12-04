@@ -1,0 +1,144 @@
+"""Idempotent Fabric item deployment with ``fabric-cicd``.
+
+Run with::
+
+    uv run python scripts/deploy.py
+    uv run python scripts/deploy.py --types Notebook --environment DEV
+    uv run python scripts/deploy.py --workspace ws_dataplatform_dev
+
+Publishes the item definitions under ``fabric/`` with create-or-update
+semantics: an existing item is updated in place, and nothing is deleted. Orphan
+deletion is destructive and deliberately not part of this script.
+
+Authentication uses ``DefaultAzureCredential``: an Azure CLI session
+(``az login``), a service principal in ``AZURE_*`` environment variables, or a
+managed identity, whichever is available. ``fab auth login`` is not an Azure
+credential and is not used here; ``fabric-cicd`` needs a ``TokenCredential``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from azure.identity import DefaultAzureCredential
+from fabric_cicd import FabricWorkspace, publish_all_items
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+CONFIG: Path = ROOT / "conf" / "fabric.toml"
+FABRIC_DIR: Path = ROOT / "fabric"
+DEFAULT_ENVIRONMENT: str = "DEV"
+DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
+
+
+def load_config() -> dict[str, Any]:
+    """Load ``conf/fabric.toml``.
+
+    Returns:
+        The parsed configuration mapping.
+    """
+    with CONFIG.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def parse_types(value: str) -> list[str]:
+    """Split a comma-separated item-type list and reject an empty result.
+
+    Args:
+        value: Comma-separated Fabric item types.
+
+    Returns:
+        The non-empty, trimmed item types.
+
+    Raises:
+        SystemExit: If no item type remains.
+    """
+    types: list[str] = [part.strip() for part in value.split(",") if part.strip()]
+    if not types:
+        raise SystemExit("no item types selected")
+    return types
+
+
+def workspace_options(
+    config: dict[str, Any], environment: str, item_types: list[str]
+) -> dict[str, Any]:
+    """Build the ``FabricWorkspace`` keyword options for one deployment.
+
+    Args:
+        config: Loaded ``conf/fabric.toml``.
+        environment: Parameterization environment key.
+        item_types: Fabric item types in scope.
+
+    Returns:
+        Keyword arguments for ``FabricWorkspace``, without the credential.
+
+    Raises:
+        SystemExit: If the workspace name is missing or ``fabric/`` is absent.
+    """
+    workspace_name: str = str(config.get("workspace", "")).strip()
+    if not workspace_name:
+        raise SystemExit("conf/fabric.toml has no `workspace`")
+    if not FABRIC_DIR.is_dir():
+        raise SystemExit(f"missing item directory: {FABRIC_DIR}")
+    return {
+        "workspace_name": workspace_name,
+        "environment": environment,
+        "repository_directory": str(FABRIC_DIR),
+        "item_type_in_scope": item_types,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command-line arguments.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+
+    Returns:
+        The parsed arguments.
+    """
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(
+        description="Deploy Fabric items from fabric/ with fabric-cicd (create-or-update)."
+    )
+    parser.add_argument(
+        "--types",
+        default=",".join(DEFAULT_ITEM_TYPES),
+        help="Comma-separated item types in scope (default: Notebook)",
+    )
+    parser.add_argument("--environment", default=DEFAULT_ENVIRONMENT, help="Parameterization key")
+    parser.add_argument("--workspace", default="", help="Override the configured workspace name")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Publish every in-scope item and return a process exit code.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+
+    Returns:
+        ``0`` when publishing succeeds.
+    """
+    args: argparse.Namespace = parse_args(argv)
+    config: dict[str, Any] = load_config()
+    if str(args.workspace).strip():
+        config["workspace"] = str(args.workspace).strip()
+
+    options: dict[str, Any] = workspace_options(
+        config, str(args.environment), parse_types(str(args.types))
+    )
+    credential: DefaultAzureCredential = DefaultAzureCredential()
+    workspace: FabricWorkspace = FabricWorkspace(token_credential=credential, **options)
+    print(
+        f"Publishing {options['item_type_in_scope']} to "
+        f"{options['workspace_name']} ({options['environment']})..."
+    )
+    publish_all_items(workspace)
+    print("Deploy complete (create-or-update).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
