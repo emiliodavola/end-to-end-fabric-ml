@@ -59,6 +59,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-03 | Ingestion **manifest generated** from the official source | 360/360 files present (4 services × 90 months), ~44.5 GiB raw; recorded in `conf/manifest.csv`. |
 | 2026-12-04 | Medallion topology: **one workspace, 3 lakehouses** (D33) | `lh_bronze` / `lh_silver` / `lh_gold`, all schema-enabled. Layer separation as items without the overhead of per-layer workspaces; gold stays a lakehouse for the ML path. Analytics workspace deferred. |
 | 2026-12-04 | Workspace folders `bronze` / `silver` / `gold` / `ops` | Items grouped per layer. Folders are organizational only (no permission or GUID-reference change); `fabric-cicd` mirrors repo subfolders into workspace folders. |
+| 2026-12-04 | `scripts/deploy.py` + CDF enabled for MLV incremental refresh | `fabric-cicd` create-or-update from `fabric/`; `Enable_Bronze_CDF` sets `delta.enableChangeDataFeed=true` on every `bronze_*` table (verified in `_delta_log`). |
 
 ## Environment layout (current)
 
@@ -202,6 +203,8 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Vertical slice: `yellow` 2026-07 → `lh_bronze.dbo.bronze_file`, 3,530,109 rows; size/etag verified; idempotent rerun
 - [x] `fabric/bronze/Ingest_Bronze.Notebook/` deployed and run with `fab` (no clickops)
 - [x] Generalised bronze ingester: manifest+config driven, one table per service, resumable; Git-format `notebook-content.py` source
+- [x] `scripts/deploy.py`: `fabric-cicd` create-or-update from `fabric/`, no orphan deletion
+- [x] `Enable_Bronze_CDF` deployed and run; `_delta_log` shows `delta.enableChangeDataFeed=true` on all four `bronze_*` tables
 - [ ] Bulk bronze ingestion (2019-02 → 2026-07, all services) — running, instance `80bd740a-c05a-4919-953d-fe1945e4ec0d`
 
 ## Next steps
@@ -214,7 +217,8 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
 - [ ] Add `.github/workflows/ci.yml` (ruff, mypy, pytest).
 - [ ] Branch protection on GitHub `main` — requires Pro/org or a public repo; the local guard is the pre-commit hook.
-- [ ] Add `deploy` / `status` / `destroy` wrappers (`destroy` explicit and guarded).
+- [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
+- [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
 - [ ] Build the medallion pipeline: bronze -> silver -> gold, then train (MLflow) -> register -> batch score.
 - [ ] Later: `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` (D33).

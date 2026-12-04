@@ -224,6 +224,39 @@ get subtly wrong. Let Fabric produce the first copy.
   3. Write `parameter.yml` with the lakehouse/workspace `find_replace` rules.
   4. Declare `item_type_in_scope` per step in `conf/deploy.yaml`.
 
+## 9. Troubleshooting: `PyToIPynbFailure` on deploy
+
+Symptom from `publish_all_items`:
+
+```text
+Error Code: PyToIPynbFailure
+Error Message: Convert data from py to ipynb failed. Detail:
+PyToIPynb: the py format is not correct - Unsupported content # META { ...
+```
+
+The `.py` is valid Python but **not** a valid Fabric Git serialization. `PyToIPynb` is
+strict about the blank-line layout even though the markers are comments. Match the layout the
+service emits:
+
+- one blank line after `# Fabric notebook source`;
+- one blank line after each `# METADATA ********************` marker, before the `# META {` block;
+- one blank line after each `# CELL ********************` marker, before the cell content;
+- two blank lines between the last line of a cell and its trailing `# METADATA` block.
+
+A hand-authored file that omits the blank line after `# CELL` (or the extra blank line before the
+trailing metadata) is rejected even though it imports and runs.
+
+Diagnose by fetching the canonical serialization of a working item and diffing it:
+
+```http
+POST /v1/workspaces/{workspaceId}/items/{itemId}/getDefinition
+{"format": "FabricGitSource"}
+```
+
+The response is an LRO: poll the `Location` header, then `GET {location}/result`, decode the base64
+`definition.parts[].payload`, and compare the marker/blank-line layout (not the code) with the
+repository file. Fix the layout and redeploy.
+
 ## References
 
 - Fabric notebook definition (REST): https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/notebook-definition

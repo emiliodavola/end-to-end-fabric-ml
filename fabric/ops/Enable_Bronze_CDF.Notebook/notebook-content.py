@@ -16,6 +16,7 @@
 # META }
 
 # CELL ********************
+
 # Enable Delta change data feed (CDF) on every bronze_* table in this lakehouse
 # so downstream materialized lake views can refresh incrementally. Safe to run
 # repeatedly: ALTER TABLE ... SET TBLPROPERTIES is idempotent and metadata-only.
@@ -24,6 +25,8 @@
 # an existing table does not backfill history. That is fine here: the first
 # refresh of a materialized lake view is a full refresh anyway.
 import json
+
+from notebookutils import mssparkutils
 
 SCHEMA: str = "dbo"
 # Optional comma-separated extra tables (same lakehouse) to enable CDF on.
@@ -72,7 +75,9 @@ for table in targets:
 missing: list[str] = [table for table in targets if not results[table]]
 if missing:
     raise RuntimeError(f"CDF not enabled on: {missing}")
-print(json.dumps({"cdf_enabled": targets}, indent=2))
+report: dict[str, str] = {table: str(results[table]).lower() for table in targets}
+mssparkutils.notebook.exit(json.dumps({"delta.enableChangeDataFeed": report}, indent=2))
+
 
 # METADATA ********************
 

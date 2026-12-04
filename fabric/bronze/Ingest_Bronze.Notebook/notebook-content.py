@@ -16,6 +16,7 @@
 # META }
 
 # CELL ********************
+
 # Generalised bronze ingester: manifest + config driven, resumable.
 import json
 import os
@@ -278,6 +279,7 @@ print(json.dumps(summary, indent=2))
 
 if failed:
     raise RuntimeError(f"{len(failed)} files failed; see {RESULT_DIR}/bulk_summary.json")
+
 
 # METADATA ********************
 
