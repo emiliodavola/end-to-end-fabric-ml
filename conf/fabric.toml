@@ -1,6 +1,21 @@
 # Fabric targets for the PoC.
-# capacity = "auto" picks the first Fabric capacity (FTL* trial or F* paid) visible to you.
-# Set an explicit capacity display name to override.
-capacity = "auto"
-workspace = "fabric-ml-poc"
-lakehouse = "lh_poc"
+#
+# capacity: empty or "auto" resolves the single Fabric capacity (FTL* trial or
+# F* paid) visible to you and FAILS if there is more than one. Set an explicit
+# display name here, or the FABRIC_CAPACITY environment variable, to pin it.
+capacity = ""
+workspace = "ws_dataplatform_dev"
+
+# Workspace folders keep the item list organised (D33). Every configured folder
+# is created if missing, then each lakehouse is created/checked inside its folder.
+folders = ["bronze", "silver", "gold", "ops"]
+
+# Medallion topology (D33): one schema-enabled lakehouse per layer, each in its
+# own workspace folder. Gold is a lakehouse (not a Warehouse) because it feeds
+# the Spark/ML pipeline. The analytics/ML workspace is deferred.
+enable_schemas = true
+
+[lakehouses]
+lh_bronze = "bronze"
+lh_silver = "silver"
+lh_gold = "gold"

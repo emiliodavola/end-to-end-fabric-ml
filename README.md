@@ -23,12 +23,18 @@ uv run fab ls
 
 ## Status
 
-Early scaffold. The project environment is up (uv project with `fab` and `fabric-cicd` pinned) and
-the trial workspace `fabric-ml-poc` with lakehouse `lh_poc` was created from the CLI.
+Foundation is in place. The project environment is up (uv project with `fab` and `fabric-cicd`
+pinned); the trial workspace `ws_dataplatform_dev` exists with `bronze` / `silver` / `gold` / `ops`
+folders; `scripts/bootstrap.py` idempotently provisions the workspace, the folders and three
+**schema-enabled** lakehouses — `lh_bronze`, `lh_silver`, `lh_gold` (one per medallion layer, each in
+its folder); and `conf/manifest.csv` pins the 360 monthly files of the critical path
+(2019-02 → 2026-07, ~44.5 GiB). The first bronze slice (`yellow` 2026-07, 3,530,109 rows) is loaded
+and idempotent.
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: the pinned ingestion manifest, the medallion pipeline, and the training and scoring flow.
+Next: recreate the lakehouse schema-enabled once, run the Phase 0 checks (OneLake limit, scheduler
+cadence), then a one-month vertical slice before the bulk ingestion and the training/scoring flow.

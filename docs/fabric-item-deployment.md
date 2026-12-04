@@ -121,6 +121,9 @@ fabric/
   at the repository root.
 - Fabric item definitions may be nested in workspace subfolders; the folder immediately around each
   item must still be `<ItemName>.<ItemType>`.
+- Workspace folders: `fabric-cicd` creates the workspace folder hierarchy from the repository
+  subfolders (supported since v0.1.13). Folder-level publish filters (`folder_path_to_include`,
+  `folder_path_exclude_regex`) are experimental and mutually exclusive.
 
 ## 4. Publishing
 
@@ -149,7 +152,10 @@ publish_all_items(workspace)  # create-or-update every in-scope item
 - `item_type_in_scope` is the blast radius. Publish the smallest set the step needs; a full
   workspace publish on every run is unnecessary and slows the loop.
 - `token_credential` can be any `azure.identity` credential (`AzureCliCredential` locally, a
-  service principal in CI).
+  service principal in CI). It is **not** the `fab auth login` session: `fabric-cicd` needs an
+  azure-core `TokenCredential`. `scripts/deploy.py` uses `DefaultAzureCredential`, so authenticate
+  with `az login` (in tenants without subscriptions: `az login --allow-no-subscriptions`) or with
+  service-principal environment variables.
 
 ## 5. Parameterization: the lakehouse and workspace GUIDs
 
@@ -220,6 +226,39 @@ get subtly wrong. Let Fabric produce the first copy.
   2. Write `scripts/deploy.py` around `FabricWorkspace` + `publish_all_items`.
   3. Write `parameter.yml` with the lakehouse/workspace `find_replace` rules.
   4. Declare `item_type_in_scope` per step in `conf/deploy.yaml`.
+
+## 9. Troubleshooting: `PyToIPynbFailure` on deploy
+
+Symptom from `publish_all_items`:
+
+```text
+Error Code: PyToIPynbFailure
+Error Message: Convert data from py to ipynb failed. Detail:
+PyToIPynb: the py format is not correct - Unsupported content # META { ...
+```
+
+The `.py` is valid Python but **not** a valid Fabric Git serialization. `PyToIPynb` is
+strict about the blank-line layout even though the markers are comments. Match the layout the
+service emits:
+
+- one blank line after `# Fabric notebook source`;
+- one blank line after each `# METADATA ********************` marker, before the `# META {` block;
+- one blank line after each `# CELL ********************` marker, before the cell content;
+- two blank lines between the last line of a cell and its trailing `# METADATA` block.
+
+A hand-authored file that omits the blank line after `# CELL` (or the extra blank line before the
+trailing metadata) is rejected even though it imports and runs.
+
+Diagnose by fetching the canonical serialization of a working item and diffing it:
+
+```http
+POST /v1/workspaces/{workspaceId}/items/{itemId}/getDefinition
+{"format": "FabricGitSource"}
+```
+
+The response is an LRO: poll the `Location` header, then `GET {location}/result`, decode the base64
+`definition.parts[].payload`, and compare the marker/blank-line layout (not the code) with the
+repository file. Fix the layout and redeploy.
 
 ## References
 

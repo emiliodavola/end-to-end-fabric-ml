@@ -17,8 +17,8 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 5. **Artifacts in English.** Code, comments, docs, commit messages, and UI strings are English by default.
 6. **Commit the locks.** `uv.lock` is committed (and `.terraform.lock.hcl` if Terraform is ever introduced). Do not commit `.env`, raw data, or local state.
 7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
-8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value.
-9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type.
+8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value. This applies to scripts, tests, and the Python code inside Fabric notebook definitions (`notebook-content.py` / `notebook-content.ipynb`).
+9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type. This applies to scripts, tests, and notebook code.
 10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
 11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`. Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
 
@@ -65,9 +65,10 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ## Repository layout (proposed, not final)
 
 ```text
-fabric/        # Fabric item definitions (notebooks, pipelines) in Git format: <Item>.<Type>/
-conf/          # manifest.csv (ingestion manifest), deploy.yaml (capacity/workspace/items)
-scripts/       # bootstrap, deploy, ingest, replay, status, destroy (idempotent, fab/REST)
+fabric/        # Fabric item definitions in Git format; subfolders mirror workspace folders
+               # (bronze/ silver/ gold/ ops/), each holding <Item>.<ItemType>/ directories
+conf/          # fabric.toml (capacity/workspace/lakehouses), manifest.csv, deploy.yaml
+scripts/       # bootstrap, manifest, deploy, ingest, replay, status, destroy (idempotent, fab/REST)
 src/<pkg>/     # importable Python package: ingest, transform, train, score
 tests/         # pytest
 docs/

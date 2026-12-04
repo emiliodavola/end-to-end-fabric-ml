@@ -101,6 +101,9 @@ scratch/
 
 # --- Fabric -----------------------------------------------------------------
 # Fabric item definitions live in <Item>.<Type>/ folders and MUST be committed.
+# The repository keeps the Git-format source (notebook-content.py, .platform).
+# .ipynb files are temporary imports for `fab import` and must not be committed.
+fabric/**/*.ipynb
 # Do not add ignore rules for *.Notebook/, *.Lakehouse/, *.DataPipeline/, etc.
 
 # --- OS / IDE ---------------------------------------------------------------
