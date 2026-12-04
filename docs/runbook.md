@@ -115,7 +115,15 @@ uv run python scripts/bootstrap.py
 # 7. Verify
 uv run fab ls "ws_dataplatform_dev.Workspace" --json
 
-# 8. Install pre-commit hooks (once)
+# 8. Authenticate Azure CLI for fabric-cicd (separate from fab auth).
+#    This tenant has no Azure subscriptions, so --allow-no-subscriptions is required.
+winget install --id Microsoft.AzureCLI -e
+az login --allow-no-subscriptions
+
+# 9. Publish the item definitions from Git (create-or-update)
+uv run python scripts/deploy.py
+
+# 10. Install pre-commit hooks (once)
 uv run pre-commit install
 ```
 
@@ -139,7 +147,8 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - **pytest** — tests: `uv run pytest`
 - **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`/`master`
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
-- `fabric/` is excluded from ruff/mypy: item definitions are serializations, not importable modules.
+- `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
+  runtime-sensitive `datetime.UTC`); mypy still excludes it.
 
 ## Gotchas / lessons
 
@@ -180,7 +189,16 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - **In a schema-enabled lakehouse, `Tables` lists schemas, not tables**; tables live under
   `Tables/<schema>` (e.g. `Tables/dbo/bronze_yellow`).
 - **`fab job run` does not return notebook stdout**; write a result to `Files/` and fetch it with
-  `fab cp "<ws>/<lh>.Lakehouse/Files/<path>" "<local>"`.
+  `fab cp "<ws>/<lh>.Lakehouse/Files/<path>" "<local>"`. The Job Scheduler API is the same: it
+  returns `status`/`failureReason` but no stdout, and `exitValue` was not surfaced even with
+  `mssparkutils.notebook.exit`.
+- **`fab auth login` is not an Azure credential.** `fabric-cicd` needs an azure-core
+  `TokenCredential`; `scripts/deploy.py` uses `DefaultAzureCredential` (Azure CLI session, a service
+  principal in `AZURE_*`, or managed identity). The `fab` session does not travel to `fabric-cicd`.
+- **Tenant without subscriptions.** `az login` fails with "No subscriptions found"; use
+  `az login --allow-no-subscriptions`. After `winget install Microsoft.AzureCLI`, the current shell
+  may not see `az` yet: restart it or prepend
+  `C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin` to `PATH`.
 - **Bronze schema drift.** Services change columns/types across months (fhv `PUlocationID`
   type/nullability in 2019-05/06, yellow `airport_fee`/`Airport_fee`, 2025 `cbd_congestion_fee`).
   A column that is all-null in the first ingested month is written as `void` (NullType); a later

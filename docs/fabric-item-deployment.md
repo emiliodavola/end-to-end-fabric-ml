@@ -152,7 +152,10 @@ publish_all_items(workspace)  # create-or-update every in-scope item
 - `item_type_in_scope` is the blast radius. Publish the smallest set the step needs; a full
   workspace publish on every run is unnecessary and slows the loop.
 - `token_credential` can be any `azure.identity` credential (`AzureCliCredential` locally, a
-  service principal in CI).
+  service principal in CI). It is **not** the `fab auth login` session: `fabric-cicd` needs an
+  azure-core `TokenCredential`. `scripts/deploy.py` uses `DefaultAzureCredential`, so authenticate
+  with `az login` (in tenants without subscriptions: `az login --allow-no-subscriptions`) or with
+  service-principal environment variables.
 
 ## 5. Parameterization: the lakehouse and workspace GUIDs
 
