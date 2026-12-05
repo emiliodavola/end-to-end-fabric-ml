@@ -1,0 +1,8 @@
+{
+  "services": [],
+  "start_month": "2019-02",
+  "end_month": "2026-07",
+  "horizon_hours": 168,
+  "d_max_hours": 2,
+  "reset_tables": false
+}
