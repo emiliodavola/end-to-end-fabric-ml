@@ -1,0 +1,44 @@
+{
+  "status": "ok",
+  "source": {
+    "workspace": "ws_dataplatform_dev",
+    "lakehouse": "lh_gold",
+    "features_table": "ws_dataplatform_dev.lh_gold.dbo.gold_features",
+    "hourly_table": "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+  },
+  "rows": {
+    "gold_features": 1830528,
+    "gold_demand_hourly": 262816
+  },
+  "services": [
+    {
+      "service": "fhv",
+      "gold_features_rows": 457632,
+      "min_origin": "2019-02-09 00:00:00",
+      "max_origin": "2026-07-25 00:00:00",
+      "gold_demand_hourly_rows": 65704
+    },
+    {
+      "service": "fhvhv",
+      "gold_features_rows": 457632,
+      "min_origin": "2019-02-09 00:00:00",
+      "max_origin": "2026-07-25 00:00:00",
+      "gold_demand_hourly_rows": 65704
+    },
+    {
+      "service": "green",
+      "gold_features_rows": 457632,
+      "min_origin": "2019-02-09 00:00:00",
+      "max_origin": "2026-07-25 00:00:00",
+      "gold_demand_hourly_rows": 65704
+    },
+    {
+      "service": "yellow",
+      "gold_features_rows": 457632,
+      "min_origin": "2019-02-09 00:00:00",
+      "max_origin": "2026-07-25 00:00:00",
+      "gold_demand_hourly_rows": 65704
+    }
+  ],
+  "finished_at": "2026-12-05T19:03:25.895688+00:00"
+}

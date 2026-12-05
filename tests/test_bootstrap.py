@@ -1,11 +1,16 @@
-"""Tests for the deterministic capacity resolution in the bootstrap script."""
+"""Tests for the bootstrap script: capacity, config and parameter rendering."""
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
+from typing import Any
 
 import bootstrap
 import pytest
+import yaml
+
+ROOT: Path = Path(__file__).resolve().parents[1]
 
 
 def _caps(*entries: tuple[str, str]) -> list[dict[str, object]]:
@@ -92,33 +97,170 @@ def test_configured_lakehouses_rejects_empty() -> None:
         bootstrap.configured_lakehouses({"lakehouses": {}})
 
 
-def test_render_parameter_yaml_includes_environment_ids() -> None:
-    """The generated parameter file scopes the lakehouse and workspace ids."""
+def _dataplatform_config() -> dict[str, Any]:
+    """Load the committed dataplatform profile config."""
+    with (ROOT / "conf" / "dataplatform.toml").open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def _analytics_config() -> dict[str, Any]:
+    """Build the analytics profile config used by the issue fixture."""
+    return {
+        "capacity": "",
+        "workspace": "ws_analytics_dev",
+        "folders": ["ml", "ops"],
+        "enable_schemas": True,
+        "source_workspace": "ws_dataplatform_dev",
+        "lakehouses": {"lh_analytics": "ml"},
+        "parameterization": {
+            "workspace_name_source": "ws_dataplatform_dev",
+            "workspace_name_items": ["Analytics_Smoke", "Validate_Analytics"],
+            "lakehouse_items": {"lh_analytics": ["Analytics_Smoke", "Validate_Analytics"]},
+        },
+    }
+
+
+def _rules(text: str) -> list[dict[str, Any]]:
+    """Parse the generated parameter file and return its rule list."""
+    document: dict[str, Any] = yaml.safe_load(text)
+    return list(document["find_replace"])
+
+
+def _rule_key(rule: dict[str, Any]) -> tuple[str, str, tuple[str, ...], str, str]:
+    """Return an order-insensitive key for a single parameter rule."""
+    replace: dict[str, Any] = rule.get("replace_value", {})
+    return (
+        str(rule.get("find_value")),
+        str(replace.get("DEV")),
+        tuple(str(item) for item in rule.get("item_name", [])),
+        str(rule.get("item_type", "")),
+        str(rule.get("is_regex", "")),
+    )
+
+
+def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
+    """The dataplatform rules stay semantically identical to the old output."""
     text: str = bootstrap.render_parameter_yaml(
-        "ws_test",
+        _dataplatform_config(),
         "workspace-id",
         {"lh_bronze": "bronze-id", "lh_silver": "silver-id", "lh_gold": "gold-id"},
     )
-    assert 'DEV: "silver-id"' in text
-    assert 'DEV: "bronze-id"' in text
-    assert 'DEV: "gold-id"' in text
-    assert 'DEV: "workspace-id"' in text
-    assert 'DEV: "ws_test"' in text
-    assert "Build_Silver" in text
-    assert "Ingest_Bronze" in text
-    assert "Build_Gold" in text
-    assert "Validate_Gold" in text
-    assert '\\s*"([0-9a-fA-F]' in text
+    expected: list[dict[str, Any]] = [
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
+            "replace_value": {"DEV": "silver-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Build_Silver", "Validate_Silver"],
+        },
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
+            "replace_value": {"DEV": "bronze-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Ingest_Bronze", "Enable_Bronze_CDF"],
+        },
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
+            "replace_value": {"DEV": "gold-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Build_Gold", "Validate_Gold"],
+        },
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_WORKSPACE_PATTERN,
+            "replace_value": {"DEV": "workspace-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+        },
+        {
+            "find_value": "ws_dataplatform_dev",
+            "replace_value": {"DEV": "ws_dataplatform_dev"},
+            "item_type": "Notebook",
+            "item_name": ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold"],
+        },
+    ]
+    assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(
+        _rule_key(rule) for rule in expected
+    )
 
 
-def test_render_parameter_yaml_requires_all_lakehouses() -> None:
-    """A missing bronze, silver or gold id is an error."""
+def test_render_parameter_yaml_analytics_fixture() -> None:
+    """The analytics fixture emits the scoped lakehouse and workspace rules."""
+    text: str = bootstrap.render_parameter_yaml(
+        _analytics_config(),
+        "analytics-workspace-id",
+        {"lh_analytics": "analytics-lakehouse-id"},
+    )
+    expected: list[dict[str, Any]] = [
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
+            "replace_value": {"DEV": "analytics-lakehouse-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Analytics_Smoke", "Validate_Analytics"],
+        },
+        {
+            "find_value": bootstrap.DEFAULT_LAKEHOUSE_WORKSPACE_PATTERN,
+            "replace_value": {"DEV": "analytics-workspace-id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+        },
+        {
+            "find_value": "ws_dataplatform_dev",
+            "replace_value": {"DEV": "ws_dataplatform_dev"},
+            "item_type": "Notebook",
+            "item_name": ["Analytics_Smoke", "Validate_Analytics"],
+        },
+    ]
+    assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(
+        _rule_key(rule) for rule in expected
+    )
+
+
+def test_render_parameter_yaml_uses_source_workspace_as_replacement() -> None:
+    """A source workspace that differs from the literal is the replacement."""
+    config: dict[str, Any] = _analytics_config()
+    config["source_workspace"] = "ws_dataplatform_prod"
+    rules: list[dict[str, Any]] = _rules(
+        bootstrap.render_parameter_yaml(config, "analytics-workspace-id", {"lh_analytics": "id"})
+    )
+    workspace_rule: dict[str, Any] = next(
+        rule for rule in rules if rule["find_value"] == "ws_dataplatform_dev"
+    )
+    assert workspace_rule["replace_value"]["DEV"] == "ws_dataplatform_prod"
+
+
+def test_render_parameter_yaml_requires_parameterization() -> None:
+    """A profile without [parameterization] is rejected."""
     with pytest.raises(SystemExit):
-        bootstrap.render_parameter_yaml("ws_test", "workspace-id", {"lh_bronze": "b"})
+        bootstrap.render_parameter_yaml({"workspace": "ws_test"}, "id", {})
+
+
+def test_render_parameter_yaml_requires_lakehouse_ids() -> None:
+    """A referenced lakehouse without an id is rejected."""
     with pytest.raises(SystemExit):
-        bootstrap.render_parameter_yaml(
-            "ws_test", "workspace-id", {"lh_bronze": "b", "lh_silver": "s"}
-        )
+        bootstrap.render_parameter_yaml(_analytics_config(), "id", {})
+
+
+def test_validate_source_workspace_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A profile without source_workspace skips the live check."""
+    monkeypatch.setattr(bootstrap, "workspace_id_by_name", lambda _: pytest.fail("called"))
+    assert bootstrap.validate_source_workspace({}) is None
+
+
+def test_validate_source_workspace_resolves_gold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A source workspace must expose lh_gold."""
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_lakehouse_ids(workspace_id: str, names: list[str]) -> dict[str, str]:
+        calls.append((workspace_id, names))
+        return {"lh_gold": "gold-id"}
+
+    monkeypatch.setattr(bootstrap, "workspace_id_by_name", lambda _: "source-id")
+    monkeypatch.setattr(bootstrap, "lakehouse_ids", fake_lakehouse_ids)
+    assert bootstrap.validate_source_workspace({"source_workspace": "ws_source"}) == "ws_source"
+    assert calls == [("source-id", ["lh_gold"])]
 
 
 def test_workspace_id_by_name(monkeypatch: pytest.MonkeyPatch) -> None:

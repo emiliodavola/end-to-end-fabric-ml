@@ -37,7 +37,7 @@ FABRIC_ROOT: Path = ROOT / "fabric"
 DEFAULT_PROFILE: str = "dataplatform"
 DEFAULT_ENVIRONMENT: str = "DEV"
 DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
-AZURE_CLI_DIR: Path = Path(r"C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin")
+AZURE_CLI_SUBPATH: tuple[str, ...] = ("Microsoft SDKs", "Azure", "CLI2", "wbin")
 
 
 def profile_root(profile: str) -> Path:
@@ -69,18 +69,42 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
         return tomllib.load(fh)
 
 
+def azure_cli_dirs() -> list[Path]:
+    """Return the Azure CLI binary directories discoverable from the environment.
+
+    The Azure CLI MSI installs under ``%ProgramFiles%`` (or
+    ``%ProgramFiles(x86)%``). The base comes from the environment instead of a
+    hardcoded drive, so the script works when the install root differs.
+
+    Returns:
+        Existing candidate directories, in probe order.
+    """
+    bases: list[str] = []
+    for name in ("ProgramFiles", "ProgramFiles(x86)"):
+        base: str | None = os.environ.get(name)
+        if base and base not in bases:
+            bases.append(base)
+    candidates: list[Path] = []
+    for base in bases:
+        candidate: Path = Path(base).joinpath(*AZURE_CLI_SUBPATH)
+        if candidate.is_dir():
+            candidates.append(candidate)
+    return candidates
+
+
 def ensure_azure_cli_on_path() -> bool:
-    """Prepend the default Windows Azure CLI directory when ``az`` is missing.
+    """Prepend a discovered Azure CLI directory when ``az`` is missing.
 
     Returns:
         True when the process ``PATH`` was changed.
     """
     if shutil.which("az"):
         return False
-    if not AZURE_CLI_DIR.is_dir() or not (AZURE_CLI_DIR / "az.cmd").is_file():
-        return False
-    os.environ["PATH"] = str(AZURE_CLI_DIR) + os.pathsep + os.environ.get("PATH", "")
-    return True
+    for candidate in azure_cli_dirs():
+        if (candidate / "az.cmd").is_file():
+            os.environ["PATH"] = str(candidate) + os.pathsep + os.environ.get("PATH", "")
+            return True
+    return False
 
 
 def azure_cli_hint(environ: Mapping[str, str] | None = None) -> str | None:
@@ -232,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         config, str(args.environment), parse_types(str(args.types)), fabric_dir
     )
     if ensure_azure_cli_on_path():
-        print(f"Added {AZURE_CLI_DIR} to PATH for the Azure CLI session.")
+        print("Added the discovered Azure CLI directory to PATH.")
     hint: str | None = azure_cli_hint()
     if hint:
         print(f"warning: {hint}")
