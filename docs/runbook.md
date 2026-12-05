@@ -76,6 +76,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-04 | Workspace folders `bronze` / `silver` / `gold` / `ops` | Items grouped per layer. Folders are organizational only (no permission or GUID-reference change); `fabric-cicd` mirrors repo subfolders into workspace folders. |
 | 2026-12-04 | `scripts/deploy.py` + CDF enabled for MLV incremental refresh | `fabric-cicd` create-or-update from `fabric/dataplatform/`; `Enable_Bronze_CDF` sets `delta.enableChangeDataFeed=true` on every `bronze_*` table (verified in `_delta_log`). |
 | 2026-12-05 | CI on GitHub Actions (`.github/workflows/ci.yml`) | `ruff`, `mypy` and `pytest` on every pull request and `main` push with the committed `uv.lock`; no Azure/Fabric credentials, actions pinned to commit SHAs. |
+| 2026-12-05 | Branch protection via ruleset `main: require CI` | Requires the `Lint, type-check and test` check on `main`; no approvals or bypass, so a single maintainer can merge after CI passes. |
 
 ## Environment layout (current)
 
@@ -422,6 +423,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Zero-to-gold dummy drill (yellow + fhvhv, 2026-07) on `ws_fabric_ml_gold_drill_20261205` — bootstrap → deploy → bronze → silver → gold all Completed; evidence in `docs/drills/2026-12-05-gold-zero-to-gold.md`
 - [x] Gold layer (`lh_gold`) — dimensions, hourly/daily demand and origin-relative features built and validated for 2019-02 → 2026-07 (2026-12-05)
 - [x] `Validate_Gold`: dimensions, hourly↔silver reconciliation, total/daily coherence, DST and feature leakage passed
+- [x] Ruleset `main: require CI` active: the `Lint, type-check and test` check is required on `main` (2026-12-05)
 
 ## Next steps
 
@@ -432,7 +434,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Generate `conf/manifest.csv`: 360/360 files present, 2019-02 → 2026-07 (~44.5 GiB raw).
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
 - [ ] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main`.
-- [ ] Branch protection on GitHub `main` — requires Pro/org or a public repo; the local guard is the pre-commit hook.
+- [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.

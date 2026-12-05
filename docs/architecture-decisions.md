@@ -814,6 +814,10 @@ actions pinned to full commit SHAs (`actions/checkout` v7.0.1, `astral-sh/setup-
 runs on `ubuntu-latest`; the suite is OS-independent, and the Windows Azure CLI path in
 `scripts/deploy.py` is only a hint that the tests monkeypatch.
 
+A repository ruleset (`main: require CI`, id 28824092) makes the `Lint, type-check and test` check
+required on `main`. It has no bypass actors and requires no pull-request approvals, so a single
+maintainer can still merge after CI passes; force-push and deletion rules are not part of it.
+
 CD is deliberately separate: Fabric authentication, `parameter.yml` generation in the runner, and
 `fabric-cicd` publication remain out of scope until their own decision and issue.
 
