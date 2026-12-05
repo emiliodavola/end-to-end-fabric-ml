@@ -67,6 +67,8 @@ Out of scope: `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`, the m
 - Fixes found during the run: Spark needs the relative `Files/reference/...` path (absolute
   `/lakehouse/default/...` gave ABFS HEAD 400); the validator mirrors the builder's `year_month`
   range so adjacent-month stray trips reconcile.
+- RDD assessment over `main..feat/gold-layer`: risk `medium`, reason `configuration_change`,
+  `review_due=false` (`under_budget`); no native review started. PR #14.
 
 ## Log
 
