@@ -25,9 +25,19 @@ Closes #
 - [ ] The split respects time/group structure (no leakage).
 - [ ] The Fabric **Environment item** pins the runtime libraries (not only `uv`).
 
+## Documentation
+
+- [ ] `docs/runbook.md` reflects the new current state, verified commands, gotchas, and next steps.
+- [ ] `README.md` status is current (if the change affects user-visible state).
+- [ ] `docs/architecture-decisions.md` is updated if a decision, target layout, or open item changed.
+- [ ] `docs/fabric-item-deployment.md` is updated if the item format, deployment, or parameters changed.
+- [ ] No stale "current state" claim remains: the docs match the code and the Fabric workspace.
+
 ## Checks
 
 - [ ] The pull request has an assignee.
+- [ ] Documentation checked for drift (AGENTS.md rule 12).
+- [ ] Data-plane change: the Fabric validation notebook/job passed (result attached or linked).
 - [ ] `uv sync --frozen`
 - [ ] `uv run ruff check .`
 - [ ] `uv run ruff format --check .`

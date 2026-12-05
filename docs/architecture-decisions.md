@@ -238,9 +238,9 @@ Counts stay in trips.
 
 | Layer | Content | Rules |
 |---|---|---|
-| **Bronze** | The data as received | No business transformations. Only technical metadata: `_source_url`, `_etag`, `_ingested_at`, `_row_count`, `_batch_id` |
-| **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `valid_for_eta`, `rejection_reasons`) — rejected rows are kept |
-| **Gold** | Aggregates and features | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring`, `gold_replay_ledger` |
+| **Bronze** | The data as received | No business transformations. Only technical metadata: `_source_url`, `_etag`, `_ingested_at`, `_batch_id`; the validated row count is recorded in `bronze_ingest_log` |
+| **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `rejection_reasons`); `valid_for_eta` stays deferred with D17; source codes are preserved as typed values and labels are not stored here — rejected rows are kept |
+| **Gold** | Aggregates, features and reference dimensions | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`; `gold_code_lookup` / `gold_taxi_zone` when a consumer needs labels |
 
 Bronze must stay raw so silver can be rebuilt when the criteria change. Monthly ingestion writes
 **one bronze table per service** — `bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv` —
@@ -677,6 +677,47 @@ One workspace, one schema-enabled lakehouse per medallion layer. This is the
   duties, where each layer needs its own security and capacity boundary. The same triggers apply to
   splitting additional data products into their own workspaces.
 
+### D34 — Code dictionaries and translation placement `[decided]`
+
+Silver preserves the source codes as typed values (`VendorID`, `RatecodeID`, `payment_type`,
+`trip_type`, `SR_Flag`, `hvfhs_license_num`) and does **not** store the human-readable labels. The
+code-to-label translations are committed reference data under `conf/reference/`:
+
+- `tlc_codes.csv` — `(domain, service, code, label, source, as_of)` for vendor, rate code, payment
+  type, green trip type and HVFHS license.
+- `taxi_zone_lookup.csv` — the official `LocationID` → `Borough` / `Zone` / `service_zone` lookup
+  (265 rows).
+
+When a consumer needs labels, gold creates `gold_code_lookup` and `gold_taxi_zone` (or joins the
+reference data at presentation time). The counting target does not need them.
+
+Rules:
+
+- `RatecodeID = 99` is the null/unknown sentinel; `payment_type = 0` is Flex Fare (not unknown).
+- Phase 1 builds `valid_for_count` only; `valid_for_eta` stays deferred with D17.
+- `total_amount` for fhvhv is derived:
+  `base_passenger_fare + tolls + bcf + sales_tax + congestion_surcharge + airport_fee + tips +
+  cbd_congestion_fee`, with null components coalesced to zero. `driver_pay` is not a passenger
+  charge and is excluded.
+- `SR_Flag = 1` is a shared ride chain; null is non-shared. Lyft (`HV0005`) also flags
+  requested-but-not-matched shared rides, so its shared count is an overcount.
+- Taxi zones `1–263` are real zones; `264` is the Unknown sentinel (`Borough=Unknown`, `Zone=N/A`)
+  and `265` is `N/A` / Outside of NYC (`Zone=Outside of NYC`). For zone features and quality
+  metrics, treat both as unknown, not as real zones.
+- `hvfhs_license_num` is a snapshot: HV0002 Juno, HV0003 Uber, HV0004 Via, HV0005 Lyft (as of
+  September 2019). Keep the raw code and version the lookup; do not treat it as a permanent enum.
+- `request_source` is not documented in the official dictionaries; it stays out of the canonical
+  silver schema.
+- `Airport_fee` (yellow) and `airport_fee` (fhvhv) are both handled by the canonical mapping; the
+  measured parquet casing is authoritative over the PDF.
+
+Reference data is committed, not raw data: it is small, reviewed and versioned. The Fabric notebooks
+read it from `Files/reference/` after a `fab cp` upload; `fabric-cicd` deploys item definitions, not
+`Files/`.
+
+Rationale: silver stays lossless and auditable; tiny dimensions replace wide string columns in a
+trip-grain layer; a label change does not force a silver rebuild.
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.
@@ -723,21 +764,24 @@ early phases to slip; the "replay what fits + backtest the rest" fallback (D9) i
 ```
 fabric/                 # item definitions in Git format; subfolders mirror workspace folders
   bronze/               # lh_bronze (via bootstrap) + Ingest_Bronze notebook
-  silver/               # lh_silver
-  gold/                 # lh_gold
-  ops/                  # pipelines and monitoring (future)
+  silver/               # lh_silver + Build_Silver notebook
+  gold/                 # lh_gold + gold notebooks (planned)
+  ops/                  # Enable_Bronze_CDF + Validate_Silver notebooks; pipelines (planned)
 conf/fabric.toml        # capacity, workspace, folders, medallion lakehouses
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
-conf/deploy.yaml        # capacity, workspace, lakehouses, item names
+conf/ingest.json        # bronze ingester config (services, month range, keep_landing, reset_tables)
+conf/silver.json        # silver builder config (services, month range, target table, reset flag)
+conf/reference/         # committed reference data: tlc_codes.csv, taxi_zone_lookup.csv
 scripts/bootstrap.py    # workspace + lakehouses + schemas (idempotent)
 scripts/deploy.py       # fabric-cicd create-or-update
-scripts/ingest.py       # read manifest, land files
-scripts/replay.py       # operator helper: trigger the Fabric replay pipeline on demand + status (loop runs in Fabric)
-scripts/status.py       # job status without the portal
-scripts/destroy.py      # explicit and guarded
-justfile                # bootstrap | deploy | ingest | replay | status | drill | destroy
-src/<pkg>/              # importable Python: ingest, transform, train, score
-tests/
+scripts/manifest.py     # regenerate conf/manifest.csv (one HEAD per file)
+scripts/ingest.py       # planned: read manifest, land files
+scripts/replay.py       # planned: trigger the Fabric replay pipeline on demand + status
+scripts/status.py       # planned: job status without the portal
+scripts/destroy.py      # planned: explicit and guarded
+justfile                # planned: bootstrap | deploy | ingest | replay | status | drill | destroy
+src/<pkg>/              # planned: only if shared Python code is needed outside the notebooks
+tests/                  # pytest for scripts and pure helpers
 ```
 
 ## 7. Open items

@@ -21,6 +21,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type. This applies to scripts, tests, and notebook code.
 10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
 11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`. Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
+12. **Documentation stays aligned with state.** Any change that affects the current state, a command, a resource, a verified milestone, the item/deployment format, or a decision must update the matching document in the same pull request: `docs/runbook.md` (current state, verified commands, gotchas, next steps), `README.md` (user-facing status), `docs/architecture-decisions.md` (decisions and target layout), and `docs/fabric-item-deployment.md` (notebook format and publishing). A pull request whose docs contradict the code or the live Fabric workspace is not reviewable. The PR template repeats this check.
 
 ## Git workflow
 
@@ -67,12 +68,12 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ```text
 fabric/        # Fabric item definitions in Git format; subfolders mirror workspace folders
                # (bronze/ silver/ gold/ ops/), each holding <Item>.<ItemType>/ directories
-conf/          # fabric.toml (capacity/workspace/lakehouses), manifest.csv, deploy.yaml
-scripts/       # bootstrap, manifest, deploy, ingest, replay, status, destroy (idempotent, fab/REST)
-src/<pkg>/     # importable Python package: ingest, transform, train, score
-tests/         # pytest
+conf/          # fabric.toml, manifest.csv, ingest.json, silver.json, reference/ (lookups)
+scripts/       # bootstrap, manifest, deploy (current); ingest, replay, status, destroy (planned)
+src/<pkg>/     # planned: importable Python only if shared code is needed outside notebooks
+tests/         # pytest for scripts and pure helpers
 docs/
-justfile       # single entrypoint: bootstrap | deploy | ingest | replay | status | drill | destroy
+justfile       # planned: bootstrap | deploy | ingest | replay | status | drill | destroy
 ```
 
 There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
@@ -83,7 +84,9 @@ content file. A notebook `.py` is Fabric's Git serialization, not a plain script
 [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) for the format, publishing and
 `parameter.yml` rules.
 
-## Commands (planned, not yet implemented)
+## Commands
+
+Available now:
 
 ```bash
 uv sync --frozen
@@ -91,8 +94,13 @@ uv run ruff check .
 uv run pytest
 uv run fab auth login                           # user; SPN for CI
 uv run fab ls
-uv run python scripts/bootstrap.py              # workspace + lakehouses + schemas
+uv run python scripts/bootstrap.py              # workspace + folders + lakehouses
 uv run python scripts/deploy.py                 # fabric-cicd create-or-update
+```
+
+Planned wrappers (not implemented yet):
+
+```bash
 just bootstrap|deploy|ingest|replay|status|drill|destroy
 ```
 
