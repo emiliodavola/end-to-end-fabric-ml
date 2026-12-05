@@ -433,7 +433,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Idempotent `scripts/bootstrap.py`: workspace + folders + three schema-enabled medallion lakehouses.
 - [x] Generate `conf/manifest.csv`: 360/360 files present, 2019-02 → 2026-07 (~44.5 GiB raw).
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
-- [ ] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main`.
+- [x] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main` (run [47548442562](https://github.com/emiliodavola/end-to-end-fabric-ml/actions/runs/47548442562), 2026-12-05).
 - [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).

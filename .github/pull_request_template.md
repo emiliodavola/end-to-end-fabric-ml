@@ -41,7 +41,7 @@ Closes #
 - [ ] `uv sync --frozen`
 - [ ] `uv run ruff check .`
 - [ ] `uv run ruff format --check .`
-- [ ] `uv run mypy .`
+- [ ] `uv run mypy scripts tests`
 - [ ] `uv run pytest`
 - [ ] `uv run pre-commit run --all-files`
 - [ ] No secrets, tokens, or connection strings in the diff.

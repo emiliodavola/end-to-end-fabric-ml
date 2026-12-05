@@ -29,7 +29,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 - Branch from `main` with a descriptive name (`feat/...`, `fix/...`, `docs/...`).
 - Keep PRs small and reviewable; ship tests and docs alongside the code.
 - Use Conventional Commit messages.
-- Enforcement: enable branch protection on the remote (required reviews and checks). A rule in this file is a convention; branch protection is the guard.
+- Enforcement: a repository ruleset on `main` requires the `Lint, type-check and test` CI check. Required reviews remain a convention until a second reviewer or bot exists. A rule in this file is a convention; the ruleset is the guard.
 
 ## Environment & tooling
 
