@@ -155,7 +155,8 @@ publish_all_items(workspace)  # create-or-update every in-scope item
   service principal in CI). It is **not** the `fab auth login` session: `fabric-cicd` needs an
   azure-core `TokenCredential`. `scripts/deploy.py` uses `DefaultAzureCredential`, so authenticate
   with `az login` (in tenants without subscriptions: `az login --allow-no-subscriptions`) or with
-  service-principal environment variables.
+  service-principal environment variables. On Windows, `scripts/deploy.py` prepends the default
+  Azure CLI directory when `az` is not on `PATH`.
 
 ## 5. Parameterization: the lakehouse and workspace GUIDs
 

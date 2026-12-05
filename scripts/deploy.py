@@ -34,6 +34,7 @@ CONFIG: Path = ROOT / "conf" / "fabric.toml"
 FABRIC_DIR: Path = ROOT / "fabric"
 DEFAULT_ENVIRONMENT: str = "DEV"
 DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
+AZURE_CLI_DIR: Path = Path(r"C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin")
 
 
 def load_config() -> dict[str, Any]:
@@ -44,6 +45,20 @@ def load_config() -> dict[str, Any]:
     """
     with CONFIG.open("rb") as fh:
         return tomllib.load(fh)
+
+
+def ensure_azure_cli_on_path() -> bool:
+    """Prepend the default Windows Azure CLI directory when ``az`` is missing.
+
+    Returns:
+        True when the process ``PATH`` was changed.
+    """
+    if shutil.which("az"):
+        return False
+    if not AZURE_CLI_DIR.is_dir() or not (AZURE_CLI_DIR / "az.cmd").is_file():
+        return False
+    os.environ["PATH"] = str(AZURE_CLI_DIR) + os.pathsep + os.environ.get("PATH", "")
+    return True
 
 
 def azure_cli_hint(environ: Mapping[str, str] | None = None) -> str | None:
@@ -62,8 +77,8 @@ def azure_cli_hint(environ: Mapping[str, str] | None = None) -> str | None:
     if any(name.startswith("AZURE_") and value for name, value in env.items()):
         return None
     return (
-        "`az` is not on PATH. If you use the Azure CLI session, prepend "
-        "'C:\\Program Files\\Microsoft SDKs\\Azure\\CLI2\\wbin' to PATH or run "
+        "`az` is not on PATH and the default Azure CLI directory was not found. "
+        "Install the Azure CLI or prepend its directory to PATH, then run "
         "`az login --allow-no-subscriptions`."
     )
 
@@ -180,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     options: dict[str, Any] = workspace_options(
         config, str(args.environment), parse_types(str(args.types))
     )
+    if ensure_azure_cli_on_path():
+        print(f"Added {AZURE_CLI_DIR} to PATH for the Azure CLI session.")
     hint: str | None = azure_cli_hint()
     if hint:
         print(f"warning: {hint}")

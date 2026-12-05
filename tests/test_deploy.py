@@ -55,6 +55,35 @@ def test_azure_cli_hint_is_quiet_with_cli(monkeypatch: pytest.MonkeyPatch) -> No
     assert deploy.azure_cli_hint({}) is None
 
 
+def test_ensure_azure_cli_on_path_adds_default_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default Windows CLI directory is prepended when az is missing."""
+    (tmp_path / "az.cmd").write_text("", encoding="utf-8")
+    monkeypatch.setattr(deploy, "AZURE_CLI_DIR", tmp_path)
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
+    monkeypatch.setattr(deploy.os, "environ", {"PATH": "C:\\Windows"})
+    assert deploy.ensure_azure_cli_on_path() is True
+    assert deploy.os.environ["PATH"].startswith(str(tmp_path))
+
+
+def test_ensure_azure_cli_on_path_skips_when_az_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An az already on PATH is left untouched."""
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: "az")
+    assert deploy.ensure_azure_cli_on_path() is False
+
+
+def test_ensure_azure_cli_on_path_skips_when_dir_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing default directory leaves PATH untouched."""
+    monkeypatch.setattr(deploy, "AZURE_CLI_DIR", tmp_path / "missing")
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
+    assert deploy.ensure_azure_cli_on_path() is False
+
+
 def test_workspace_options_uses_config() -> None:
     """Options come from config and point at the repository ``fabric/`` directory."""
     options: dict[str, Any] = deploy.workspace_options(
@@ -87,6 +116,7 @@ def test_main_publishes_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
     monkeypatch.setattr(deploy, "publish_all_items", published.append)
     monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
     monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
     monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
 

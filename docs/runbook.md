@@ -227,8 +227,9 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
   principal in `AZURE_*`, or managed identity). The `fab` session does not travel to `fabric-cicd`.
 - **Tenant without subscriptions.** `az login` fails with "No subscriptions found"; use
   `az login --allow-no-subscriptions`. After `winget install Microsoft.AzureCLI`, the current shell
-  may not see `az` yet: restart it or prepend
-  `C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin` to `PATH`.
+  may not see `az` yet: restart it, prepend
+  `C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin` to `PATH`, or let `scripts/deploy.py` prepend the
+  default directory automatically.
 - **Bronze schema drift.** Services change columns/types across months (fhv `PUlocationID`
   type/nullability in 2019-05/06, yellow `airport_fee`/`Airport_fee`, 2025 `cbd_congestion_fee`).
   A column that is all-null in the first ingested month is written as `void` (NullType); a later
