@@ -196,29 +196,34 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehous
 uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"     -P enableSchemas=true --json
 ```
 
-## From zero to silver
+## From zero to gold
 
-The setup steps above end at a deployed workspace. This is the ordered data path from empty lakehouses
-to a validated silver table.
+The setup steps above end at a deployed workspace with the configs and reference data in place.
+This is the ordered data path from empty lakehouses to the validated gold layer. The bulk path
+stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
 
-1. **Bootstrap**: `uv run python scripts/bootstrap.py` creates the workspace, folders, schema-enabled
-   lakehouses, `Files/_config` directories, and the generated `fabric/parameter.yml` with the current
-   workspace and lakehouse ids.
-2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks. `deploy.py`
-   requires `fabric/parameter.yml`; a fresh clone must run bootstrap first.
-3. **Upload the configs** (bootstrap created the directories; the copies are idempotent):
+1. **Bootstrap**: `uv run python scripts/bootstrap.py` creates the workspace, folders,
+   schema-enabled lakehouses, `Files/_config` directories, `Files/reference` in `lh_gold`, and the
+   generated `fabric/parameter.yml` with the current workspace and lakehouse ids.
+2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks.
+   `deploy.py` requires `fabric/parameter.yml`; a fresh clone must run bootstrap first.
+3. **Upload the configs and reference data** (bootstrap created the directories; the copies are
+   idempotent):
    ```powershell
    uv run fab cp "conf/manifest.csv" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv" -f
    uv run fab cp "conf/ingest.json"  "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/ingest.json" -f
    uv run fab cp "conf/silver.json"  "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/silver.json" -f
+   uv run fab cp "conf/gold.json"    "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/_config/gold.json" -f
+   uv run fab cp "conf/reference/tlc_codes.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/tlc_codes.csv" -f
+   uv run fab cp "conf/reference/taxi_zone_lookup.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/taxi_zone_lookup.csv" -f
    ```
 4. **Ingest bronze**:
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/bronze.Folder/Ingest_Bronze.Notebook" --json
    uv run fab job run-status "ws_dataplatform_dev.Workspace/bronze.Folder/Ingest_Bronze.Notebook" --id <id> --json
    ```
-   Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester enables
-   CDF on every `bronze_<service>` table as it creates it.
+   Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester
+   enables CDF on every `bronze_<service>` table as it creates it.
 5. **Build silver** (~61 minutes for 2019-02 → 2026-07):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --json
@@ -232,45 +237,46 @@ to a validated silver table.
    uv run fab job run-status "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Silver.Notebook" --id <id> --json
    ```
    Check `lh_silver/Files/_validation/silver_validation.json`; `status` must be `passed`.
+7. **Build and validate gold (subset first, then full)**. Gold reads
+   `lh_silver.dbo.silver_trips` and writes five tables in one full-overwrite pass.
+   a. **Subset drill** (yellow + fhvhv, 2026-07): upload a subset `gold.json`:
+      ```json
+      {"services": ["yellow", "fhvhv"], "start_month": "2026-07", "end_month": "2026-07",
+       "horizon_hours": 168, "d_max_hours": 2, "reset_tables": false}
+      ```
+      Run `Build_Gold`, then `Validate_Gold`, and check
+      `lh_gold/Files/_validation/gold_validation.json`: `"status": "passed"`, with
+      `dst.fold_hours_in_range = 0` (July has no transition; the 2026-11-01 fold is covered by the
+      logic test) and `features.leakage.ok = true`.
+   b. **Full critical path**: upload the committed `conf/gold.json` (2019-02 → 2026-07, all four
+      services) and rerun `Build_Gold`, then `Validate_Gold`:
+      ```powershell
+      uv run fab job start "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --json
+      uv run fab job run-status "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --id <id> --json
+      uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --json
+      uv run fab job run-status "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --id <id> --json
+      ```
+      The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator writes
+      `lh_gold/Files/_validation/gold_validation.json` and fails the job on any mismatch.
+8. **End state**: `gold_code_lookup` (41), `gold_taxi_zone` (265), `gold_demand_hourly` (262,816),
+   `gold_demand_daily` (10,952) and `gold_features` (1,830,528) for 2019-02 → 2026-07. Measured
+   2026-12-05: full build ~4 minutes, full validation ~3.5 minutes; 0 reconciliation mismatches;
+   28 fold rows (7 hours × 4 services); 0 spring-gap rows.
 
 `Enable_Bronze_CDF` is only a maintenance notebook for tables that already exist or were created
 outside the ingester. A fresh `Ingest_Bronze` already enables CDF through its internal `ensure_cdf`;
 do not run `Enable_Bronze_CDF` as part of the from-zero sequence.
 
-Before a full clean load, check the trial OneLake limit against the bronze + silver footprint; that
-open item is tracked in the decision record. The clean-workspace drill is the remaining
+Before a full clean load, check the trial OneLake limit against the bronze + silver + gold footprint;
+that open item is tracked in the decision record. The clean-workspace drill is the remaining
 reproducibility gate.
 
-## From silver to gold
+### Rebuild gold only
 
-Gold reads `lh_silver.dbo.silver_trips`; it does not rescan bronze. `Build_Gold` writes all five
-tables in one pass and is a full overwrite. August 2026 is deliberately excluded: it is produced by
-the 15-minute replay (D9).
-
-1. **Upload the config and reference data** (step 12 above): `gold.json` to
-   `lh_gold/Files/_config/`, and `tlc_codes.csv` / `taxi_zone_lookup.csv` to
-   `lh_gold/Files/reference/`.
-2. **Subset first** (yellow + fhvhv, 2026-07). Upload a subset `gold.json`:
-   ```json
-   {"services": ["yellow", "fhvhv"], "start_month": "2026-07", "end_month": "2026-07",
-    "horizon_hours": 168, "d_max_hours": 2, "reset_tables": false}
-   ```
-   Run `Build_Gold`, then `Validate_Gold`, and make sure `gold_validation.json` says
-   `"status": "passed"` with `dst.fold_hours_in_range = 0` (July has no transition; the
-   2026-11-01 fold is checked by the logic test) and `features.leakage.ok = true`.
-3. **Full critical path**: upload the committed `conf/gold.json` (2019-02 → 2026-07, all four
-   services) and rerun `Build_Gold`, then `Validate_Gold`:
-   ```powershell
-   uv run fab job start "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --json
-   uv run fab job run-status "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --id <id> --json
-   uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --json
-   uv run fab job run-status "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --id <id> --json
-   ```
-   The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator writes
-   `lh_gold/Files/_validation/gold_validation.json` and fails the job on any mismatch.
-4. **Measured (2026-12-05)**: full build ~4 minutes; full validation ~3.5 minutes. Counts:
-   262,816 hourly, 10,952 daily, 1,830,528 features; 0 reconciliation mismatches; 28 fold rows
-   (7 hours × 4 services); 0 spring-gap rows.
+Gold is a full overwrite, so rerunning it is safe and expected. To iterate on demand/features
+without touching bronze or silver, keep the same commands and reuse `gold_demand_hourly`; the
+builder still scans silver for the selected months (a stage switch is a documented follow-up). For
+a quick smoke test use the subset config in step 7a; for a full rebuild use `conf/gold.json`.
 
 ## Quality tooling
 

@@ -15,8 +15,7 @@ uv run fab ls
 ```
 
 For the full bootstrap → deploy → bronze → silver → gold sequence, see
-[`docs/runbook.md`](docs/runbook.md#from-zero-to-silver) and
-[`from silver to gold`](docs/runbook.md#from-silver-to-gold).
+[`from zero to gold`](docs/runbook.md#from-zero-to-gold).
 
 ## Documentation
 

@@ -69,6 +69,9 @@ Out of scope: `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`, the m
   range so adjacent-month stray trips reconcile.
 - RDD assessment over `main..feat/gold-layer`: risk `medium`, reason `configuration_change`,
   `review_due=false` (`under_budget`); no native review started. PR #14.
+- Runbook restructured to a single **from zero to gold** flow (bootstrap -> deploy ->
+  configs/reference -> bronze -> validate silver -> subset/full gold -> validate gold); README
+  links updated. `#from-zero-to-silver` no longer exists.
 
 ## Log
 
