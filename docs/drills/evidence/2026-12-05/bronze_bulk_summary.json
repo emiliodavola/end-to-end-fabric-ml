@@ -1,0 +1,21 @@
+{
+  "manifest_rows": 2,
+  "processed": 2,
+  "skipped": 0,
+  "failed": [],
+  "per_service": {
+    "fhvhv": 1,
+    "yellow": 1
+  },
+  "config": {
+    "services": [
+      "yellow",
+      "fhvhv"
+    ],
+    "start_month": "2026-07",
+    "end_month": "2026-07",
+    "keep_landing": false,
+    "reset_tables": []
+  },
+  "finished_at": "2026-12-05T13:22:53.840016+00:00"
+}

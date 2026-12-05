@@ -14,8 +14,8 @@ uv run fab auth login
 uv run fab ls
 ```
 
-For the full bootstrap → deploy → bronze → silver sequence, see
-[`docs/runbook.md`](docs/runbook.md#from-zero-to-silver).
+For the full bootstrap → deploy → bronze → silver → gold sequence, see
+[`from zero to gold`](docs/runbook.md#from-zero-to-gold).
 
 ## Documentation
 
@@ -36,13 +36,19 @@ layer, each in its folder); and `conf/manifest.csv` pins the 360 monthly files o
 (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`), 90 monthly partitions each
 (360/360), with zero failures. Silver is built and validated on 2026-12-05:
 `lh_silver.dbo.silver_trips` holds one canonical row per trip, `Validate_Silver` passed schema,
-row-count, CDF and fhvhv-total checks, and `lh_gold` is still empty.
+row-count, CDF and fhvhv-total checks. Gold is built and validated on 2026-12-05 for
+2019-02 → 2026-07: `gold_code_lookup` / `gold_taxi_zone` dimensions, `gold_demand_hourly`
+(262,816), `gold_demand_daily` (10,952) and `gold_features` (1,830,528) with the DST grid,
+origin-relative lags/rolling features and the lag-7 baseline. `Validate_Gold` passed the
+hourly↔silver reconciliation, total/daily coherence, DST and feature-leakage checks. A clean
+zero-to-gold subset drill on an isolated workspace is recorded in
+[`docs/drills/2026-12-05-gold-zero-to-gold.md`](docs/drills/2026-12-05-gold-zero-to-gold.md).
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: build gold hourly/daily aggregates with the DST grid and origin-relative features, then the
-168-hour model and the August replay. The Phase 0 checks (OneLake storage limit and 15-minute
+Next: train the 168-hour model on `gold_features` (MASE/WAPE per channel against `lag7_baseline`),
+then monitoring and the August replay. The Phase 0 checks (OneLake storage limit and 15-minute
 scheduler cadence) run in parallel and gate the replay.

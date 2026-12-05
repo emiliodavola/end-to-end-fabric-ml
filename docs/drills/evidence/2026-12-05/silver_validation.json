@@ -1,0 +1,80 @@
+{
+  "status": "passed",
+  "target_table": "silver_trips",
+  "checked_at": "2026-12-05T13:25:49.681511+00:00",
+  "checks": {
+    "table_exists": true,
+    "schema_ok": true,
+    "row_counts_match": true,
+    "cdf_enabled": true,
+    "fhvhv_total_formula_ok": true
+  },
+  "schema": {
+    "missing": [],
+    "extra": []
+  },
+  "row_counts": {
+    "mismatch_count": 0,
+    "sample": []
+  },
+  "validity": [
+    {
+      "service": "fhvhv",
+      "rows": 20921249,
+      "valid_for_count": 20908680
+    },
+    {
+      "service": "yellow",
+      "rows": 3530109,
+      "valid_for_count": 3486195
+    }
+  ],
+  "rejections": [
+    {
+      "service": "fhvhv",
+      "reason": "duration<=0",
+      "count": 2
+    },
+    {
+      "service": "fhvhv",
+      "reason": "duration>D_max",
+      "count": 12567
+    },
+    {
+      "service": "yellow",
+      "reason": "duration<=0",
+      "count": 42316
+    },
+    {
+      "service": "yellow",
+      "reason": "duration>D_max",
+      "count": 1598
+    }
+  ],
+  "zone_quality": [
+    {
+      "service": "fhvhv",
+      "pu_zone_unknown_rate": 5.950887540222861e-05,
+      "do_zone_unknown_rate": 0.04676384282793059
+    },
+    {
+      "service": "yellow",
+      "pu_zone_unknown_rate": 0.0017563197057088038,
+      "do_zone_unknown_rate": 0.0071091289249142165
+    }
+  ],
+  "duplicates": {
+    "service": "green",
+    "year_month": "2026-07",
+    "rows": 0,
+    "distinct_rows": 0,
+    "duplicate_rate": 0.0
+  },
+  "fhvhv_total": {
+    "year_month": "2026-07",
+    "expected_total": 720028306.6696199,
+    "actual_total": 720028306.6696199,
+    "difference": 0.0,
+    "tolerance": 1.0
+  }
+}

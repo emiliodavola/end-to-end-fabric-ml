@@ -1,0 +1,30 @@
+{
+  "status": "ok",
+  "config": {
+    "services": [
+      "yellow",
+      "fhvhv"
+    ],
+    "start_month": "2026-07",
+    "end_month": "2026-07",
+    "horizon_hours": 168,
+    "d_max_hours": 2,
+    "reset_tables": false
+  },
+  "grid": {
+    "start": "2026-07-01T00:00:00",
+    "end": "2026-07-31T23:00:00"
+  },
+  "origins": {
+    "first": "2026-07-09T00:00:00",
+    "last": "2026-07-25T00:00:00"
+  },
+  "tables": {
+    "gold_code_lookup": 41,
+    "gold_taxi_zone": 265,
+    "gold_demand_hourly": 1488,
+    "gold_demand_daily": 62,
+    "gold_features": 5712
+  },
+  "finished_at": "2026-12-05T13:27:09.559775+00:00"
+}

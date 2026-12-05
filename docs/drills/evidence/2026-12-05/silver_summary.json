@@ -1,0 +1,18 @@
+{
+  "months": 1,
+  "processed": 1,
+  "skipped": 0,
+  "failed": [],
+  "target_table": "silver_trips",
+  "config": {
+    "services": [
+      "yellow",
+      "fhvhv"
+    ],
+    "start_month": "2026-07",
+    "end_month": "2026-07",
+    "target_table": "silver_trips",
+    "reset_table": false
+  },
+  "finished_at": "2026-12-05T13:24:42.415470+00:00"
+}

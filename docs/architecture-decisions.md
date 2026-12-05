@@ -746,6 +746,58 @@ for repository items. Bootstrap also creates the `Files/_config` directories tha
 Rationale: a fresh workspace can be bootstrapped and deployed without manual GUID edits; the generated
 file is environment-specific state and must not be committed.
 
+### D36 — Gold layer contract `[decided]`
+
+Gold is built by `Build_Gold` from `lh_silver.dbo.silver_trips` and `conf/reference/`; it is the
+stable serving boundary consumed by the deferred ML workspace (D33).
+
+Tables and grains:
+
+- `gold_code_lookup` and `gold_taxi_zone` are the committed reference CSVs, row-for-row (41 code
+  rows, 265 zones). Silver keeps raw codes; labels live here (D34).
+- `gold_demand_hourly` has one row per `(service, local hour)` for the critical-path grid
+  (`2019-02-01 00:00` → `2026-07-31 23:00`), counting `valid_for_count` trips by pickup hour
+  (D25). The grid is dense: zero-count hours are written, and the eight spring-forward 02:00 hours
+  in range are omitted because they do not exist. `is_dst_fold` flags the seven duplicated
+  fall-back 01:00 hours in range and metrics must exclude them. The total is the sum of the four
+  channels; no separate total row is stored (D4).
+- `gold_demand_daily` sums the hourly rows per `(service, local date)`, records `hour_slots`
+  (23 or 24) and `has_dst_fold`, and carries ISO week/year columns. The week is the sum of its
+  days; there is no weekly table (D4).
+- `gold_features` has one row per `(origin, service, horizon)`: `origin` at 00:00 local,
+  `f = origin − D_max − 1 h`, and `h = 0..167`. Model inputs are **origin-relative only**: hourly
+  lags (`lag_1`, `lag_2`, `lag_3`, `lag_24`, `lag_168`), rolling means ending at `f` (24 h and
+  168 h), target calendar fields (hour, ISO weekday, month, ISO year/week, weekend, DST fold) and
+  the horizon. No target-relative lag is used for `h > 0` (D23). `target_trips` and
+  `lag7_baseline` are labels and baselines evaluated after the fact, not model inputs; the
+  baseline is the actual demand at `target_hour − 168 h` (D21), so it is a column here rather than
+  a separate table.
+- Targets and baselines are null only on the eight nonexistent spring-forward slots (224 rows
+  each on the full grid).
+
+Time handling: source timestamps are New York local wall time with no offset. The builder pins the
+Spark session to UTC so Spark does not re-convert the naive labels, and computes the US DST
+transitions with the deterministic rule (second Sunday of March, first Sunday of November). It
+never calls `to_utc_timestamp`/`from_utc_timestamp`. This is the D19 grid.
+
+Verification: the leakage test recomputes the anchor features from demand truncated at `f` and
+requires exact equality; `Validate_Gold` samples origins across the range and fails loudly on any
+mismatch. It also reconciles the hourly table against `silver_trips` for the last month, checks
+`total − Σ channels = 0`, `daily − Σ hourly slots = 0`, the DST flags, and the feature contract.
+Measured on the full critical path: 262,816 hourly rows, 10,952 daily rows, 1,830,528 feature rows
+(2,724 origins × 168 × 4), 0 reconciliation mismatches, 28 fold rows (7 hours × 4 services), 0
+spring-gap rows.
+
+Idempotency: every table is a full overwrite. Rebuilding gold is expected and safe because silver
+and the reference data are the source of truth. The full build measured ~4 minutes on the trial
+capacity; the expensive part is the one-time hourly aggregation over silver. Feature-only iteration
+can later add a stage switch that rebuilds `gold_features` from the persisted `gold_demand_hourly`;
+the initial contract keeps one single-pass notebook.
+
+Holiday and UNGA-week features are not in this contract: there is no committed holiday calendar
+yet, and adding one is a reference-data decision. The calendar fields currently shipped are
+hour-of-day, ISO weekday, month, ISO year/week, weekend and the DST fold flag.
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.

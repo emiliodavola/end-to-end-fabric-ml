@@ -8,7 +8,8 @@ Creates, in order and only when missing:
 2. the configured workspace folders (``bronze``, ``silver``, ``gold``, ``ops``);
 3. one schema-enabled lakehouse per medallion layer, inside its folder
    (``bronze/lh_bronze``, ``silver/lh_silver``, ``gold/lh_gold``);
-4. the ``Files/_config`` directory in each lakehouse;
+4. the ``Files/_config`` directory in each lakehouse and ``Files/reference`` in
+   ``lh_gold``;
 5. the generated ``fabric/parameter.yml`` with the workspace and lakehouse ids.
 
 The parameter file is generated instead of committed because the ids change
@@ -225,6 +226,28 @@ def ensure_files_config(lakehouse_path: str) -> str:
     return config_path
 
 
+def ensure_files_reference(lakehouse_path: str) -> str:
+    """Create the ``Files/reference`` directory in a lakehouse when missing.
+
+    The gold notebooks read the committed TLC reference lookups from
+    ``lh_gold/Files/reference``; ``fabric-cicd`` does not deploy ``Files/``.
+
+    Args:
+        lakehouse_path: Fabric CLI path of the lakehouse.
+
+    Returns:
+        The ``Files/reference`` path.
+    """
+    files_path: str = f"{lakehouse_path}/Files"
+    reference_path: str = f"{files_path}/reference"
+    if "reference" in ls_names(files_path):
+        print(f"  exists: {reference_path}")
+        return reference_path
+    print(f"  create: {reference_path}")
+    fab("mkdir", reference_path)
+    return reference_path
+
+
 def render_parameter_yaml(
     workspace_name: str, workspace_id: str, lakehouses: dict[str, str]
 ) -> str:
@@ -233,7 +256,7 @@ def render_parameter_yaml(
     Args:
         workspace_name: Workspace display name used in four-part references.
         workspace_id: Target workspace id.
-        lakehouses: Mapping with the ``lh_bronze`` and ``lh_silver`` ids.
+        lakehouses: Mapping with the ``lh_bronze``, ``lh_silver`` and ``lh_gold`` ids.
 
     Returns:
         The YAML document.
@@ -241,12 +264,13 @@ def render_parameter_yaml(
     Raises:
         SystemExit: If a required lakehouse id is missing.
     """
-    required: set[str] = {"lh_bronze", "lh_silver"}
+    required: set[str] = {"lh_bronze", "lh_silver", "lh_gold"}
     missing: list[str] = sorted(required - set(lakehouses))
     if missing:
         raise SystemExit(f"missing lakehouse ids: {', '.join(missing)}")
     bronze_id: str = lakehouses["lh_bronze"]
     silver_id: str = lakehouses["lh_silver"]
+    gold_id: str = lakehouses["lh_gold"]
     uuid_pattern: str = (
         r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
         r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -267,6 +291,12 @@ find_replace:
     is_regex: "true"
     item_type: "Notebook"
     item_name: ["Ingest_Bronze", "Enable_Bronze_CDF"]
+  - find_value: {default_lakehouse}
+    replace_value:
+      DEV: "{gold_id}"
+    is_regex: "true"
+    item_type: "Notebook"
+    item_name: ["Build_Gold", "Validate_Gold"]
   - find_value: {workspace_meta}
     replace_value:
       DEV: "{workspace_id}"
@@ -276,7 +306,7 @@ find_replace:
     replace_value:
       DEV: "{workspace_name}"
     item_type: "Notebook"
-    item_name: ["Build_Silver", "Validate_Silver"]
+    item_name: ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold"]
 """
 
 
@@ -379,6 +409,8 @@ def main() -> int:
     for name, folder in configured_lakehouses(config):
         lakehouse_paths[name] = ensure_lakehouse(workspace_path, name, folder, enable_schemas)
         ensure_files_config(lakehouse_paths[name])
+        if name == "lh_gold":
+            ensure_files_reference(lakehouse_paths[name])
 
     workspace_name: str = str(config["workspace"])
     workspace_id: str = workspace_id_by_name(workspace_name)
