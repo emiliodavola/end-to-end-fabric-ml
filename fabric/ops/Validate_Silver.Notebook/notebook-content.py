@@ -29,9 +29,8 @@ from pyspark.sql import functions as F
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/silver.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_validation"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
-FH_HV_MONTH: str = "2026-07"
+SAMPLE_MONTH: str = "2026-07"
 DUPLICATE_SERVICE: str = "green"
-D_MAX_SECONDS: int = 2 * 60 * 60
 FH_HV_TOTAL_TOLERANCE: float = 1.0
 
 EXPECTED_COLUMNS: set[str] = {
@@ -179,7 +178,7 @@ zone_quality: DataFrame = silver.groupBy("service").agg(
 zone_rows: list[dict[str, Any]] = [row.asDict() for row in zone_quality.collect()]
 
 duplicate_sample: DataFrame = silver.where(
-    (F.col("service") == DUPLICATE_SERVICE) & (F.col("year_month") == FH_HV_MONTH)
+    (F.col("service") == DUPLICATE_SERVICE) & (F.col("year_month") == SAMPLE_MONTH)
 )
 duplicate_rows: int = duplicate_sample.count()
 distinct_rows: int = duplicate_sample.distinct().count()
@@ -188,7 +187,7 @@ duplicate_rate: float = (
 )
 
 bronze_fhvhv: DataFrame = spark.read.table(f"{BRONZE_PREFIX}.bronze_fhvhv").where(
-    F.col("year_month") == FH_HV_MONTH
+    F.col("year_month") == SAMPLE_MONTH
 )
 expected_total: float = float(
     bronze_fhvhv.agg(F.sum(fhvhv_total_expression()).alias("expected_total")).first()[
@@ -198,7 +197,7 @@ expected_total: float = float(
 )
 actual_total: float = float(
     silver.where(
-        (F.col("service") == "fhvhv") & (F.col("year_month") == FH_HV_MONTH)
+        (F.col("service") == "fhvhv") & (F.col("year_month") == SAMPLE_MONTH)
     )
     .agg(F.sum("total_amount").alias("actual_total"))
     .first()["actual_total"]
@@ -237,13 +236,13 @@ result: dict[str, Any] = {
     "zone_quality": zone_rows,
     "duplicates": {
         "service": DUPLICATE_SERVICE,
-        "year_month": FH_HV_MONTH,
+        "year_month": SAMPLE_MONTH,
         "rows": duplicate_rows,
         "distinct_rows": distinct_rows,
         "duplicate_rate": duplicate_rate,
     },
     "fhvhv_total": {
-        "year_month": FH_HV_MONTH,
+        "year_month": SAMPLE_MONTH,
         "expected_total": expected_total,
         "actual_total": actual_total,
         "difference": total_difference,

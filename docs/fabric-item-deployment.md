@@ -267,6 +267,14 @@ The response is an LRO: poll the `Location` header, then `GET {location}/result`
 `definition.parts[].payload`, and compare the marker/blank-line layout (not the code) with the
 repository file. Fix the layout and redeploy.
 
+### `definition parts with empty payload` on deploy
+
+A `__pycache__` directory inside an item folder is published as a definition part, and the API
+rejects the item with `This item type doesn't support definition parts with empty payload`. Remove
+the cache or compile with `PYTHONPYCACHEPREFIX` outside the repository. `scripts/deploy.py` removes
+`__pycache__` and `*.pyc` under `fabric/` before publishing, and `tests/test_fabric_notebooks.py`
+guards the tree.
+
 ## References
 
 - Fabric notebook definition (REST): https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/notebook-definition

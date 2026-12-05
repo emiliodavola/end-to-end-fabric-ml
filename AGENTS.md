@@ -62,6 +62,9 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 - **Connections** are not source-controlled; create or parameterize them explicitly.
 - **Trial capacity**: 60 days, 64 CU, requires a work/school account and the tenant's trial setting enabled.
 - **F-SKU cost** is billed hourly; suspend the capacity when idle.
+- **`fabric-cicd` publishes every file in an item folder.** A `__pycache__` left by local compilation
+  fails with `definition parts with empty payload`; `scripts/deploy.py` cleans it and a test guards
+  the tree.
 
 ## Repository layout (proposed, not final)
 

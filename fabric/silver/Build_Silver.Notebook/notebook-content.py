@@ -34,12 +34,29 @@ D_MAX_SECONDS: int = 2 * 60 * 60
 
 os.makedirs(RESULT_DIR, exist_ok=True)
 
+if not os.path.exists(CONFIG_PATH):
+    raise FileNotFoundError(
+        f"missing {CONFIG_PATH}; upload conf/silver.json to lh_silver/Files/_config "
+        "(runbook setup step 11)"
+    )
+
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, Any] = json.load(config_handle)
 
 services: list[str] = [str(s).strip() for s in (config.get("services") or []) if str(s).strip()]
 if not services:
     services = ["yellow", "green", "fhv", "fhvhv"]
+
+missing_tables: list[str] = []
+for service in services:
+    table_name: str = f"{BRONZE_PREFIX}.bronze_{service}"
+    try:
+        spark.sql(f"DESCRIBE TABLE {table_name}")
+    except Exception:
+        missing_tables.append(table_name)
+if missing_tables:
+    raise RuntimeError("missing or unreadable bronze tables: " + ", ".join(missing_tables))
+
 start_month: str = str(config.get("start_month", "2019-02"))
 end_month: str = str(config.get("end_month", "2026-07"))
 target_table: str = str(config.get("target_table", "silver_trips"))
@@ -293,6 +310,12 @@ def write_progress(current: str) -> None:
         json.dump(payload, handle)
 
 
+def write_errors() -> None:
+    """Persist the current failure list for the CLI."""
+    with open(f"{RESULT_DIR}/errors.json", "w", encoding="utf-8") as handle:
+        json.dump(failed, handle, indent=2)
+
+
 months: list[str] = month_range(start_month, end_month)
 processed: int = 0
 skipped: int = 0
@@ -321,6 +344,7 @@ for month in months:
         print(f"OK {month} services={services}")
     except Exception as exc:
         failed.append({"month": month, "error": str(exc)})
+        write_errors()
         print(f"FAIL {month}: {exc}")
 
 summary: dict[str, object] = {
@@ -334,8 +358,7 @@ summary: dict[str, object] = {
 }
 with open(f"{RESULT_DIR}/summary.json", "w", encoding="utf-8") as handle:
     json.dump(summary, handle, indent=2)
-with open(f"{RESULT_DIR}/errors.json", "w", encoding="utf-8") as handle:
-    json.dump(failed, handle, indent=2)
+write_errors()
 write_progress("done")
 print(json.dumps(summary, indent=2))
 

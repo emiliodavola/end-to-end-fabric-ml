@@ -38,6 +38,10 @@
   202 already present and **0 failures**. The legacy `bronze_file` still holds the yellow 2026-07
   slice (3,530,109 rows, idempotent) and is excluded from silver; `bronze_ingest_log` is
   operational metadata, not a data table.
+- **Silver**: `lh_silver.dbo.silver_trips` built and validated on 2026-12-05. `Build_Silver`
+  processed 90/90 months with 0 failures; `Validate_Silver` passed schema, row-count, CDF and
+  fhvhv-total checks. Rows: fhvhv 1,628,196,253; yellow 326,680,512; fhv 137,730,405;
+  green 11,607,293.
 
 ## Objective
 
@@ -247,6 +251,12 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - **`parameter.yml` is still missing.** Notebook metadata stores the current lakehouse/workspace
   GUIDs. Publishing to this same workspace works; publishing to a recreated workspace needs the
   `find_replace` rules in `fabric-item-deployment.md` before the reproducibility drill.
+- **`__pycache__` inside a Fabric item folder breaks the deploy.** `fabric-cicd` publishes every file
+  in the item folder; a cache left by local compilation fails with `definition parts with empty
+  payload`. `scripts/deploy.py` removes `__pycache__` and `*.pyc` under `fabric/` before publishing,
+  and a test guards the tree.
+- **`Build_Silver` takes about an hour.** Run it as a Fabric job (`fab job start ...`), not from the
+  interactive notebook UI, and do not run two builds concurrently: both target `silver_trips`.
 
 ## Verified milestones
 
@@ -263,7 +273,8 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] `scripts/deploy.py`: `fabric-cicd` create-or-update from `fabric/`, no orphan deletion
 - [x] `Enable_Bronze_CDF` deployed and run; `_delta_log` shows `delta.enableChangeDataFeed=true` on all four `bronze_*` tables
 - [x] Bulk bronze ingestion (2019-02 → 2026-07, all services) — 360/360 partitions, 0 failures (2026-12-04)
-- [ ] Silver canonical layer (`lh_silver`) — not started
+- [x] Silver canonical layer (`lh_silver`) — built and validated (2026-12-05)
+- [x] `Validate_Silver`: schema, row-count reconciliation, CDF and fhvhv total passed
 - [ ] Gold hourly/daily aggregates (`lh_gold`) — not started
 
 ## Next steps
@@ -279,9 +290,9 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
-- [ ] Deploy and run `Build_Silver`: one canonical row per trip, `valid_for_count` +
+- [x] Deploy and run `Build_Silver`: one canonical row per trip, `valid_for_count` +
       `rejection_reasons`, excluding `bronze_file` and `bronze_ingest_log`; enable CDF.
-- [ ] Run `Validate_Silver` and attach `silver_validation.json`: row counts, rejection distribution,
+- [x] Run `Validate_Silver` and attach `silver_validation.json`: row counts, rejection distribution,
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [ ] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone` when a consumer needs labels;

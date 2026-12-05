@@ -31,3 +31,11 @@ def test_fabric_notebooks_keep_the_required_marker_layout() -> None:
         assert trailing_metadata > cell_indexes[-1], path
         assert lines[trailing_metadata - 1] == "", f"{path}: missing blank before metadata"
         assert lines[trailing_metadata - 2] == "", f"{path}: need two blanks before metadata"
+
+
+def test_no_generated_caches_under_fabric() -> None:
+    """Item folders must not carry local Python caches into deployment."""
+    caches: list[Path] = list((ROOT / "fabric").rglob("__pycache__"))
+    bytecode: list[Path] = list((ROOT / "fabric").rglob("*.pyc"))
+    assert not caches, caches
+    assert not bytecode, bytecode

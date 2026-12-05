@@ -31,14 +31,15 @@ and three **schema-enabled** lakehouses — `lh_bronze`, `lh_silver`, `lh_gold` 
 layer, each in its folder); and `conf/manifest.csv` pins the 360 monthly files of the critical path
 (2019-02 → 2026-07, ~44.5 GiB). Bulk bronze ingestion completed on 2026-12-04: four tables
 (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`), 90 monthly partitions each
-(360/360), with zero failures. `lh_silver` and `lh_gold` are still empty.
+(360/360), with zero failures. Silver is built and validated on 2026-12-05:
+`lh_silver.dbo.silver_trips` holds one canonical row per trip, `Validate_Silver` passed schema,
+row-count, CDF and fhvhv-total checks, and `lh_gold` is still empty.
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: build the silver canonical layer (one row per trip with `valid_for_count` and
-`rejection_reasons`), then gold hourly/daily aggregates, the 168-hour model, and the August replay.
-The Phase 0 checks (OneLake storage limit and 15-minute scheduler cadence) run in parallel and gate
-the replay.
+Next: build gold hourly/daily aggregates with the DST grid and origin-relative features, then the
+168-hour model and the August replay. The Phase 0 checks (OneLake storage limit and 15-minute
+scheduler cadence) run in parallel and gate the replay.
