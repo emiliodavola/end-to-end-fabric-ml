@@ -74,8 +74,8 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ```text
 fabric/        # Fabric item definitions in Git format; subfolders mirror workspace folders
                # (bronze/ silver/ gold/ ops/), each holding <Item>.<ItemType>/ directories
-conf/          # fabric.toml, manifest.csv, ingest.json, silver.json, reference/ (lookups)
-scripts/       # bootstrap, manifest, deploy (current); ingest, replay, status, destroy (planned)
+conf/          # fabric.toml, manifest.csv, ingest.json, silver.json, gold.json, reference/ (lookups)
+scripts/       # bootstrap, manifest, deploy, gold_helpers (current); ingest, replay, status, destroy (planned)
 src/<pkg>/     # planned: importable Python only if shared code is needed outside notebooks
 tests/         # pytest for scripts and pure helpers
 docs/
