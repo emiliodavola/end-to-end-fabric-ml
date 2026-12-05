@@ -14,6 +14,9 @@ uv run fab auth login
 uv run fab ls
 ```
 
+For the full bootstrap → deploy → bronze → silver sequence, see
+[`docs/runbook.md`](docs/runbook.md#from-zero-to-silver).
+
 ## Documentation
 
 - [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decision record: target, hierarchy, medallion, ingestion, replay, monitoring, anti-clickops.
