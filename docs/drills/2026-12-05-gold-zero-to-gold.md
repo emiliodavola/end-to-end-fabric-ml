@@ -7,7 +7,8 @@
 - **Capacity**: Fabric trial `FTL64`.
 - **Scope**: full zero-to-gold path, `yellow` + `fhvhv`, `2026-07` only.
 - **Isolation**: the drill ran from a temporary copy of the repository with its own
-  `conf/fabric.toml` and generated `fabric/parameter.yml`. `ws_dataplatform_dev` was not targeted;
+  `conf/fabric.toml` and generated `fabric/parameter.yml` (pre-profile paths; now
+  `conf/dataplatform.toml` / `fabric/dataplatform/parameter.yml`). `ws_dataplatform_dev` was not targeted;
   its config and generated parameter file were not modified. The dummy workspace is left in place;
   cleanup is a separate destructive action (`uv run fab rm "..." -f`).
 - **Raw evidence**: [`evidence/2026-12-05/`](evidence/2026-12-05/).

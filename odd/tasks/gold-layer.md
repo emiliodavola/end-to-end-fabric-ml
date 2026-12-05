@@ -27,8 +27,8 @@ Branch: `feat/gold-layer`. Delivery: one PR (`Closes #<gold issue>`). Test runne
   across channels; MASE/WAPE per channel (D21).
 - **S7 — Leakage test.** Recompute features from demand truncated at `f` and require exact
   equality with the persisted features.
-- **S8 — Deployment.** `fabric/gold/Build_Gold.Notebook/` and
-  `fabric/ops/Validate_Gold.Notebook/` follow the Fabric Git serialization layout
+- **S8 — Deployment.** `fabric/dataplatform/gold/Build_Gold.Notebook/` and
+  `fabric/dataplatform/ops/Validate_Gold.Notebook/` follow the Fabric Git serialization layout
   (`docs/fabric-item-deployment.md`).
 - **S9 — Bootstrap.** `bootstrap.py` requires `lh_gold`, maps the gold notebooks to it, adds them
   to the workspace-name rule, and creates `lh_gold/Files/reference`.
@@ -41,7 +41,7 @@ Branch: `feat/gold-layer`. Delivery: one PR (`Closes #<gold issue>`). Test runne
   `daily − Σ hourly slots = 0` per day; DST fold flagged/excluded; feature leakage; feature
   completeness.
 - **S13 — Quality.** `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`,
-  `uv run mypy .` pass. No `__pycache__`/`*.pyc` under `fabric/`.
+  `uv run mypy .` pass. No `__pycache__`/`*.pyc` under `fabric/dataplatform/`.
 - **S14 — Docs.** Runbook, decision record and deployment doc updated in the same PR.
 
 Out of scope: `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`, the model, and the

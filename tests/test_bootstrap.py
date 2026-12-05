@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import bootstrap
 import pytest
 
@@ -220,3 +222,17 @@ def test_ensure_files_reference_skips_existing(monkeypatch: pytest.MonkeyPatch) 
     path: str = bootstrap.ensure_files_reference("ws/lh.Lakehouse")
     assert path == "ws/lh.Lakehouse/Files/reference"
     assert calls == []
+
+
+def test_parameter_file_is_profile_scoped() -> None:
+    """Each profile gets its own generated parameter file."""
+    assert bootstrap.parameter_file("dataplatform") == (
+        bootstrap.ROOT / "fabric" / "dataplatform" / "parameter.yml"
+    )
+
+
+def test_load_config_uses_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The profile name selects ``conf/<profile>.toml``."""
+    (tmp_path / "dataplatform.toml").write_text('workspace = "ws_test"\n', encoding="utf-8")
+    monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
+    assert bootstrap.load_config("dataplatform")["workspace"] == "ws_test"

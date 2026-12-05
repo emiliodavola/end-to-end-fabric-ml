@@ -6,9 +6,11 @@ Run with::
     uv run python scripts/deploy.py --types Notebook --environment DEV
     uv run python scripts/deploy.py --workspace ws_dataplatform_dev
 
-Publishes the item definitions under ``fabric/`` with create-or-update
+Publishes the item definitions under ``fabric/<profile>/`` with create-or-update
 semantics: an existing item is updated in place, and nothing is deleted. Orphan
-deletion is destructive and deliberately not part of this script.
+deletion is destructive and deliberately not part of this script. The profile
+defaults to ``dataplatform`` so the future analytics workspace can use its own
+``fabric/analytics/`` root and ``conf/analytics.toml``.
 
 Authentication uses ``DefaultAzureCredential``: an Azure CLI session
 (``az login``), a service principal in ``AZURE_*`` environment variables, or a
@@ -30,20 +32,40 @@ from azure.identity import DefaultAzureCredential
 from fabric_cicd import FabricWorkspace, publish_all_items
 
 ROOT: Path = Path(__file__).resolve().parents[1]
-CONFIG: Path = ROOT / "conf" / "fabric.toml"
-FABRIC_DIR: Path = ROOT / "fabric"
+CONFIG_DIR: Path = ROOT / "conf"
+FABRIC_ROOT: Path = ROOT / "fabric"
+DEFAULT_PROFILE: str = "dataplatform"
 DEFAULT_ENVIRONMENT: str = "DEV"
 DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
 AZURE_CLI_DIR: Path = Path(r"C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin")
 
 
-def load_config() -> dict[str, Any]:
-    """Load ``conf/fabric.toml``.
+def profile_root(profile: str) -> Path:
+    """Return the item-definition root for a workspace profile.
+
+    Args:
+        profile: Workspace profile name.
+
+    Returns:
+        The ``fabric/<profile>`` directory.
+    """
+    return FABRIC_ROOT / profile
+
+
+FABRIC_DIR: Path = profile_root(DEFAULT_PROFILE)
+
+
+def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
+    """Load ``conf/<profile>.toml``.
+
+    Args:
+        profile: Workspace profile name.
 
     Returns:
         The parsed configuration mapping.
     """
-    with CONFIG.open("rb") as fh:
+    path: Path = CONFIG_DIR / f"{profile}.toml"
+    with path.open("rb") as fh:
         return tomllib.load(fh)
 
 
@@ -91,7 +113,7 @@ def clean_generated_caches(root: Path) -> int:
     ``definition parts with empty payload``.
 
     Args:
-        root: Directory to scan, normally ``fabric/``.
+        root: Directory to scan, normally the profile root.
 
     Returns:
         Number of cache directories and stray bytecode files removed.
@@ -128,32 +150,37 @@ def parse_types(value: str) -> list[str]:
 
 
 def workspace_options(
-    config: dict[str, Any], environment: str, item_types: list[str]
+    config: dict[str, Any],
+    environment: str,
+    item_types: list[str],
+    fabric_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build the ``FabricWorkspace`` keyword options for one deployment.
 
     Args:
-        config: Loaded ``conf/fabric.toml``.
+        config: Loaded profile TOML.
         environment: Parameterization environment key.
         item_types: Fabric item types in scope.
+        fabric_dir: Profile item root; defaults to ``FABRIC_DIR`` (dataplatform).
 
     Returns:
         Keyword arguments for ``FabricWorkspace``, without the credential.
 
     Raises:
-        SystemExit: If the workspace name is missing or ``fabric/`` is absent.
+        SystemExit: If the workspace name is missing or the profile root is absent.
     """
+    root: Path = FABRIC_DIR if fabric_dir is None else fabric_dir
     workspace_name: str = str(config.get("workspace", "")).strip()
     if not workspace_name:
-        raise SystemExit("conf/fabric.toml has no `workspace`")
-    if not FABRIC_DIR.is_dir():
-        raise SystemExit(f"missing item directory: {FABRIC_DIR}")
-    if not (FABRIC_DIR / "parameter.yml").is_file():
-        raise SystemExit("missing fabric/parameter.yml; run scripts/bootstrap.py first")
+        raise SystemExit("the profile TOML has no `workspace`")
+    if not root.is_dir():
+        raise SystemExit(f"missing item directory: {root}")
+    if not (root / "parameter.yml").is_file():
+        raise SystemExit(f"missing {root / 'parameter.yml'}; run scripts/bootstrap.py first")
     return {
         "workspace_name": workspace_name,
         "environment": environment,
-        "repository_directory": str(FABRIC_DIR),
+        "repository_directory": str(root),
         "item_type_in_scope": item_types,
     }
 
@@ -168,7 +195,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         The parsed arguments.
     """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
-        description="Deploy Fabric items from fabric/ with fabric-cicd (create-or-update)."
+        description="Deploy Fabric items from a profile root with fabric-cicd (create-or-update)."
     )
     parser.add_argument(
         "--types",
@@ -177,6 +204,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--environment", default=DEFAULT_ENVIRONMENT, help="Parameterization key")
     parser.add_argument("--workspace", default="", help="Override the configured workspace name")
+    parser.add_argument(
+        "--profile",
+        default=DEFAULT_PROFILE,
+        help="Workspace profile (reads conf/<profile>.toml; default: dataplatform)",
+    )
     return parser.parse_args(argv)
 
 
@@ -190,21 +222,23 @@ def main(argv: list[str] | None = None) -> int:
         ``0`` when publishing succeeds.
     """
     args: argparse.Namespace = parse_args(argv)
-    config: dict[str, Any] = load_config()
+    profile: str = str(args.profile)
+    fabric_dir: Path = profile_root(profile)
+    config: dict[str, Any] = load_config(profile)
     if str(args.workspace).strip():
         config["workspace"] = str(args.workspace).strip()
 
     options: dict[str, Any] = workspace_options(
-        config, str(args.environment), parse_types(str(args.types))
+        config, str(args.environment), parse_types(str(args.types)), fabric_dir
     )
     if ensure_azure_cli_on_path():
         print(f"Added {AZURE_CLI_DIR} to PATH for the Azure CLI session.")
     hint: str | None = azure_cli_hint()
     if hint:
         print(f"warning: {hint}")
-    removed: int = clean_generated_caches(FABRIC_DIR)
+    removed: int = clean_generated_caches(fabric_dir)
     if removed:
-        print(f"Removed {removed} generated cache entries from {FABRIC_DIR}.")
+        print(f"Removed {removed} generated cache entries from {fabric_dir}.")
     credential: DefaultAzureCredential = DefaultAzureCredential()
     workspace: FabricWorkspace = FabricWorkspace(token_credential=credential, **options)
     print(

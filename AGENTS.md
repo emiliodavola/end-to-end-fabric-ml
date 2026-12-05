@@ -65,16 +65,16 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 - **`fabric-cicd` publishes every file in an item folder.** A `__pycache__` left by local compilation
   fails with `definition parts with empty payload`; `scripts/deploy.py` cleans it and a test guards
   the tree.
-- **Deployment ids are generated.** `bootstrap.py` writes `fabric/parameter.yml` (gitignored) with the
-  current workspace and lakehouse ids; `deploy.py` requires it. Rerun bootstrap after recreating the
-  workspace.
+- **Deployment ids are generated.** `bootstrap.py` writes `fabric/<profile>/parameter.yml`
+  (default `fabric/dataplatform/parameter.yml`, gitignored) with the current workspace and lakehouse
+  ids; `deploy.py` requires it. Rerun bootstrap after recreating the workspace.
 
 ## Repository layout (proposed, not final)
 
 ```text
-fabric/        # Fabric item definitions in Git format; subfolders mirror workspace folders
-               # (bronze/ silver/ gold/ ops/), each holding <Item>.<ItemType>/ directories
-conf/          # fabric.toml, manifest.csv, ingest.json, silver.json, gold.json, reference/ (lookups)
+fabric/        # Fabric item definitions in Git format, one profile per workspace
+               # dataplatform/ (bronze/ silver/ gold/ ops/) and future analytics/
+conf/          # dataplatform.toml, manifest.csv, ingest.json, silver.json, gold.json, reference/
 scripts/       # bootstrap, manifest, deploy, gold_helpers (current); ingest, replay, status, destroy (planned)
 src/<pkg>/     # planned: importable Python only if shared code is needed outside notebooks
 tests/         # pytest for scripts and pure helpers
@@ -128,12 +128,13 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
 - **Control-plane IaC**: no Terraform in the PoC. The capacity is a Fabric trial, which is not an
   ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
   lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
-- **Deployment**: `fabric-cicd` from `fabric/`; workspace Git integration is optional.
+- **Deployment**: `fabric-cicd` from `fabric/dataplatform/`; workspace Git integration is optional.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
 
 ## Open decisions
 
-- Exact gold feature list.
+- Gold feature expansion (D36): holiday/UNGA-week features need a committed reference calendar, and
+  a feature-only rebuild stage switch is a follow-up.
 - Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
   optional 2011–2019 backfill.
 - Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
