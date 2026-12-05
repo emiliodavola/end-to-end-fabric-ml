@@ -41,6 +41,11 @@ Branch: `refactor/dataplatform-profile`. Delivery: one PR (`Closes #15`). Test r
   `ws_dataplatform_dev`; the workspace root and `bronze` / `silver` / `gold` / `ops` folders show
   the same items, with no extra `dataplatform` folder.
 - `uv run ruff check .`, `ruff format --check .`, `mypy .`, `pytest` (70 passed).
+- Post-deploy smoke tests on `ws_dataplatform_dev`:
+  - `Validate_Silver` (`c6213645-c8e4-44ce-acc3-034d4f6095b0`): passed; all checks true; 0
+    row-count mismatches.
+  - `Validate_Gold` (`a5b4c43e-87ff-4630-97d6-7035f3792eee`): passed; all checks true; 0
+    hourly/daily mismatches; 1,830,528 features.
 - RDD assessment over `main..refactor/dataplatform-profile`: risk `medium` (`.gitignore`),
   `review_due=false` (`under_budget`); no native review started. PR #17.
 
