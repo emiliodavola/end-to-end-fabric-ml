@@ -19,7 +19,10 @@ credential and is not used here; ``fabric-cicd`` needs a ``TokenCredential``.
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,7 @@ CONFIG: Path = ROOT / "conf" / "fabric.toml"
 FABRIC_DIR: Path = ROOT / "fabric"
 DEFAULT_ENVIRONMENT: str = "DEV"
 DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
+AZURE_CLI_DIR: Path = Path(r"C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin")
 
 
 def load_config() -> dict[str, Any]:
@@ -41,6 +45,68 @@ def load_config() -> dict[str, Any]:
     """
     with CONFIG.open("rb") as fh:
         return tomllib.load(fh)
+
+
+def ensure_azure_cli_on_path() -> bool:
+    """Prepend the default Windows Azure CLI directory when ``az`` is missing.
+
+    Returns:
+        True when the process ``PATH`` was changed.
+    """
+    if shutil.which("az"):
+        return False
+    if not AZURE_CLI_DIR.is_dir() or not (AZURE_CLI_DIR / "az.cmd").is_file():
+        return False
+    os.environ["PATH"] = str(AZURE_CLI_DIR) + os.pathsep + os.environ.get("PATH", "")
+    return True
+
+
+def azure_cli_hint(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return a hint when the Azure CLI is unavailable for ``fabric-cicd``.
+
+    Args:
+        environ: Environment mapping to inspect; defaults to ``os.environ``.
+
+    Returns:
+        A user-facing hint, or ``None`` when ``az`` is on PATH or an
+        ``AZURE_*`` service-principal variable is present.
+    """
+    if shutil.which("az"):
+        return None
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    if any(name.startswith("AZURE_") and value for name, value in env.items()):
+        return None
+    return (
+        "`az` is not on PATH and the default Azure CLI directory was not found. "
+        "Install the Azure CLI or prepend its directory to PATH, then run "
+        "`az login --allow-no-subscriptions`."
+    )
+
+
+def clean_generated_caches(root: Path) -> int:
+    """Remove generated Python caches from an item tree before publishing.
+
+    ``fabric-cicd`` publishes every file in an item folder, so a ``__pycache__``
+    directory produced by local compilation fails the deploy with
+    ``definition parts with empty payload``.
+
+    Args:
+        root: Directory to scan, normally ``fabric/``.
+
+    Returns:
+        Number of cache directories and stray bytecode files removed.
+    """
+    if not root.is_dir():
+        return 0
+    removed: int = 0
+    for cache in sorted(root.rglob("__pycache__")):
+        if cache.is_dir():
+            shutil.rmtree(cache)
+            removed += 1
+    for bytecode in sorted(root.rglob("*.pyc")):
+        bytecode.unlink()
+        removed += 1
+    return removed
 
 
 def parse_types(value: str) -> list[str]:
@@ -129,6 +195,14 @@ def main(argv: list[str] | None = None) -> int:
     options: dict[str, Any] = workspace_options(
         config, str(args.environment), parse_types(str(args.types))
     )
+    if ensure_azure_cli_on_path():
+        print(f"Added {AZURE_CLI_DIR} to PATH for the Azure CLI session.")
+    hint: str | None = azure_cli_hint()
+    if hint:
+        print(f"warning: {hint}")
+    removed: int = clean_generated_caches(FABRIC_DIR)
+    if removed:
+        print(f"Removed {removed} generated cache entries from {FABRIC_DIR}.")
     credential: DefaultAzureCredential = DefaultAzureCredential()
     workspace: FabricWorkspace = FabricWorkspace(token_credential=credential, **options)
     print(

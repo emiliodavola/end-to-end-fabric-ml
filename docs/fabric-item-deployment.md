@@ -155,7 +155,8 @@ publish_all_items(workspace)  # create-or-update every in-scope item
   service principal in CI). It is **not** the `fab auth login` session: `fabric-cicd` needs an
   azure-core `TokenCredential`. `scripts/deploy.py` uses `DefaultAzureCredential`, so authenticate
   with `az login` (in tenants without subscriptions: `az login --allow-no-subscriptions`) or with
-  service-principal environment variables.
+  service-principal environment variables. On Windows, `scripts/deploy.py` prepends the default
+  Azure CLI directory when `az` is not on `PATH`.
 
 ## 5. Parameterization: the lakehouse and workspace GUIDs
 
@@ -266,6 +267,14 @@ POST /v1/workspaces/{workspaceId}/items/{itemId}/getDefinition
 The response is an LRO: poll the `Location` header, then `GET {location}/result`, decode the base64
 `definition.parts[].payload`, and compare the marker/blank-line layout (not the code) with the
 repository file. Fix the layout and redeploy.
+
+### `definition parts with empty payload` on deploy
+
+A `__pycache__` directory inside an item folder is published as a definition part, and the API
+rejects the item with `This item type doesn't support definition parts with empty payload`. Remove
+the cache or compile with `PYTHONPYCACHEPREFIX` outside the repository. `scripts/deploy.py` removes
+`__pycache__` and `*.pyc` under `fabric/` before publishing, and `tests/test_fabric_notebooks.py`
+guards the tree.
 
 ## References
 
