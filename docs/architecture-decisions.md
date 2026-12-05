@@ -801,6 +801,26 @@ Holiday and UNGA-week features are not in this contract: there is no committed h
 yet, and adding one is a reference-data decision. The calendar fields currently shipped are
 hour-of-day, ISO weekday, month, ISO year/week, weekend and the DST fold flag.
 
+### D37 - CI on GitHub Actions `[decided]`
+
+`ruff`, `mypy` and `pytest` run on every pull request targeting `main` and every push to `main`
+through `.github/workflows/ci.yml`. The workflow uses the committed `uv.lock` and Python 3.12 from
+`.python-version`, and needs no Azure, Fabric, or repository secret because the unit tests are
+offline. It is a validation gate only: it never deploys items, runs notebooks, touches a lakehouse,
+or calls `bootstrap.py` / `deploy.py`.
+
+Security posture: `permissions: contents: read`, no `pull_request_target`, and both third-party
+actions pinned to full commit SHAs (`actions/checkout` v7.0.1, `astral-sh/setup-uv` v10.4.2). The job
+runs on `ubuntu-latest`; the suite is OS-independent, and the Windows Azure CLI path in
+`scripts/deploy.py` is only a hint that the tests monkeypatch.
+
+A repository ruleset (`main: require CI`, id 28824092) makes the `Lint, type-check and test` check
+required on `main`. It has no bypass actors and requires no pull-request approvals, so a single
+maintainer can still merge after CI passes; force-push and deletion rules are not part of it.
+
+CD is deliberately separate: Fabric authentication, `parameter.yml` generation in the runner, and
+`fabric-cicd` publication remain out of scope until their own decision and issue.
+
 ## 4. Formal definitions
 
 - **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.
