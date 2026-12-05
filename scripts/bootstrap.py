@@ -10,12 +10,15 @@ Creates, in order and only when missing:
    (``bronze/lh_bronze``, ``silver/lh_silver``, ``gold/lh_gold``);
 4. the ``Files/_config`` directory in each lakehouse and ``Files/reference`` in
    ``lh_gold``;
-5. the generated ``fabric/parameter.yml`` with the workspace and lakehouse ids.
+5. the generated ``fabric/<profile>/parameter.yml`` with the workspace and
+   lakehouse ids.
 
-The parameter file is generated instead of committed because the ids change
-with the workspace. It uses static ids for the current environment: fabric-cicd
-resolves ``$items`` variables only for items in the repository directory, and
-the lakehouses are created here, not deployed from ``fabric/``.
+The profile defaults to ``dataplatform`` and selects ``conf/<profile>.toml``
+and ``fabric/<profile>/``. The parameter file is generated instead of committed
+because the ids change with the workspace. It uses static ids for the current
+environment: fabric-cicd resolves ``$items`` variables only for items in the
+repository directory, and the lakehouses are created here, not deployed from
+``fabric/<profile>/``.
 
 The script is safe to run repeatedly: every step checks before creating. It
 uses the pinned ``fab`` CLI (and therefore its existing authentication).
@@ -33,6 +36,7 @@ with the explicit recreation command; it is never deleted automatically.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -42,8 +46,34 @@ from pathlib import Path
 from typing import Any
 
 ROOT: Path = Path(__file__).resolve().parents[1]
-CONFIG: Path = ROOT / "conf" / "fabric.toml"
-PARAMETER_FILE: Path = ROOT / "fabric" / "parameter.yml"
+CONFIG_DIR: Path = ROOT / "conf"
+FABRIC_ROOT: Path = ROOT / "fabric"
+DEFAULT_PROFILE: str = "dataplatform"
+
+
+def profile_root(profile: str) -> Path:
+    """Return the item-definition root for a workspace profile.
+
+    Args:
+        profile: Workspace profile name.
+
+    Returns:
+        The ``fabric/<profile>`` directory.
+    """
+    return FABRIC_ROOT / profile
+
+
+def parameter_file(profile: str = DEFAULT_PROFILE) -> Path:
+    """Return the generated parameter file for a workspace profile.
+
+    Args:
+        profile: Workspace profile name.
+
+    Returns:
+        The ``fabric/<profile>/parameter.yml`` path.
+    """
+    return profile_root(profile) / "parameter.yml"
+
 
 DEFAULT_FOLDERS: tuple[str, ...] = ("bronze", "silver", "gold", "ops")
 DEFAULT_LAKEHOUSES: dict[str, str] = {
@@ -114,7 +144,7 @@ def select_capacity(capacities: list[dict[str, Any]], configured: str, override:
 
     Args:
         capacities: The raw capacity payloads from ``fab api -X get capacities``.
-        configured: The ``capacity`` value from ``conf/fabric.toml``.
+        configured: The ``capacity`` value from the profile TOML.
         override: The ``FABRIC_CAPACITY`` environment value, if any.
 
     Returns:
@@ -137,7 +167,7 @@ def select_capacity(capacities: list[dict[str, Any]], configured: str, override:
         raise SystemExit("No Fabric capacity (FTL* or F*) found")
     raise SystemExit(
         "Multiple Fabric capacities found; pin one explicitly with FABRIC_CAPACITY "
-        "or the `capacity` key in conf/fabric.toml: " + ", ".join(candidates)
+        "or the `capacity` key in the profile TOML (conf/<profile>.toml): " + ", ".join(candidates)
     )
 
 
@@ -251,7 +281,7 @@ def ensure_files_reference(lakehouse_path: str) -> str:
 def render_parameter_yaml(
     workspace_name: str, workspace_id: str, lakehouses: dict[str, str]
 ) -> str:
-    """Render the generated ``fabric/parameter.yml`` content.
+    """Render the generated ``fabric/<profile>/parameter.yml`` content.
 
     Args:
         workspace_name: Workspace display name used in four-part references.
@@ -311,7 +341,10 @@ find_replace:
 
 
 def write_parameter_file(
-    workspace_name: str, workspace_id: str, lakehouses: dict[str, str]
+    workspace_name: str,
+    workspace_id: str,
+    lakehouses: dict[str, str],
+    profile: str = DEFAULT_PROFILE,
 ) -> Path:
     """Write the generated parameter file and return its path.
 
@@ -319,15 +352,17 @@ def write_parameter_file(
         workspace_name: Workspace display name.
         workspace_id: Target workspace id.
         lakehouses: Mapping with the lakehouse ids.
+        profile: Workspace profile whose directory receives the file.
 
     Returns:
-        The generated ``fabric/parameter.yml`` path.
+        The generated ``fabric/<profile>/parameter.yml`` path.
     """
-    PARAMETER_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PARAMETER_FILE.write_text(
+    target: Path = parameter_file(profile)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
         render_parameter_yaml(workspace_name, workspace_id, lakehouses), encoding="utf-8"
     )
-    return PARAMETER_FILE
+    return target
 
 
 def ensure_workspace(name: str, capacity: str) -> str:
@@ -381,15 +416,52 @@ def ensure_lakehouse(workspace_path: str, name: str, folder: str, enable_schemas
     return path
 
 
-def load_config() -> dict[str, Any]:
-    """Load the bootstrap configuration from ``conf/fabric.toml``."""
-    with CONFIG.open("rb") as fh:
+def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
+    """Load the bootstrap configuration from ``conf/<profile>.toml``.
+
+    Args:
+        profile: Workspace profile name.
+
+    Returns:
+        The parsed configuration mapping.
+    """
+    path: Path = CONFIG_DIR / f"{profile}.toml"
+    with path.open("rb") as fh:
         return tomllib.load(fh)
 
 
-def main() -> int:
-    """Load the configuration and idempotently provision the Fabric resources."""
-    config: dict[str, Any] = load_config()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command-line arguments.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+
+    Returns:
+        The parsed arguments.
+    """
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(
+        description="Bootstrap a Fabric workspace profile (default: dataplatform)."
+    )
+    parser.add_argument(
+        "--profile",
+        default=DEFAULT_PROFILE,
+        help="Workspace profile (reads conf/<profile>.toml; default: dataplatform)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Load the profile configuration and idempotently provision its resources.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+
+    Returns:
+        ``0`` when provisioning succeeds.
+    """
+    args: argparse.Namespace = parse_args(argv)
+    profile: str = str(args.profile)
+    config: dict[str, Any] = load_config(profile)
 
     capacities: list[dict[str, Any]] = api_values("-X", "get", "capacities")
     capacity: str = select_capacity(
@@ -415,7 +487,7 @@ def main() -> int:
     workspace_name: str = str(config["workspace"])
     workspace_id: str = workspace_id_by_name(workspace_name)
     ids: dict[str, str] = lakehouse_ids(workspace_id, list(lakehouse_paths))
-    parameter_path: Path = write_parameter_file(workspace_name, workspace_id, ids)
+    parameter_path: Path = write_parameter_file(workspace_name, workspace_id, ids, profile)
     print(f"Wrote {parameter_path} (generated; not committed).")
 
     print("Bootstrap complete (idempotent).")

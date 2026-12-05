@@ -10,10 +10,16 @@ import pytest
 
 
 def test_parse_args_defaults() -> None:
-    """The deploy defaults target the Notebook type in the DEV environment."""
+    """The deploy defaults target the Notebook type, DEV and dataplatform."""
     args = deploy.parse_args([])
     assert args.environment == "DEV"
+    assert args.profile == "dataplatform"
     assert deploy.parse_types(str(args.types)) == ["Notebook"]
+
+
+def test_profile_root_is_under_fabric() -> None:
+    """The analytics profile will live next to dataplatform under fabric/."""
+    assert deploy.profile_root("analytics") == deploy.ROOT / "fabric" / "analytics"
 
 
 def test_parse_types_splits_and_strips() -> None:
@@ -85,9 +91,9 @@ def test_ensure_azure_cli_on_path_skips_when_dir_missing(
 
 
 def test_workspace_options_uses_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Options come from config and point at the repository ``fabric/`` directory."""
-    fabric_dir: Path = tmp_path / "fabric"
-    fabric_dir.mkdir()
+    """Options come from config and point at the dataplatform profile root."""
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    fabric_dir.mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
     monkeypatch.setattr(deploy, "FABRIC_DIR", fabric_dir)
     options: dict[str, Any] = deploy.workspace_options(
@@ -96,7 +102,7 @@ def test_workspace_options_uses_config(tmp_path: Path, monkeypatch: pytest.Monke
     assert options["workspace_name"] == "ws_test"
     assert options["environment"] == "DEV"
     assert options["item_type_in_scope"] == ["Notebook"]
-    assert Path(str(options["repository_directory"])).name == "fabric"
+    assert Path(str(options["repository_directory"])).name == "dataplatform"
 
 
 def test_workspace_options_requires_parameter_file(
@@ -129,11 +135,12 @@ def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
-    fabric_dir: Path = tmp_path / "fabric"
-    fabric_dir.mkdir()
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    fabric_dir.mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
     monkeypatch.setattr(deploy, "FABRIC_DIR", fabric_dir)
-    monkeypatch.setattr(deploy, "load_config", lambda: {"workspace": "ws_test"})
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_test"})
     monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
     monkeypatch.setattr(deploy, "publish_all_items", published.append)
     monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
