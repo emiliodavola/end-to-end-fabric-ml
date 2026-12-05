@@ -93,21 +93,30 @@ def test_configured_lakehouses_rejects_empty() -> None:
 def test_render_parameter_yaml_includes_environment_ids() -> None:
     """The generated parameter file scopes the lakehouse and workspace ids."""
     text: str = bootstrap.render_parameter_yaml(
-        "ws_test", "workspace-id", {"lh_bronze": "bronze-id", "lh_silver": "silver-id"}
+        "ws_test",
+        "workspace-id",
+        {"lh_bronze": "bronze-id", "lh_silver": "silver-id", "lh_gold": "gold-id"},
     )
     assert 'DEV: "silver-id"' in text
     assert 'DEV: "bronze-id"' in text
+    assert 'DEV: "gold-id"' in text
     assert 'DEV: "workspace-id"' in text
     assert 'DEV: "ws_test"' in text
     assert "Build_Silver" in text
     assert "Ingest_Bronze" in text
+    assert "Build_Gold" in text
+    assert "Validate_Gold" in text
     assert '\\s*"([0-9a-fA-F]' in text
 
 
-def test_render_parameter_yaml_requires_both_lakehouses() -> None:
-    """A missing bronze or silver id is an error."""
+def test_render_parameter_yaml_requires_all_lakehouses() -> None:
+    """A missing bronze, silver or gold id is an error."""
     with pytest.raises(SystemExit):
         bootstrap.render_parameter_yaml("ws_test", "workspace-id", {"lh_bronze": "b"})
+    with pytest.raises(SystemExit):
+        bootstrap.render_parameter_yaml(
+            "ws_test", "workspace-id", {"lh_bronze": "b", "lh_silver": "s"}
+        )
 
 
 def test_workspace_id_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,4 +189,34 @@ def test_ensure_files_config_skips_existing(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(bootstrap, "fab", fake_fab)
     path: str = bootstrap.ensure_files_config("ws/lh.Lakehouse")
     assert path == "ws/lh.Lakehouse/Files/_config"
+    assert calls == []
+
+
+def test_ensure_files_reference_creates_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing Files/reference directory is created."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_fab(*args: str) -> dict[str, object]:
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(bootstrap, "ls_names", lambda _: set())
+    monkeypatch.setattr(bootstrap, "fab", fake_fab)
+    path: str = bootstrap.ensure_files_reference("ws/lh.Lakehouse")
+    assert path == "ws/lh.Lakehouse/Files/reference"
+    assert calls == [("mkdir", "ws/lh.Lakehouse/Files/reference")]
+
+
+def test_ensure_files_reference_skips_existing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An existing Files/reference directory is not recreated."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_fab(*args: str) -> dict[str, object]:
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(bootstrap, "ls_names", lambda _: {"reference"})
+    monkeypatch.setattr(bootstrap, "fab", fake_fab)
+    path: str = bootstrap.ensure_files_reference("ws/lh.Lakehouse")
+    assert path == "ws/lh.Lakehouse/Files/reference"
     assert calls == []
