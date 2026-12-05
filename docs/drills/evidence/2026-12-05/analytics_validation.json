@@ -1,0 +1,19 @@
+{
+  "status": "passed",
+  "checked_at": "2026-12-05T19:04:29.286660+00:00",
+  "checks": {
+    "ok": true,
+    "services_match": true,
+    "features_match": true,
+    "hourly_match": true,
+    "total_match": true,
+    "smoke_total": 1830528,
+    "actual_total": 1830528,
+    "services": [
+      "fhv",
+      "fhvhv",
+      "green",
+      "yellow"
+    ]
+  }
+}

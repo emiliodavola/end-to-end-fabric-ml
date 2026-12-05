@@ -27,7 +27,7 @@ For the full bootstrap → deploy → bronze → silver → gold sequence, see
 
 ## Status
 
-Foundation and bronze are in place. The project environment is up (uv project with `fab` and
+Foundation, the medallion and the analytics consumer boundary are in place. The project environment is up (uv project with `fab` and
 `fabric-cicd` pinned); the trial workspace `ws_dataplatform_dev` exists with `bronze` / `silver` /
 `gold` / `ops` folders; `scripts/bootstrap.py` idempotently provisions the workspace, the folders
 and three **schema-enabled** lakehouses — `lh_bronze`, `lh_silver`, `lh_gold` (one per medallion
@@ -43,6 +43,10 @@ origin-relative lags/rolling features and the lag-7 baseline. `Validate_Gold` pa
 hourly↔silver reconciliation, total/daily coherence, DST and feature-leakage checks. A clean
 zero-to-gold subset drill on an isolated workspace is recorded in
 [`docs/drills/2026-12-05-gold-zero-to-gold.md`](docs/drills/2026-12-05-gold-zero-to-gold.md).
+The analytics consumer workspace `ws_analytics_dev` is also provisioned: `ml/lh_analytics` reads
+`ws_dataplatform_dev/lh_gold` by four-part reference without copying data, and `Analytics_Smoke` +
+`Validate_Analytics` passed (4 services, 1,830,528 features, 262,816 hourly rows). Evidence:
+[`docs/drills/2026-12-05-analytics-consumer.md`](docs/drills/2026-12-05-analytics-consumer.md).
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold

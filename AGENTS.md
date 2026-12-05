@@ -73,8 +73,8 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 
 ```text
 fabric/        # Fabric item definitions in Git format, one profile per workspace
-               # dataplatform/ (bronze/ silver/ gold/ ops/) and future analytics/
-conf/          # dataplatform.toml, manifest.csv, ingest.json, silver.json, gold.json, reference/
+               # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
+conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, silver.json, gold.json, reference/
 scripts/       # bootstrap, manifest, deploy, gold_helpers (current); ingest, replay, status, destroy (planned)
 src/<pkg>/     # planned: importable Python only if shared code is needed outside notebooks
 tests/         # pytest for scripts and pure helpers
@@ -101,7 +101,9 @@ uv run pytest
 uv run fab auth login                           # user; SPN for CI
 uv run fab ls
 uv run python scripts/bootstrap.py              # workspace + folders + lakehouses
+uv run python scripts/bootstrap.py --profile analytics   # consumer workspace + lh_analytics
 uv run python scripts/deploy.py                 # fabric-cicd create-or-update
+uv run python scripts/deploy.py --profile analytics      # consumer notebooks
 ```
 
 Planned wrappers (not implemented yet):
@@ -128,7 +130,7 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
 - **Control-plane IaC**: no Terraform in the PoC. The capacity is a Fabric trial, which is not an
   ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
   lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
-- **Deployment**: `fabric-cicd` from `fabric/dataplatform/`; workspace Git integration is optional.
+- **Deployment**: `fabric-cicd` from `fabric/<profile>/` (`dataplatform`, `analytics`); workspace Git integration is optional.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
 
 ## Open decisions
