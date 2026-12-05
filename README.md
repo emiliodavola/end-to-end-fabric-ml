@@ -40,7 +40,9 @@ row-count, CDF and fhvhv-total checks. Gold is built and validated on 2026-12-05
 2019-02 → 2026-07: `gold_code_lookup` / `gold_taxi_zone` dimensions, `gold_demand_hourly`
 (262,816), `gold_demand_daily` (10,952) and `gold_features` (1,830,528) with the DST grid,
 origin-relative lags/rolling features and the lag-7 baseline. `Validate_Gold` passed the
-hourly↔silver reconciliation, total/daily coherence, DST and feature-leakage checks.
+hourly↔silver reconciliation, total/daily coherence, DST and feature-leakage checks. A clean
+zero-to-gold subset drill on an isolated workspace is recorded in
+[`docs/drills/2026-12-05-gold-zero-to-gold.md`](docs/drills/2026-12-05-gold-zero-to-gold.md).
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold

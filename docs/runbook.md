@@ -263,6 +263,9 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    2026-12-05: full build ~4 minutes, full validation ~3.5 minutes; 0 reconciliation mismatches;
    28 fold rows (7 hours × 4 services); 0 spring-gap rows.
 
+The clean 2026-07 subset drill on an isolated workspace is recorded in
+[`drills/2026-12-05-gold-zero-to-gold.md`](drills/2026-12-05-gold-zero-to-gold.md).
+
 `Enable_Bronze_CDF` is only a maintenance notebook for tables that already exist or were created
 outside the ingester. A fresh `Ingest_Bronze` already enables CDF through its internal `ensure_cdf`;
 do not run `Enable_Bronze_CDF` as part of the from-zero sequence.
@@ -408,6 +411,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Silver canonical layer (`lh_silver`) — built and validated (2026-12-05)
 - [x] `Validate_Silver`: schema, row-count reconciliation, CDF and fhvhv total passed
 - [x] Gold subset drill: yellow + fhvhv, 2026-07 — build and validation passed
+- [x] Zero-to-gold dummy drill (yellow + fhvhv, 2026-07) on `ws_fabric_ml_gold_drill_20261205` — bootstrap → deploy → bronze → silver → gold all Completed; evidence in `docs/drills/2026-12-05-gold-zero-to-gold.md`
 - [x] Gold layer (`lh_gold`) — dimensions, hourly/daily demand and origin-relative features built and validated for 2019-02 → 2026-07 (2026-12-05)
 - [x] `Validate_Gold`: dimensions, hourly↔silver reconciliation, total/daily coherence, DST and feature leakage passed
 

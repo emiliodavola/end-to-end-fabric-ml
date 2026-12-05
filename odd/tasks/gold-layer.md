@@ -72,6 +72,10 @@ Out of scope: `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`, the m
 - Runbook restructured to a single **from zero to gold** flow (bootstrap -> deploy ->
   configs/reference -> bronze -> validate silver -> subset/full gold -> validate gold); README
   links updated. `#from-zero-to-silver` no longer exists.
+- Zero-to-gold dummy drill on `ws_fabric_ml_gold_drill_20261205` (yellow + fhvhv, 2026-07):
+  bootstrap -> deploy -> bronze (2/2) -> silver (1/1) -> Validate_Silver passed -> gold
+  (1,488 / 62 / 5,712) -> Validate_Gold passed. Evidence:
+  `docs/drills/2026-12-05-gold-zero-to-gold.md`.
 
 ## Log
 

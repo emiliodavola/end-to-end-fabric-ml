@@ -1,0 +1,86 @@
+{
+  "status": "passed",
+  "checked_at": "2026-12-05T13:28:56.541589+00:00",
+  "checks": {
+    "dimensions": true,
+    "hourly": true,
+    "daily": true,
+    "dst": true,
+    "features": true
+  },
+  "config": {
+    "services": [
+      "yellow",
+      "fhvhv"
+    ],
+    "start_month": "2026-07",
+    "end_month": "2026-07",
+    "horizon_hours": 168,
+    "d_max_hours": 2
+  },
+  "dimensions": {
+    "gold_code_lookup": {
+      "ok": true,
+      "rows": 41,
+      "missing_in_table": 0,
+      "missing_in_csv": 0
+    },
+    "gold_taxi_zone": {
+      "ok": true,
+      "rows": 265,
+      "missing_in_table": 0,
+      "missing_in_csv": 0
+    }
+  },
+  "hourly": {
+    "ok": true,
+    "sample_month": "2026-07",
+    "rows": 1488,
+    "hour_mismatches": 0,
+    "total_mismatches": 0,
+    "grid_start": "2026-07-01T00:00:00",
+    "grid_end": "2026-07-31T23:00:00"
+  },
+  "daily": {
+    "ok": true,
+    "rows": 62,
+    "bad_sums": 0,
+    "bad_slots": 0,
+    "invalid_slots": 0
+  },
+  "dst": {
+    "ok": true,
+    "fold_hours_in_range": 0,
+    "fold_rows": 0,
+    "expected_fold_rows": 0,
+    "fold_flags_match": true,
+    "skip_hours_in_range": 0,
+    "skip_rows_present": 0,
+    "logic_2026_11_01_fold": true,
+    "logic_2026_03_08_gap": true
+  },
+  "features": {
+    "ok": true,
+    "rows": 5712,
+    "expected_rows": 5712,
+    "origins": 17,
+    "hour_bounds_ok": true,
+    "target_shift_bad": 0,
+    "finalize_bad": 0,
+    "midnight_bad": 0,
+    "null_inputs": 0,
+    "target_bad": 0,
+    "baseline_bad": 0,
+    "null_targets": 0,
+    "null_baselines": 0,
+    "bad_null_targets": 0,
+    "bad_null_baselines": 0,
+    "calendar_bad": 0,
+    "leakage": {
+      "ok": true,
+      "sampled": 8,
+      "compared": 16,
+      "mismatches": []
+    }
+  }
+}
