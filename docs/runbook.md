@@ -75,12 +75,13 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-04 | Medallion topology: **one workspace, 3 lakehouses** (D33) | `lh_bronze` / `lh_silver` / `lh_gold`, all schema-enabled. Layer separation as items without the overhead of per-layer workspaces; gold stays a lakehouse for the ML path. Analytics workspace deferred. |
 | 2026-12-04 | Workspace folders `bronze` / `silver` / `gold` / `ops` | Items grouped per layer. Folders are organizational only (no permission or GUID-reference change); `fabric-cicd` mirrors repo subfolders into workspace folders. |
 | 2026-12-04 | `scripts/deploy.py` + CDF enabled for MLV incremental refresh | `fabric-cicd` create-or-update from `fabric/dataplatform/`; `Enable_Bronze_CDF` sets `delta.enableChangeDataFeed=true` on every `bronze_*` table (verified in `_delta_log`). |
+| 2026-12-05 | CI on GitHub Actions (`.github/workflows/ci.yml`) | `ruff`, `mypy` and `pytest` on every pull request and `main` push with the committed `uv.lock`; no Azure/Fabric credentials, actions pinned to commit SHAs. |
 
 ## Environment layout (current)
 
 ```text
 AGENTS.md           # agent conventions and hard rules
-.github/            # issue/PR templates (CI workflow pending)
+.github/            # issue/PR templates and the GitHub Actions CI workflow
 .gitignore
 .gitattributes      # EOL normalization
 .editorconfig       # editor defaults
@@ -288,10 +289,11 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 
 ## Quality tooling
 
-- **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format .`
-- **mypy** — type checking (pragmatic, non-strict): `uv run mypy .`
+- **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format --check .` (CI), `uv run ruff format .` (write)
+- **mypy** — type checking (pragmatic, non-strict): `uv run mypy scripts tests`
 - **pytest** — tests: `uv run pytest`
 - **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`/`master`
+- **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen`, ruff check/format, mypy and pytest on every pull request and `main` push; it needs no Azure/Fabric credentials.
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
 - `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
   runtime-sensitive `datetime.UTC`); mypy still excludes it.
@@ -429,7 +431,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Idempotent `scripts/bootstrap.py`: workspace + folders + three schema-enabled medallion lakehouses.
 - [x] Generate `conf/manifest.csv`: 360/360 files present, 2019-02 → 2026-07 (~44.5 GiB raw).
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
-- [ ] Add `.github/workflows/ci.yml` (ruff, mypy, pytest).
+- [ ] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main`.
 - [ ] Branch protection on GitHub `main` — requires Pro/org or a public repo; the local guard is the pre-commit hook.
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
