@@ -88,3 +88,96 @@ def test_configured_lakehouses_rejects_empty() -> None:
     """An empty lakehouse mapping is an error."""
     with pytest.raises(SystemExit):
         bootstrap.configured_lakehouses({"lakehouses": {}})
+
+
+def test_render_parameter_yaml_includes_environment_ids() -> None:
+    """The generated parameter file scopes the lakehouse and workspace ids."""
+    text: str = bootstrap.render_parameter_yaml(
+        "ws_test", "workspace-id", {"lh_bronze": "bronze-id", "lh_silver": "silver-id"}
+    )
+    assert 'DEV: "silver-id"' in text
+    assert 'DEV: "bronze-id"' in text
+    assert 'DEV: "workspace-id"' in text
+    assert 'DEV: "ws_test"' in text
+    assert "Build_Silver" in text
+    assert "Ingest_Bronze" in text
+    assert '\\s*"([0-9a-fA-F]' in text
+
+
+def test_render_parameter_yaml_requires_both_lakehouses() -> None:
+    """A missing bronze or silver id is an error."""
+    with pytest.raises(SystemExit):
+        bootstrap.render_parameter_yaml("ws_test", "workspace-id", {"lh_bronze": "b"})
+
+
+def test_workspace_id_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The workspace id is resolved by display name."""
+    monkeypatch.setattr(
+        bootstrap, "api_values", lambda *args: [{"displayName": "ws", "id": "id-1"}]
+    )
+    assert bootstrap.workspace_id_by_name("ws") == "id-1"
+
+
+def test_workspace_id_by_name_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown workspace is an error."""
+    monkeypatch.setattr(bootstrap, "api_values", lambda *args: [])
+    with pytest.raises(SystemExit):
+        bootstrap.workspace_id_by_name("ws")
+
+
+def test_lakehouse_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lakehouse ids are resolved from the workspace items."""
+    monkeypatch.setattr(
+        bootstrap,
+        "api_values",
+        lambda *args: [
+            {"type": "Lakehouse", "displayName": "lh_bronze", "id": "b"},
+            {"type": "Lakehouse", "displayName": "lh_silver", "id": "s"},
+            {"type": "Notebook", "displayName": "n", "id": "n"},
+        ],
+    )
+    assert bootstrap.lakehouse_ids("ws", ["lh_bronze", "lh_silver"]) == {
+        "lh_bronze": "b",
+        "lh_silver": "s",
+    }
+
+
+def test_lakehouse_ids_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing requested lakehouse is an error."""
+    monkeypatch.setattr(
+        bootstrap,
+        "api_values",
+        lambda *args: [{"type": "Lakehouse", "displayName": "lh_bronze", "id": "b"}],
+    )
+    with pytest.raises(SystemExit):
+        bootstrap.lakehouse_ids("ws", ["lh_bronze", "lh_silver"])
+
+
+def test_ensure_files_config_creates_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing Files/_config directory is created."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_fab(*args: str) -> dict[str, object]:
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(bootstrap, "ls_names", lambda _: set())
+    monkeypatch.setattr(bootstrap, "fab", fake_fab)
+    path: str = bootstrap.ensure_files_config("ws/lh.Lakehouse")
+    assert path == "ws/lh.Lakehouse/Files/_config"
+    assert calls == [("mkdir", "ws/lh.Lakehouse/Files/_config")]
+
+
+def test_ensure_files_config_skips_existing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An existing Files/_config directory is not recreated."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_fab(*args: str) -> dict[str, object]:
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(bootstrap, "ls_names", lambda _: {"_config"})
+    monkeypatch.setattr(bootstrap, "fab", fake_fab)
+    path: str = bootstrap.ensure_files_config("ws/lh.Lakehouse")
+    assert path == "ws/lh.Lakehouse/Files/_config"
+    assert calls == []

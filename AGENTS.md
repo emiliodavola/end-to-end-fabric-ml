@@ -65,6 +65,9 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 - **`fabric-cicd` publishes every file in an item folder.** A `__pycache__` left by local compilation
   fails with `definition parts with empty payload`; `scripts/deploy.py` cleans it and a test guards
   the tree.
+- **Deployment ids are generated.** `bootstrap.py` writes `fabric/parameter.yml` (gitignored) with the
+  current workspace and lakehouse ids; `deploy.py` requires it. Rerun bootstrap after recreating the
+  workspace.
 
 ## Repository layout (proposed, not final)
 

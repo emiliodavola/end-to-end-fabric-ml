@@ -148,6 +148,8 @@ def workspace_options(
         raise SystemExit("conf/fabric.toml has no `workspace`")
     if not FABRIC_DIR.is_dir():
         raise SystemExit(f"missing item directory: {FABRIC_DIR}")
+    if not (FABRIC_DIR / "parameter.yml").is_file():
+        raise SystemExit("missing fabric/parameter.yml; run scripts/bootstrap.py first")
     return {
         "workspace_name": workspace_name,
         "environment": environment,

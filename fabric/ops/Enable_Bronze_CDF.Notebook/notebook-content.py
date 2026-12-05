@@ -21,6 +21,10 @@
 # so downstream materialized lake views can refresh incrementally. Safe to run
 # repeatedly: ALTER TABLE ... SET TBLPROPERTIES is idempotent and metadata-only.
 #
+# Maintenance only: a fresh Ingest_Bronze already enables CDF on each table it
+# creates. Run this notebook for tables that already exist or were created
+# outside the ingester.
+#
 # IMPORTANT: CDF captures changes from the moment it is enabled. Enabling it on
 # an existing table does not backfill history. That is fine here: the first
 # refresh of a materialized lake view is a full refresh anyway.
