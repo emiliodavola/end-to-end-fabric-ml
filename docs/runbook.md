@@ -296,7 +296,8 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 - [x] Run `Validate_Silver` and attach `silver_validation.json`: row counts, rejection distribution,
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [ ] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
-      load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone` when a consumer needs labels;
+      load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone` (the star-schema dimensions)
+      when a consumer needs labels;
       then train (MLflow) -> register -> batch score.
 - [ ] Later: `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` (D33).
 

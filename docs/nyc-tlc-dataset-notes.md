@@ -457,6 +457,10 @@ needs them, in gold dimensions (`gold_code_lookup`, `gold_taxi_zone`) or a prese
 counting target does not need labels: this keeps silver lossless and avoids wide string columns in
 a trip-grain layer.
 
+The gold dimensions are the star-schema dimensions; the gold demand, features, predictions and
+monitoring tables are the facts and aggregates. Silver remains the normalized trip-grain layer, not
+the star schema.
+
 ### A.1 `VendorID`
 
 | Code | Yellow | Green |

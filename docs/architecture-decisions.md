@@ -242,6 +242,11 @@ Counts stay in trips.
 | **Silver** | One row per trip, canonical schema | Renames, casts, derived duration, quality **as columns** (`valid_for_count`, `rejection_reasons`); `valid_for_eta` stays deferred with D17; source codes are preserved as typed values and labels are not stored here — rejected rows are kept |
 | **Gold** | Aggregates, features and reference dimensions | `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions`, `gold_monitoring`, `gold_replay_ledger`; `gold_code_lookup` / `gold_taxi_zone` when a consumer needs labels |
 
+The gold dimensions are the star-schema dimensions: `gold_code_lookup` (vendor, rate code, payment
+type, green trip type and HVFHS license labels) and `gold_taxi_zone` (the TLC zone lookup). The
+demand, features, predictions and monitoring tables are the facts and aggregates. Silver stays at the
+trip grain and is not the star schema.
+
 Bronze must stay raw so silver can be rebuilt when the criteria change. Monthly ingestion writes
 **one bronze table per service** — `bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv` —
 each partitioned by `year_month`, with the source schema untouched plus the technical metadata
@@ -690,6 +695,11 @@ code-to-label translations are committed reference data under `conf/reference/`:
 
 When a consumer needs labels, gold creates `gold_code_lookup` and `gold_taxi_zone` (or joins the
 reference data at presentation time). The counting target does not need them.
+
+The gold dimensions form the star schema: `gold_code_lookup` and `gold_taxi_zone` are the dimension
+tables; `gold_demand_hourly`, `gold_demand_daily`, `gold_features`, `gold_predictions` and
+`gold_monitoring` are the fact/aggregate tables. Silver remains the normalized trip-grain layer and
+is not the star schema.
 
 Rules:
 
