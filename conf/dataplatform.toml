@@ -19,3 +19,15 @@ enable_schemas = true
 lh_bronze = "bronze"
 lh_silver = "silver"
 lh_gold = "gold"
+
+# Parameterization of the generated fabric/<profile>/parameter.yml (D35). The
+# renderer scopes the default-lakehouse rules per item list and rewrites the
+# workspace-name literal in notebooks that reference the workspace by name.
+[parameterization]
+workspace_name_source = "ws_dataplatform_dev"
+workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold"]
+
+[parameterization.lakehouse_items]
+lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF"]
+lh_silver = ["Build_Silver", "Validate_Silver"]
+lh_gold = ["Build_Gold", "Validate_Gold"]

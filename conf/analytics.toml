@@ -1,0 +1,27 @@
+# Fabric targets for the analytics (ML consumer) workspace.
+#
+# capacity: empty or "auto" resolves the single Fabric capacity (FTL* trial or
+# F* paid) visible to you and FAILS if there is more than one. Set an explicit
+# display name here, or the FABRIC_CAPACITY environment variable, to pin it.
+capacity = ""
+workspace = "ws_analytics_dev"
+
+# Workspace folders: `ml` holds the lakehouse and the smoke notebook; `ops`
+# holds the validation notebook. Folders are organizational only (D33).
+folders = ["ml", "ops"]
+enable_schemas = true
+
+# Gold access is a four-part reference, not a copy. The generated parameter.yml
+# keeps the literal source workspace name in the notebooks; this value is the
+# replacement used per environment.
+source_workspace = "ws_dataplatform_dev"
+
+[lakehouses]
+lh_analytics = "ml"
+
+[parameterization]
+workspace_name_source = "ws_dataplatform_dev"
+workspace_name_items = ["Analytics_Smoke", "Validate_Analytics"]
+
+[parameterization.lakehouse_items]
+lh_analytics = ["Analytics_Smoke", "Validate_Analytics"]

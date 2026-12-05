@@ -61,12 +61,22 @@ def test_azure_cli_hint_is_quiet_with_cli(monkeypatch: pytest.MonkeyPatch) -> No
     assert deploy.azure_cli_hint({}) is None
 
 
-def test_ensure_azure_cli_on_path_adds_default_dir(
+def test_azure_cli_dirs_reads_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The default Windows CLI directory is prepended when az is missing."""
+    """The CLI root comes from ProgramFiles, not a hardcoded drive."""
+    candidate: Path = tmp_path.joinpath(*deploy.AZURE_CLI_SUBPATH)
+    candidate.mkdir(parents=True)
+    monkeypatch.setattr(deploy.os, "environ", {"ProgramFiles": str(tmp_path)})
+    assert deploy.azure_cli_dirs() == [candidate]
+
+
+def test_ensure_azure_cli_on_path_adds_discovered_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A discovered CLI directory is prepended when az is missing."""
     (tmp_path / "az.cmd").write_text("", encoding="utf-8")
-    monkeypatch.setattr(deploy, "AZURE_CLI_DIR", tmp_path)
+    monkeypatch.setattr(deploy, "azure_cli_dirs", lambda: [tmp_path])
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
     monkeypatch.setattr(deploy.os, "environ", {"PATH": "C:\\Windows"})
     assert deploy.ensure_azure_cli_on_path() is True
@@ -81,11 +91,11 @@ def test_ensure_azure_cli_on_path_skips_when_az_present(
     assert deploy.ensure_azure_cli_on_path() is False
 
 
-def test_ensure_azure_cli_on_path_skips_when_dir_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_ensure_azure_cli_on_path_skips_when_no_candidate(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A missing default directory leaves PATH untouched."""
-    monkeypatch.setattr(deploy, "AZURE_CLI_DIR", tmp_path / "missing")
+    """No discovered directory leaves PATH untouched."""
+    monkeypatch.setattr(deploy, "azure_cli_dirs", lambda: [])
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
     assert deploy.ensure_azure_cli_on_path() is False
 
@@ -153,3 +163,47 @@ def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert captured["token_credential"] == "cred"
     assert captured["item_type_in_scope"] == ["Notebook"]
     assert len(published) == 1
+
+
+def test_main_publishes_analytics_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--profile analytics`` deploys from ``fabric/analytics``."""
+    captured: dict[str, Any] = {}
+    published: list[object] = []
+
+    class FakeWorkspace:
+        """Capture the keyword arguments passed to ``FabricWorkspace``."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    fabric_dir: Path = tmp_path / "fabric" / "analytics"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_analytics_dev"})
+    monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
+    monkeypatch.setattr(deploy, "publish_all_items", published.append)
+    monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+    monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
+
+    assert deploy.main(["--profile", "analytics"]) == 0
+    assert captured["workspace_name"] == "ws_analytics_dev"
+    assert Path(str(captured["repository_directory"])) == fabric_dir
+    assert len(published) == 1
+
+
+def test_workspace_options_analytics_requires_parameter_file(
+    tmp_path: Path,
+) -> None:
+    """The analytics profile root still requires its generated parameter file."""
+    analytics: Path = tmp_path / "fabric" / "analytics"
+    analytics.mkdir(parents=True)
+    with pytest.raises(SystemExit):
+        deploy.workspace_options(
+            {"workspace": "ws_analytics_dev"},
+            environment="DEV",
+            item_types=["Notebook"],
+            fabric_dir=analytics,
+        )
