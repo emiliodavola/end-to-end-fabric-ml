@@ -281,12 +281,50 @@ uv run python scripts/deploy.py --profile analytics --types Environment
 
 The deploy waits for the Environment publish state before returning. Keep this out of the fast
 notebook loop. Verify the custom library from a notebook attached to the Environment:
-
 ```python
 import fabric_forecast
 
 print(fabric_forecast.__version__)
 ```
+
+Upload the forecast configuration (the notebook reads it from the lakehouse):
+
+```powershell
+uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_analytics.Lakehouse/Files/_config/forecast.json" -f
+```
+
+## Forecast core library (#30)
+
+`src/fabric_forecast/` is the tested core; the notebooks stay thin orchestrators:
+
+| Module | Responsibility |
+|---|---|
+| `config.py` | load and validate `conf/forecast.json` (splits A/B/C, CV, selection, `raw_steps=171`, `product_horizon=168`) |
+| `horizon.py` | `ForecastOrigin` (`H`, `f=H-3h`, `H+1`, 171) and `forecast_path` (predict 171, keep the last 168) |
+| `series.py` | `gold_demand_hourly` → complete UTC hourly grid; New York calendar features; fall-back convention |
+| `tune.py` | `AutoMLForecast` construction, conformal `PredictionIntervals`, tuned-config extraction |
+| `train.py` | `fit_selection(train)` and `fit_final(train+val)`; never August |
+| `select.py` | MASE per channel and WAPE per level |
+| `reconcile.py` | cross-sectional and temporal reconciliation, conformal 85/90 intervals |
+| `schema.py` | `gold_predictions` columns, target windows and validator |
+| `job.py` | deterministic hourly pipeline (`forecast_path → reconcile → schema`) |
+| `watermark.py` | `H = f + (D_max + 1)`, lag and lease |
+
+The local test environment installs the same versions through the `forecast` dependency group:
+
+```powershell
+uv sync --group forecast
+uv run pytest
+```
+
+Conformal intervals: the cross-sectional step uses `hierarchicalforecast` with a **held-out
+calibration window** (actuals + fitted values), so the sampler is fitted on out-of-sample residuals.
+`hierarchicalforecast` 1.5.3 rejects `Y_df` for its temporal path (the conformal sampler cannot be
+fitted there), so temporal intervals are empirical quantiles of the **summed cross-sectionally
+reconciled conformal sample paths** over 24 h / 168 h blocks. The result stays conformal and the
+points stay coherent; `Bootstrap` remains out of scope.
+
+
 
 ## From zero to gold
 

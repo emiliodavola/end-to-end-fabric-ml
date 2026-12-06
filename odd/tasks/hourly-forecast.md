@@ -57,8 +57,8 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 
 | ID | Issue | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T1 | #29 | inline | pending | — |
-| T2 | #30 | inline | pending | — |
+| T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
+| T2 | #30 | inline | done | pending |
 | T3 | #31 | inline (notebook) | pending | — |
 | T4 | #32 | inline (live) | pending | — |
 
@@ -68,3 +68,10 @@ L1 (2026-12-06): user said, verbatim: "comencemos con la implementación del iss
 subissues". #28 is closed; #29-#32 are open. Workspace `ws_analytics_dev` reports Runtime 2.0
 (Python 3.13). Assumption recorded: distribution `fabric-forecast`, import package
 `fabric_forecast`, upstream wheel `py3-none-any`.
+
+L2 (2026-12-06): #29 code committed as df11e7d (packaging + Environment + deploy staging + docs).
+#30 implemented: `config`, `horizon`, `series`, `tune`, `train`, `select`, `reconcile`, `schema`,
+`job`, `watermark`, with 137 tests green. `hierarchicalforecast` 1.5.3 rejects `Y_df` for
+`temporal=True`, so its conformal sampler cannot be fitted on the temporal step; temporal intervals
+are the empirical quantiles of the summed cross-sectionally reconciled conformal sample paths
+(recorded in D23 and the runbook). The live Environment publish and the notebook (#31/#32) remain.

@@ -1,0 +1,121 @@
+"""Tests for cross-sectional and temporal reconciliation."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from fabric_forecast.reconcile import (
+    SERVICES,
+    cross_sectional_frame,
+    reconcile_cross_temporal,
+    summing_matrix,
+)
+
+PRODUCT_HOURS: int = 168
+
+
+def calibration_frame(hours: int = 48) -> pd.DataFrame:
+    """Build a synthetic held-out calibration window."""
+    times = pd.date_range("2026-06-01", periods=hours, freq="h", tz="UTC")
+    rows: list[dict[str, object]] = []
+    for index, service in enumerate(SERVICES):
+        for step, timestamp in enumerate(times):
+            actual = float((index + 1) * (step + 5))
+            rows.append(
+                {
+                    "unique_id": service,
+                    "ds": timestamp,
+                    "y": actual,
+                    "y_hat": actual * 0.9 + 1.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def forecast_frame(hours: int = PRODUCT_HOURS) -> pd.DataFrame:
+    """Build a synthetic 168-hour channel forecast."""
+    times = pd.date_range("2026-08-02", periods=hours, freq="h", tz="UTC")
+    rows: list[dict[str, object]] = []
+    for index, service in enumerate(SERVICES):
+        for step, timestamp in enumerate(times):
+            rows.append(
+                {
+                    "unique_id": service,
+                    "ds": timestamp,
+                    "y_hat": float((index + 1) * (step + 10)),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_summing_matrix_encodes_the_total() -> None:
+    """The total row sums the four channels and each channel is itself."""
+    matrix, tags = summing_matrix()
+    assert list(matrix["unique_id"]) == ["total", *SERVICES]
+    total_row = matrix.loc[matrix["unique_id"] == "total", list(SERVICES)]
+    assert total_row.to_numpy().sum() == 4.0
+    assert set(tags["service"]) == set(SERVICES)
+
+
+def test_cross_sectional_frame_adds_the_total() -> None:
+    """The total is the per-timestamp sum of the channels."""
+    frame = cross_sectional_frame(forecast_frame(hours=2), value_cols=("y_hat",))
+    totals = frame.loc[frame["unique_id"] == "total", "y_hat"].to_numpy()
+    channels = frame.loc[frame["unique_id"] != "total", "y_hat"].to_numpy().reshape(4, 2)
+    assert np.allclose(totals, channels.sum(axis=0))
+
+
+@pytest.mark.parametrize("method", ["bottom_up", "mint_ols"])
+def test_cross_temporal_product_is_coherent(method: str) -> None:
+    """Points are coherent across channels and across hour/day/week."""
+    product = reconcile_cross_temporal(
+        forecast_frame(),
+        calibration_frame(),
+        method=method,
+        num_samples=200,
+    )
+    series_count = len(SERVICES) + 1
+    assert len(product) == series_count * (168 + 7 + 1)
+    assert set(product["variant"]) == {"reconciled"}
+    assert set(product["reconciliation"]) == {method}
+
+    for value_col in ("y_hat", "base_y_hat"):
+        hourly = product.loc[product["level"] == "hour"]
+        for _, group in hourly.groupby("h"):
+            total = group.loc[group["series"] == "total", value_col].iloc[0]
+            channels = group.loc[group["series"] != "total", value_col].sum()
+            assert total == pytest.approx(channels)
+        daily = product.loc[product["level"] == "day"]
+        weekly = product.loc[product["level"] == "week"]
+        for series in product["series"].unique():
+            hourly_series = hourly.loc[hourly["series"] == series].sort_values("h")
+            daily_series = daily.loc[daily["series"] == series].sort_values("h")
+            weekly_series = weekly.loc[weekly["series"] == series]
+            for day in range(7):
+                block = hourly_series.iloc[day * 24 : (day + 1) * 24][value_col].sum()
+                assert daily_series.iloc[day][value_col] == pytest.approx(block)
+            assert weekly_series[value_col].iloc[0] == pytest.approx(hourly_series[value_col].sum())
+
+
+def test_intervals_contain_the_point() -> None:
+    """Every interval pair is ordered and contains its point."""
+    product = reconcile_cross_temporal(
+        forecast_frame(),
+        calibration_frame(),
+        method="bottom_up",
+        num_samples=200,
+    )
+    assert (product["lo_85"] <= product["y_hat"]).all()
+    assert (product["y_hat"] <= product["hi_85"]).all()
+    assert (product["lo_90"] <= product["lo_85"]).all()
+    assert (product["hi_85"] <= product["hi_90"]).all()
+
+
+def test_missing_channel_is_rejected() -> None:
+    """A calibration frame without every channel cannot be reconciled."""
+    frame = calibration_frame()
+    frame = frame.loc[frame["unique_id"] != "fhvhv"]
+    with pytest.raises(ValueError):
+        reconcile_cross_temporal(forecast_frame(), frame, num_samples=50)

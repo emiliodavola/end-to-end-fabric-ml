@@ -18,6 +18,16 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+# Local mirror of the Fabric Environment stack (#29). The notebook runtime is
+# declared in fabric/analytics/ml/Forecast_Environment.Environment/, not here.
+forecast = [
+    "hierarchicalforecast==1.5.3",
+    "mlforecast==1.1.0",
+    "numpy==2.5.5",
+    "pandas==2.3.3",
+    "scikit-learn==1.9.1",
+    "scipy==1.18.1",
+]
 
 [tool.ruff]
 line-length = 100

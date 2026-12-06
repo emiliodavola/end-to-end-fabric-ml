@@ -557,6 +557,12 @@ retired as a misread of the product cadence.
   `get_cross_temporal_tags`). `BottomUp` is the coherence baseline; `MinTrace(method='ols')` is
   the challenger. Intervals: conformal at 85 % and 90 %, base and reconciled
   (`intervals_method='conformal'`).
+- **Reconciliation implementation note (#30)**: `hierarchicalforecast` 1.5.3 rejects `Y_df` for a
+  `temporal=True` reconciliation, so its conformal sampler cannot be fitted for the temporal step.
+  The library reconciles cross-sectionally with a **held-out calibration window** (actuals plus
+  fitted values), then sums the cross-sectionally reconciled conformal sample paths over exact
+  24 h / 168 h blocks and takes empirical quantiles for the day and week levels. This keeps the
+  intervals conformal and the points coherent; `Bootstrap` remains out of scope.
 - **Serving**: the hourly batch pipeline writes `gold_predictions` to `lh_analytics`; `lh_gold`
   exposes it through a shortcut (no copy, D6). The table is partitioned by local date/hour
   (America/New_York) for consumers; the model axis and `origin` stay UTC to avoid DST gaps. The
