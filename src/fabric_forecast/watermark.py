@@ -115,6 +115,29 @@ def can_start(now: datetime, lease: Lease | None) -> bool:
     return lease is None or not lease.is_active(now)
 
 
+def watermark_decision(
+    existing: Watermark | None,
+    now: datetime,
+) -> str:
+    """Decide whether the hourly job should run, skip or retry.
+
+    Args:
+        existing: Current watermark row for the origin, if any.
+        now: Current UTC timestamp.
+
+    Returns:
+        ``skip`` when the origin was already issued or an unexpired lease is
+        held; ``run`` otherwise.
+    """
+    if existing is None:
+        return "run"
+    if existing.status == "issued":
+        return "skip"
+    if existing.lease_owner and existing.lease_until is not None and existing.lease_until > now:
+        return "skip"
+    return "run"
+
+
 def new_lease(run_id: str, now: datetime, minutes: int = DEFAULT_LEASE_MINUTES) -> Lease:
     """Create a lease for a run.
 

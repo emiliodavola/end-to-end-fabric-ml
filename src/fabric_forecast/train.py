@@ -247,6 +247,59 @@ def rolling_origin_mase(
     return float(by_series["mase"].mean())
 
 
+def build_calibration_frame(
+    champion: Any,
+    frame: pd.DataFrame,
+    *,
+    model_name: str,
+    weeks: int = 8,
+) -> pd.DataFrame:
+    """Build a held-out calibration frame from the final champion.
+
+    The champion's configuration (lags, transforms, date features and fitted
+    estimator) is cloned and refit on the data before the last ``weeks`` weeks;
+    the held-out window is then predicted and merged with the realized target.
+    The result is the calibration input for the reconciled conformal intervals.
+
+    Args:
+        champion: Fitted final ``MLForecast``.
+        frame: Train plus validation rows (``unique_id``, ``ds``, ``y``).
+        model_name: Model column to select.
+        weeks: Held-out calibration length in weeks.
+
+    Returns:
+        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows.
+
+    Raises:
+        ValueError: If the calibration split leaves no rows or the model column
+            is missing.
+    """
+    if weeks <= 0:
+        raise ValueError("weeks must be positive")
+    end: pd.Timestamp = pd.Timestamp(frame["ds"].max())
+    start: pd.Timestamp = end - pd.Timedelta(hours=weeks * 7 * 24) + pd.Timedelta(hours=1)
+    fit_frame: pd.DataFrame = frame.loc[frame["ds"] < start]
+    calibration_window: pd.DataFrame = frame.loc[frame["ds"] >= start]
+    if fit_frame.empty or calibration_window.empty:
+        raise ValueError("the calibration split leaves no rows")
+    clone = copy.deepcopy(champion)
+    clone.fit(fit_frame)
+    steps: int = horizon_steps(calibration_window)
+    predictions: pd.DataFrame = clone.predict(h=steps)
+    if model_name not in predictions.columns:
+        raise ValueError(f"model column {model_name!r} is missing from predict()")
+    merged: pd.DataFrame = (
+        predictions[["unique_id", "ds", model_name]]
+        .rename(columns={model_name: "y_hat"})
+        .merge(
+            calibration_window[["unique_id", "ds", "y"]],
+            on=["unique_id", "ds"],
+            how="inner",
+        )
+    )
+    return merged[["unique_id", "ds", "y", "y_hat"]]
+
+
 def weekly_lag_present(selected: Mapping[str, Mapping[str, Any]]) -> bool:
     """Return whether any tuned configuration includes the 168-hour lag.
 

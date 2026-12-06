@@ -36,6 +36,7 @@ from fabric_forecast.config import ForecastConfig, load_forecast_config
 from fabric_forecast.series import build_model_series, filter_for_metrics
 from fabric_forecast.train import (
     august_walk_forward,
+    build_calibration_frame,
     evaluate_base,
     fit_final,
     fit_selection,
@@ -57,6 +58,7 @@ REGISTERED_MODEL: str = "demand_168h"
 MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
 SMOKE: bool = True
 
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 
@@ -225,6 +227,13 @@ def main() -> dict[str, Any]:
         mlflow.log_metric("load_check_rows", float(len(load_check)))
         mlflow.set_tag("model_uri", model_uri)
         mlflow.set_tag("alias_supported", str(alias_supported))
+        calibration = build_calibration_frame(
+            champion, train_and_val, model_name=champion_name, weeks=8
+        )
+        spark.createDataFrame(calibration).write.mode("overwrite").format("delta").saveAsTable(
+            "forecast_calibration"
+        )
+        mlflow.log_metric("calibration_rows", float(len(calibration)))
         run_id: str = run.info.run_id
 
     august = filter_for_metrics(window_frame(best_scheme, raw_series, "test"))[MODEL_COLUMNS]
@@ -274,6 +283,7 @@ def main() -> dict[str, Any]:
         },
         "august": august_metrics,
         "load_check_rows": len(load_check),
+        "calibration_rows": len(calibration),
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     write_summary(summary)

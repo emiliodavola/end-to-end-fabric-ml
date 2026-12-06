@@ -15,6 +15,7 @@ from fabric_forecast.watermark import (
     lag_minutes,
     new_lease,
     next_origin,
+    watermark_decision,
 )
 
 UTC = UTC
@@ -68,3 +69,32 @@ def test_naive_last_finalized_is_rejected() -> None:
     """A watermark cannot be built from a naive timestamp."""
     with pytest.raises(ValueError):
         next_origin(datetime(2026, 8, 1, 9))
+
+
+def test_watermark_decision_skips_issued_and_active_leases() -> None:
+    """Issued origins and live leases skip; a stale lease retries."""
+    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    issued: Watermark = build_watermark(
+        origin, issued_at=now, now=now, status="issued", run_id="run-1"
+    )
+    assert watermark_decision(issued, now) == "skip"
+    running: Watermark = build_watermark(
+        origin,
+        issued_at=now,
+        now=now,
+        status="running",
+        run_id="run-1",
+        lease=new_lease("run-1", now),
+    )
+    assert watermark_decision(running, now) == "skip"
+    stale: Watermark = build_watermark(
+        origin,
+        issued_at=now,
+        now=now,
+        status="failed",
+        run_id="run-1",
+        lease=new_lease("run-1", now - timedelta(hours=3)),
+    )
+    assert watermark_decision(stale, now) == "run"
+    assert watermark_decision(None, now) == "run"

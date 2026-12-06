@@ -11,6 +11,7 @@ import pytest
 from fabric_forecast.config import ForecastConfig, SplitScheme, load_forecast_config
 from fabric_forecast.train import (
     august_walk_forward,
+    build_calibration_frame,
     calibration_from_cv,
     evaluate_base,
     fit_weekly_lag_candidate,
@@ -189,3 +190,16 @@ def test_full_product_window_requires_168_future_hours() -> None:
     assert not has_full_product_window(train_val, partial, CONFIG)
     assert has_full_product_window(train_val, complete, CONFIG)
     assert not has_full_product_window(train_val, pd.DataFrame(), CONFIG)
+
+
+def test_build_calibration_frame_is_held_out() -> None:
+    """The calibration frame refits before the last week and predicts it."""
+    from mlforecast import MLForecast
+    from sklearn.linear_model import LinearRegression
+
+    frame = channel_frame("2026-01-01", 2000)
+    model = MLForecast(models={"m": LinearRegression()}, freq="h", lags=[1, 24])
+    model.fit(frame)
+    calibration = build_calibration_frame(model, frame, model_name="m", weeks=1)
+    assert set(calibration.columns) == {"unique_id", "ds", "y", "y_hat"}
+    assert len(calibration) == 4 * 168
