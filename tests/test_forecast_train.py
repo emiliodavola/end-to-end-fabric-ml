@@ -82,7 +82,7 @@ class FakeWindowForecast:
         for _, group in df.groupby("unique_id"):
             window = group.sort_values("ds").tail(h).copy()
             window["family"] = window["y"] * 0.9 + 1.0
-            rows.append(window[["unique_id", "ds", "family"]])
+            rows.append(window[["unique_id", "ds", "y", "family"]])
         return pd.concat(rows, ignore_index=True)
 
 

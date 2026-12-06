@@ -50,19 +50,13 @@ def default_models() -> dict[str, Any]:
         A mapping from family name to an ``Auto`` model.
     """
     from mlforecast.auto import AutoCatboost, AutoLightGBM, AutoModel, AutoXGBoost
-    from sklearn.compose import ColumnTransformer
     from sklearn.linear_model import ElasticNet
     from sklearn.pipeline import Pipeline, make_pipeline
-    from sklearn.preprocessing import OneHotEncoder, StandardScaler
-
-    pipelines: list[tuple[str, Any, list[str] | str]] = [
-        ("encoder", OneHotEncoder(), ["unique_id"]),
-        ("scale", StandardScaler(), "passthrough"),
-    ]
+    from sklearn.preprocessing import StandardScaler
 
     def elasticnet_pipeline() -> Pipeline:
-        """Build the ElasticNet pipeline with a one-hot series encoder."""
-        return make_pipeline(ColumnTransformer(pipelines, remainder="passthrough"), ElasticNet())
+        """Build the ElasticNet pipeline over the engineered features."""
+        return make_pipeline(StandardScaler(), ElasticNet())
 
     def elasticnet_space(trial: Any) -> dict[str, float]:
         """Suggest ElasticNet hyperparameters.

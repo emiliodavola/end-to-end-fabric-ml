@@ -212,8 +212,10 @@ def calibration_from_cv(
     )
     if model_name not in cv.columns:
         raise ValueError(f"model column {model_name!r} is missing from cross_validation()")
-    merged: pd.DataFrame = cv.merge(
-        train[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+    merged: pd.DataFrame = (
+        cv
+        if "y" in cv.columns
+        else cv.merge(train[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner")
     )
     return merged.rename(columns={model_name: "y_hat"})[["unique_id", "ds", "y", "y_hat"]]
 

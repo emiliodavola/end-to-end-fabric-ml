@@ -213,13 +213,24 @@ def main() -> dict[str, Any]:
         run_id: str = run.info.run_id
 
     august = filter_for_metrics(window_frame(best_scheme, raw_series, "test"))[MODEL_COLUMNS]
-    walk = august_walk_forward(
-        champion, train_and_val, august, config, model_name=champion_name
-    )
-    with mlflow.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
-        mlflow.log_metrics(walk.metrics)
-        mlflow.set_tag("stage", "august-walk-forward")
-        mlflow.set_tag("model_uri", model_uri)
+    august_metrics: dict[str, Any]
+    if august.empty:
+        august_metrics = {
+            "status": "pending",
+            "reason": "August is not in gold_demand_hourly; the replay (D9) is out of scope",
+        }
+        with mlflow.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
+            mlflow.set_tag("stage", "august-pending")
+            mlflow.set_tag("model_uri", model_uri)
+    else:
+        walk = august_walk_forward(
+            champion, train_and_val, august, config, model_name=champion_name
+        )
+        august_metrics = {"status": "ok", **walk.metrics}
+        with mlflow.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
+            mlflow.log_metrics(walk.metrics)
+            mlflow.set_tag("stage", "august-walk-forward")
+            mlflow.set_tag("model_uri", model_uri)
 
     summary: dict[str, Any] = {
         "status": "ok",
@@ -240,7 +251,7 @@ def main() -> dict[str, Any]:
             "run_id": run_id,
             "registered_version": version,
         },
-        "august": walk.metrics,
+        "august": august_metrics,
         "load_check_rows": len(load_check),
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
