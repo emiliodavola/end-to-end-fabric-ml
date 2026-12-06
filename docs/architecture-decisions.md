@@ -509,6 +509,12 @@ Registry aliases:
 - `champion`: the model that issues the hourly forecast.
 - `champion_prev`: the previous champion, kept for one-step rollback.
 
+**Implementation note (#31)**: the live smoke on 2026-12-06 showed that Fabric's managed MLflow
+returns **404** on the registered-model alias endpoint. The training notebook still attempts
+`set_registered_model_alias`; on failure it assigns the `Production` stage and records the physical
+`model_uri` (`models:/demand_168h/Production`). `@champion` remains the logical contract; the
+serving job resolves the physical URI from the training summary until Fabric exposes aliases.
+
 The registered artifact is the winning `MLForecast` produced by the `AutoMLForecast` tuning; its
 conformal calibration is stored with the model.
 

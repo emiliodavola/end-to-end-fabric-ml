@@ -59,7 +59,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 |----|-------|-------|--------|--------|
 | T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
-| T3 | #31 | inline (notebook) | done | 1397188 |
+| T3 | #31 | inline (notebook) | done (smoke passed 2026-12-06; alias fallback; August pending) | 1397188, 88b87cc, 7ad4c4a |
 | T4 | #32 | inline (live) | pending | — |
 
 ## Log
@@ -83,3 +83,13 @@ train+val, `@champion` alias, August walk-forward), train helpers (`window_frame
 `bootstrap.py`/`conf/analytics.toml`. 145 tests green. Selection uses base MASE/WAPE on val to pick
 the scheme/family; product reconciliation and interval validation remain in #32. Live training run
 and Environment publish pending.
+
+L4 (2026-12-06): live smoke passed. Environment published on Runtime 2.0; notebooks deployed;
+`Train_Forecast` job `863a5d37-f1a3-4379-baf2-04e7a57cca4a` Completed in ~17 min. Eight
+scheme/family candidates; champion `B_postcovid`/`xgb`, version 3, `mase_mean=0.4527`,
+`rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`; load check 684 rows (4x171).
+The tuned winner omits the 168 lag and the explicit `lags=[24,168]` candidate did not beat it, so
+`weekly_lag=false` and `candidate_used=false`. Fabric MLflow returns 404 on the alias endpoint; the
+notebook falls back to the `Production` stage and records `model_uri=models:/demand_168h/Production`
+and `alias_supported=false`. August is pending: gold has only 16 rows through 2026-08-01 03:00, so
+no full 168-hour window. Summary: `lh_analytics/Files/_train_log/summary.json`.

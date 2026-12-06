@@ -354,6 +354,17 @@ uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebo
 MLflow uses the Fabric-managed experiment `demand_168h`; the registered model is
 `demand_168h` with the `@champion` alias. No `champion_prev` exists at bootstrap.
 
+**Live smoke (2026-12-06)**: the job completed in ~17 min. Eight scheme/family candidates were
+measured; the champion is `B_postcovid`/`xgb` (version 3, `mase_mean=0.4527`,
+`rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`). The explicit `lags=[24,168]`
+candidate was evaluated but did not beat the tuned winner, so the selected feature space omits 168.
+Fabric's managed MLflow returns **404** on the model-alias endpoint; the notebook falls back to the
+`Production` stage and records `model_uri=models:/demand_168h/Production` and
+`alias_supported=false`. Load the champion with that URI (or read `model_uri` from the summary).
+August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
+2026-08-01 03:00, so there is no full 168-hour window until the replay (D9) runs.
+Evidence: `lh_analytics/Files/_train_log/summary.json`.
+
 
 
 
