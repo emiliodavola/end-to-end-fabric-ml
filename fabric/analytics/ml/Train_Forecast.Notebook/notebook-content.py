@@ -40,6 +40,7 @@ from fabric_forecast.train import (
     fit_final,
     fit_selection,
     fit_weekly_lag_candidate,
+    has_full_product_window,
     rolling_origin_mase,
     weekly_lag_present,
     window_frame,
@@ -176,6 +177,7 @@ def main() -> dict[str, Any]:
             candidate_used = True
 
     model_uri: str = f"models:/{REGISTERED_MODEL}@champion"
+    alias_supported: bool = True
     with mlflow.start_run(run_name=f"final-{best_scheme_name}-{best_family}") as run:
         mlflow.log_params(
             {
@@ -205,19 +207,37 @@ def main() -> dict[str, Any]:
         if version is None:
             versions = client.search_model_versions(f"name='{REGISTERED_MODEL}'")
             version = max(int(item.version) for item in versions)
-        client.set_registered_model_alias(REGISTERED_MODEL, "champion", version)
+        try:
+            client.set_registered_model_alias(REGISTERED_MODEL, "champion", version)
+        except Exception as alias_error:
+            alias_supported = False
+            model_uri = f"models:/{REGISTERED_MODEL}/{version}"
+            mlflow.set_tag("alias_error", str(alias_error)[:250])
+            try:
+                client.transition_model_version_stage(
+                    REGISTERED_MODEL, version, stage="Production"
+                )
+                model_uri = f"models:/{REGISTERED_MODEL}/Production"
+            except Exception as stage_error:
+                mlflow.set_tag("stage_error", str(stage_error)[:250])
         loaded = mlforecast_flavor.load_model(model_uri=model_uri)
         load_check = loaded.predict(171)
         mlflow.log_metric("load_check_rows", float(len(load_check)))
         mlflow.set_tag("model_uri", model_uri)
+        mlflow.set_tag("alias_supported", str(alias_supported))
         run_id: str = run.info.run_id
 
     august = filter_for_metrics(window_frame(best_scheme, raw_series, "test"))[MODEL_COLUMNS]
     august_metrics: dict[str, Any]
-    if august.empty:
+    if not has_full_product_window(train_and_val, august, config):
         august_metrics = {
             "status": "pending",
-            "reason": "August is not in gold_demand_hourly; the replay (D9) is out of scope",
+            "reason": (
+                "August does not yet cover a full 168-hour window; "
+                "the replay (D9) is out of scope"
+            ),
+            "august_rows": len(august),
+            "august_max": str(august["ds"].max()) if not august.empty else None,
         }
         with mlflow.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
             mlflow.set_tag("stage", "august-pending")
@@ -248,6 +268,7 @@ def main() -> dict[str, Any]:
             "weekly_lag": weekly,
             "candidate_used": candidate_used,
             "model_uri": model_uri,
+            "alias_supported": alias_supported,
             "run_id": run_id,
             "registered_version": version,
         },

@@ -309,6 +309,27 @@ class WalkForwardResult:
     metrics: dict[str, float]
 
 
+def has_full_product_window(
+    train_val: pd.DataFrame, august: pd.DataFrame, config: ForecastConfig
+) -> bool:
+    """Return whether August covers at least one full 168-hour window.
+
+    Args:
+        train_val: Rows used for the final fit.
+        august: Realized August rows (may be empty or partial).
+        config: Forecast configuration.
+
+    Returns:
+        ``True`` when the first origin's product window has realized rows.
+    """
+    if august.empty:
+        return False
+    required_last: pd.Timestamp = pd.Timestamp(train_val["ds"].max()) + pd.Timedelta(
+        hours=config.d_max_hours + 1 + config.product_horizon
+    )
+    return bool(pd.Timestamp(august["ds"].max()) >= required_last)
+
+
 def august_walk_forward(
     champion: Any,
     train_val: pd.DataFrame,

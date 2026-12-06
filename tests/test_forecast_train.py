@@ -14,6 +14,7 @@ from fabric_forecast.train import (
     calibration_from_cv,
     evaluate_base,
     fit_weekly_lag_candidate,
+    has_full_product_window,
     predict_window,
     rolling_origin_mase,
     wape_by_level,
@@ -178,3 +179,13 @@ def test_august_walk_forward_updates_without_refitting() -> None:
     assert not result.predictions.empty
     assert result.metrics["august_mase_mean"] >= 0.0
     assert len(forecast.updates) >= 3
+
+
+def test_full_product_window_requires_168_future_hours() -> None:
+    """A partial August does not count as a full walk-forward window."""
+    train_val = channel_frame("2026-07-01", 24 * 31)
+    partial = channel_frame("2026-08-01", 24 * 3)
+    complete = channel_frame("2026-08-01", 24 * 12)
+    assert not has_full_product_window(train_val, partial, CONFIG)
+    assert has_full_product_window(train_val, complete, CONFIG)
+    assert not has_full_product_window(train_val, pd.DataFrame(), CONFIG)
