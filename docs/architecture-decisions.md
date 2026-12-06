@@ -644,6 +644,12 @@ optimistic; the build must finish by ~2026-12-20 for a full real-time August run
   `$items.Lakehouse.<name>.$id`.
 - The repository keeps `.py`; `.ipynb` is only for items exported through the Get Item Definition
   API. Resources and cell outputs are not deployed.
+- The forecast code is a pure-Python wheel (`src/fabric_forecast`, `py3-none-any`) built by
+  `uv build` and staged by `scripts/deploy.py` into
+  `fabric/analytics/ml/Forecast_Environment.Environment/Libraries/CustomLibraries/`. The wheel is
+  gitignored. The Environment pins Fabric **Runtime 2.0 (Spark 4.1, Python 3.13)** in
+  `Setting/Sparkcompute.yml` and the Nixtla stack in `Libraries/PublicLibraries/environment.yml`.
+  The local `uv` environment remains Python 3.12; it is not the notebook runtime.
 - Full reference: [`fabric-item-deployment.md`](fabric-item-deployment.md).
 
 ### D31 — Schedules `[decided]`

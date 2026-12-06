@@ -5,10 +5,10 @@ resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'darwin'",
     "python_full_version >= '3.15' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version >= '3.15' and sys_platform == 'linux'",
     "python_full_version < '3.15' and sys_platform == 'darwin'",
     "python_full_version < '3.15' and sys_platform == 'win32'",
     "python_full_version < '3.15' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'",
-    "python_full_version >= '3.15' and sys_platform == 'linux'",
     "python_full_version < '3.15' and sys_platform == 'linux'",
 ]
 
@@ -448,9 +448,26 @@ wheels = [
 ]
 
 [[package]]
-name = "end-to-end-fabric-ml"
+name = "fabric-cicd"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-identity" },
+    { name = "dpath" },
+    { name = "filetype" },
+    { name = "jsonpath-ng" },
+    { name = "pyyaml" },
+    { name = "requests" },
+    { name = "urllib3" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/26/8e/a32acfebcc5388fb0ef365d116f82f8b3566f4526cf24d3207fe5677739a/fabric_cicd-1.4.0-py3-none-any.whl", hash = "sha256:b4e611cb653f3960569aba5284e1f0cfbde354eebfa25ba8f5d81420d47a3a01", size = 145362, upload-time = "2026-10-07T13:25:14.536Z" },
+]
+
+[[package]]
+name = "fabric-forecast"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "fabric-cicd" },
 ]
@@ -474,23 +491,6 @@ dev = [
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
-]
-
-[[package]]
-name = "fabric-cicd"
-version = "1.4.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "azure-identity" },
-    { name = "dpath" },
-    { name = "filetype" },
-    { name = "jsonpath-ng" },
-    { name = "pyyaml" },
-    { name = "requests" },
-    { name = "urllib3" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/8e/a32acfebcc5388fb0ef365d116f82f8b3566f4526cf24d3207fe5677739a/fabric_cicd-1.4.0-py3-none-any.whl", hash = "sha256:b4e611cb653f3960569aba5284e1f0cfbde354eebfa25ba8f5d81420d47a3a01", size = 145362, upload-time = "2026-10-07T13:25:14.536Z" },
 ]
 
 [[package]]

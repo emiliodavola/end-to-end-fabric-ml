@@ -1,0 +1,70 @@
+# Hourly 168-hour forecast — ODD feature
+
+Objective: deliver #27 and its open children #29, #30, #31, #32 on top of the #28 contract.
+Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test runner:
+`uv run pytest`; local Python 3.12, Fabric Runtime **2.0 (Spark 4.1, Python 3.13)**.
+
+## Specs
+
+- **S1 (#29)** — `src/fabric_forecast/` is the single source of truth for forecast logic; the
+  repository builds a pure-Python wheel (`py3-none-any`) with `uv build`, and the wheel is **not**
+  committed (`fabric/**/Libraries/CustomLibraries/*.whl` is gitignored).
+- **S2 (#29)** — `fabric/analytics/<Name>.Environment/` contains `.platform`
+  (`"type": "Environment"`), `Libraries/PublicLibraries/environment.yml` with exact `==` pins, and
+  `Libraries/CustomLibraries/<pkg>-<version>.whl` staged by `scripts/deploy.py`.
+- **S3 (#29)** — `scripts/deploy.py` builds/stages the wheel when the Environment type is in scope
+  and supports `--types Environment`; publishing the Environment uses Full mode and is kept out of
+  the notebook loop.
+- **S4 (#29)** — `conf/forecast.json` exists and is documented as uploaded to
+  `lh_analytics/Files/_config/forecast.json`.
+- **S5 (#30)** — Modules under `src/fabric_forecast/`: `config`, `horizon`, `series`, `tune`,
+  `select`, `reconcile`, `schema`, `job`, `watermark`, `train`.
+- **S6 (#30)** — Horizon alignment: `H` = issuance hour; `f = H - (D_max + 1) = H - 3h`;
+  `raw_steps = D_max + 1 + 168 = 171`; `raw = model.predict(171)`; keep the last 168 rows per
+  series, which are `H+1 ... H+168`; `h = 0..167`; `target_hour_utc = H + 1h + h`.
+- **S7 (#30)** — Model grid is a complete UTC hourly grid (gap-free, DST-safe); calendar features
+  derive from New York local time; the fall-back repeated 01:00 is assigned to the first occurrence
+  and flagged.
+- **S8 (#30)** — `gold_predictions` grain/key is `(origin, series, level, h, variant, reconciliation)`
+  with the #28 columns exactly: `origin`, `origin_local`, `origin_date_local`, `origin_hour_local`,
+  `issued_at`, `series`, `level`, `h`, `target_start_utc`, `target_end_utc`, `target_start_local`,
+  `target_end_local`, `target_hour_local`, `y_hat`, `lo_85`, `hi_85`, `lo_90`, `hi_90`,
+  `base_y_hat`, `variant`, `reconciliation`, `model_uri`, `run_id`, `created_at`.
+- **S9 (#30)** — Intervals are **conformal** at 85/90, base and reconciled
+  (`method="conformal_distribution"` for `mlforecast`, `intervals_method="conformal"` for
+  `hierarchicalforecast`), with a reserved held-out calibration window; Bootstrap is out of scope.
+- **S10 (#30)** — Temporal levels: hour 0..167, day 0..6, week 0; day = 7 consecutive 24h blocks
+  from the origin (not calendar days); week = 168h; points coherent (`total = sum channels`,
+  `day = sum 24h`, `week = 168h`); intervals per-node.
+- **S11 (#30)** — Selection on `val` (2026-06..07), final refit on `train + val`, August
+  (2026-08) evaluated once as a walk-forward with `update` and **no refit**; August never used for
+  selection or refit.
+- **S12 (#30)** — Idempotency by `(origin, variant, reconciliation)`: delete+insert preserves
+  other origins.
+- **S13 (#31)** — Training notebook in `ws_analytics_dev` registers the winner with
+  `mlforecast.flavor.log_model(...)` as `demand_168h` and sets `@champion`; no `champion_prev`
+  initially; loads with `mlforecast.flavor.load_model`.
+- **S14 (#32)** — Hourly job writes `gold_predictions` to `lh_analytics`, keeps the four-part
+  reference, and exposes it in `lh_gold` through a OneLake shortcut (no copy).
+- **S15 (#32)** — `forecast_watermark` columns: `origin` (UTC), `data_through` (UTC),
+  `issued_at` (UTC), `status`, `lag_minutes`, `run_id`, `lease_owner`, `lease_until`; key
+  `origin`; the lease prevents overlapping runs.
+- **S16** — All code, docstrings, type annotations and docs in English; `ruff`, `mypy`, `pytest`
+  green; docs (`runbook`, `architecture-decisions`, `fabric-item-deployment`) updated in the same
+  PR that changes state.
+
+## Tasks
+
+| ID | Issue | Route | Status | Commit |
+|----|-------|-------|--------|--------|
+| T1 | #29 | inline | pending | — |
+| T2 | #30 | inline | pending | — |
+| T3 | #31 | inline (notebook) | pending | — |
+| T4 | #32 | inline (live) | pending | — |
+
+## Log
+
+L1 (2026-12-06): user said, verbatim: "comencemos con la implementación del issue #27 y sus
+subissues". #28 is closed; #29-#32 are open. Workspace `ws_analytics_dev` reports Runtime 2.0
+(Python 3.13). Assumption recorded: distribution `fabric-forecast`, import package
+`fabric_forecast`, upstream wheel `py3-none-any`.

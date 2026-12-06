@@ -47,6 +47,9 @@ The analytics consumer workspace `ws_analytics_dev` is also provisioned: `ml/lh_
 `ws_dataplatform_dev/lh_gold` by four-part reference without copying data, and `Analytics_Smoke` +
 `Validate_Analytics` passed (4 services, 1,830,528 features, 262,816 hourly rows). Evidence:
 [`docs/drills/2026-12-05-analytics-consumer.md`](docs/drills/2026-12-05-analytics-consumer.md).
+Forecast packaging is in place: `src/fabric_forecast` builds a pure-Python wheel and
+`Forecast_Environment` pins the Nixtla stack on Fabric Runtime 2.0 (Python 3.13). The model,
+registry and hourly serving follow (#30–#32).
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold

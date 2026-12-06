@@ -23,6 +23,8 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -34,10 +36,14 @@ from fabric_cicd import FabricWorkspace, publish_all_items
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 FABRIC_ROOT: Path = ROOT / "fabric"
+DIST_DIR: Path = ROOT / "dist"
 DEFAULT_PROFILE: str = "dataplatform"
 DEFAULT_ENVIRONMENT: str = "DEV"
 DEFAULT_ITEM_TYPES: tuple[str, ...] = ("Notebook",)
 AZURE_CLI_SUBPATH: tuple[str, ...] = ("Microsoft SDKs", "Azure", "CLI2", "wbin")
+ENVIRONMENT_ITEM_TYPE: str = "Environment"
+ENVIRONMENT_SUFFIX: str = ".Environment"
+CUSTOM_LIBRARIES_PARTS: tuple[str, ...] = ("Libraries", "CustomLibraries")
 
 
 def profile_root(profile: str) -> Path:
@@ -155,6 +161,80 @@ def clean_generated_caches(root: Path) -> int:
     return removed
 
 
+def wheel_distribution_name(wheel: Path) -> str:
+    """Return the normalized distribution name encoded in a wheel file name.
+
+    Args:
+        wheel: Wheel file (``<distribution>-<version>-<python>-<abi>-<platform>.whl``).
+
+    Returns:
+        The PEP 503-normalized distribution name (``-`` separators, lowercase).
+    """
+    return wheel.name.split("-", 1)[0].replace("_", "-").lower()
+
+
+def build_project_wheel(out_dir: Path = DIST_DIR) -> Path:
+    """Build the project wheel with ``uv build`` and return the newest one.
+
+    Args:
+        out_dir: Directory that receives the wheel (gitignored ``dist/``).
+
+    Returns:
+        The most recently built wheel.
+
+    Raises:
+        SystemExit: If ``uv`` is unavailable or the build produces no wheel.
+    """
+    uv: str | None = shutil.which("uv")
+    if not uv:
+        raise SystemExit("`uv` not found; it is required to build the Environment wheel.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proc: subprocess.CompletedProcess[str] = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(out_dir)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise SystemExit(f"uv build failed: {proc.returncode}")
+    wheels: list[Path] = sorted(out_dir.glob("*.whl"), key=lambda item: item.stat().st_mtime)
+    if not wheels:
+        raise SystemExit(f"uv build produced no wheel in {out_dir}")
+    return wheels[-1]
+
+
+def stage_environment_wheels(profile_dir: Path, wheel: Path) -> list[Path]:
+    """Copy the wheel into every Environment item's custom libraries.
+
+    Old wheels of the same distribution are removed so the published item holds
+    exactly one version. The wheel is gitignored; staging happens at deploy
+    time, not in the repository source.
+
+    Args:
+        profile_dir: Profile item root (``fabric/<profile>``).
+        wheel: Built wheel to stage.
+
+    Returns:
+        The staged destination paths.
+    """
+    distribution: str = wheel_distribution_name(wheel)
+    staged: list[Path] = []
+    for environment in sorted(profile_dir.rglob(f"*{ENVIRONMENT_SUFFIX}")):
+        if not environment.is_dir():
+            continue
+        libraries: Path = environment.joinpath(*CUSTOM_LIBRARIES_PARTS)
+        libraries.mkdir(parents=True, exist_ok=True)
+        for old in libraries.glob("*.whl"):
+            if wheel_distribution_name(old) == distribution:
+                old.unlink()
+        destination: Path = libraries / wheel.name
+        shutil.copy2(wheel, destination)
+        staged.append(destination)
+    return staged
+
+
 def parse_types(value: str) -> list[str]:
     """Split a comma-separated item-type list and reject an empty result.
 
@@ -252,8 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     if str(args.workspace).strip():
         config["workspace"] = str(args.workspace).strip()
 
+    item_types: list[str] = parse_types(str(args.types))
     options: dict[str, Any] = workspace_options(
-        config, str(args.environment), parse_types(str(args.types)), fabric_dir
+        config, str(args.environment), item_types, fabric_dir
     )
     if ensure_azure_cli_on_path():
         print("Added the discovered Azure CLI directory to PATH.")
@@ -263,6 +344,10 @@ def main(argv: list[str] | None = None) -> int:
     removed: int = clean_generated_caches(fabric_dir)
     if removed:
         print(f"Removed {removed} generated cache entries from {fabric_dir}.")
+    if ENVIRONMENT_ITEM_TYPE in item_types:
+        wheel: Path = build_project_wheel()
+        staged: list[Path] = stage_environment_wheels(fabric_dir, wheel)
+        print(f"Built {wheel.name} and staged it in {len(staged)} Environment item(s).")
     credential: DefaultAzureCredential = DefaultAzureCredential()
     workspace: FabricWorkspace = FabricWorkspace(token_credential=credential, **options)
     print(

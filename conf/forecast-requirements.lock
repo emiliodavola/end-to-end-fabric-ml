@@ -1,0 +1,50 @@
+# Fully resolved forecast stack (Linux x86_64, Python 3.13).
+# Generated with:
+#   uv pip compile conf/forecast-requirements.in \
+#     --python-version 3.13 --python-platform x86_64-manylinux_2_28 \
+#     --no-header --no-annotate -o conf/forecast-requirements.lock
+# Do not edit by hand.
+alembic==1.20.1
+catboost==1.2.10
+cffi==2.1.1
+clarabel==0.11.1
+cloudpickle==3.1.3
+colorlog==6.12.0
+contourpy==1.4.0
+coreforecast==0.0.20
+cycler==0.12.1
+fonttools==4.69.1
+fsspec==2026.9.0
+graphviz==0.21
+hierarchicalforecast==1.5.3
+joblib==1.6.0
+kiwisolver==1.5.1
+lightgbm==4.7.0
+mako==1.4.3
+markupsafe==3.0.4
+matplotlib==3.11.2
+mlforecast==1.1.0
+narwhals==2.30.0
+numpy==2.5.5
+nvidia-nccl-cu13==2.32.7
+optuna==5.1.0
+packaging==26.4
+pandas==2.3.3
+pillow==13.0.0
+plotly==7.2.0
+pycparser==3.12
+pyparsing==3.3.3
+python-dateutil==4.0.0
+pytz==2026.6
+pyyaml==6.0.4
+qpsolvers==4.13.0
+scikit-learn==1.9.1
+scipy==1.18.1
+six==1.17.0
+sqlalchemy==2.1.10
+threadpoolctl==3.8.0
+tqdm==4.70.1
+typing-extensions==4.16.0
+tzdata==2026.6
+utilsforecast==0.2.17
+xgboost==3.4.1

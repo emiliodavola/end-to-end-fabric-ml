@@ -1,0 +1,12 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Environment",
+        "displayName": "Forecast_Environment",
+        "description": "Pinned Nixtla forecast stack for the hourly 168-hour product (Runtime 2.0, Python 3.13)."
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "f3b2c9d4-7a1e-4c6b-9d80-2e5f4c7a1b90"
+    }
+}
