@@ -59,7 +59,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 |----|-------|-------|--------|--------|
 | T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
-| T3 | #31 | inline (notebook) | done | pending |
+| T3 | #31 | inline (notebook) | done | 1397188 |
 | T4 | #32 | inline (live) | pending | — |
 
 ## Log
