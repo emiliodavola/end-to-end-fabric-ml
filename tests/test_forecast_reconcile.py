@@ -119,3 +119,19 @@ def test_missing_channel_is_rejected() -> None:
     frame = frame.loc[frame["unique_id"] != "fhvhv"]
     with pytest.raises(ValueError):
         reconcile_cross_temporal(forecast_frame(), frame, num_samples=50)
+
+
+def test_negative_forecasts_are_clamped_to_zero() -> None:
+    """Counts cannot be negative; points and lower bounds are clipped at zero."""
+    forecasts = forecast_frame()
+    forecasts.loc[forecasts.index[:50], "y_hat"] = -10.0
+    product = reconcile_cross_temporal(
+        forecasts,
+        calibration_frame(),
+        method="bottom_up",
+        num_samples=100,
+    )
+    assert (product["y_hat"] >= 0).all()
+    assert (product["base_y_hat"] >= 0).all()
+    assert (product["lo_85"] >= 0).all()
+    assert (product["lo_90"] >= 0).all()

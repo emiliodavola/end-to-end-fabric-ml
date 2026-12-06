@@ -344,11 +344,14 @@ def _reconciled_hourly(
         rename[f"{point_column}-hi-{level}"] = f"hi_{level}"
     hourly: pd.DataFrame = reconciled.rename(columns=rename).copy()
     hourly = hourly.sort_values([id_col, time_col]).reset_index(drop=True)
+    hourly["_raw_y_hat"] = hourly["y_hat"]
+    hourly["y_hat"] = hourly["y_hat"].clip(lower=0)
+    hourly["base_y_hat"] = hourly["base_y_hat"].clip(lower=0)
     for level in levels:
         low: str = f"lo_{level}"
         high: str = f"hi_{level}"
-        hourly[low] = hourly[[low, "y_hat"]].min(axis=1)
-        hourly[high] = hourly[[high, "y_hat"]].max(axis=1)
+        hourly[low] = hourly[[low, "y_hat"]].min(axis=1).clip(lower=0)
+        hourly[high] = hourly[[high, "y_hat"]].max(axis=1).clip(lower=0)
     if 85 in levels and 90 in levels:
         hourly["lo_90"] = hourly[["lo_90", "lo_85"]].min(axis=1)
         hourly["hi_90"] = hourly[["hi_90", "hi_85"]].max(axis=1)
@@ -363,6 +366,7 @@ def _reconciled_hourly(
             "h",
             "y_hat",
             "base_y_hat",
+            "_raw_y_hat",
             *[f"lo_{level}" for level in levels],
             *[f"hi_{level}" for level in levels],
             "reconciliation",
@@ -397,7 +401,9 @@ def _aligned_samples(
     """
     reconciled_mean: np.ndarray = np.asarray(sampler.y_hat_rec)
     point_matrix: np.ndarray = (
-        hourly.pivot(index=id_col, columns=time_col, values="y_hat").loc[series_order].to_numpy()
+        hourly.pivot(index=id_col, columns=time_col, values="_raw_y_hat")
+        .loc[series_order]
+        .to_numpy()
     )
     order: list[int] = []
     used: set[int] = set()
@@ -456,7 +462,9 @@ def _temporal_level(
         .to_numpy()
     )
     point_blocks: np.ndarray = points.reshape(len(series_order), blocks, block_hours).sum(axis=2)
+    point_blocks = np.maximum(0.0, point_blocks)
     base_blocks: np.ndarray = base.reshape(len(series_order), blocks, block_hours).sum(axis=2)
+    base_blocks = np.maximum(0.0, base_blocks)
     sample_blocks: np.ndarray = samples.reshape(
         len(series_order), blocks, block_hours, samples.shape[2]
     ).sum(axis=2)
@@ -467,7 +475,7 @@ def _temporal_level(
         low: np.ndarray = np.quantile(sample_blocks, alpha, axis=-1) + offset
         high: np.ndarray = np.quantile(sample_blocks, 1 - alpha, axis=-1) + offset
         intervals[level] = (
-            np.minimum(low, point_blocks),
+            np.maximum(0.0, np.minimum(low, point_blocks)),
             np.maximum(high, point_blocks),
         )
     if 85 in intervals and 90 in intervals:

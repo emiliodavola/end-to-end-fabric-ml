@@ -48,6 +48,11 @@ def test_analytics_lakehouse_and_parameterization() -> None:
             "Serve_Forecast",
         ]
     }
+    assert config["ml"] == {
+        "folder": "ml/registry",
+        "experiment": "demand_168h",
+        "model": "demand_168h",
+    }
 
 
 def test_analytics_notebook_layout_exists() -> None:

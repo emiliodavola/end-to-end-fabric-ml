@@ -97,4 +97,13 @@ def test_watermark_decision_skips_issued_and_active_leases() -> None:
         lease=new_lease("run-1", now - timedelta(hours=3)),
     )
     assert watermark_decision(stale, now) == "run"
+    failed_active: Watermark = build_watermark(
+        origin,
+        issued_at=now,
+        now=now,
+        status="failed",
+        run_id="run-1",
+        lease=new_lease("run-1", now),
+    )
+    assert watermark_decision(failed_active, now) == "run"
     assert watermark_decision(None, now) == "run"

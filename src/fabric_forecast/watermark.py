@@ -126,14 +126,20 @@ def watermark_decision(
         now: Current UTC timestamp.
 
     Returns:
-        ``skip`` when the origin was already issued or an unexpired lease is
-        held; ``run`` otherwise.
+        ``skip`` when the origin was already issued or a running lease is held;
+        ``run`` otherwise. A ``failed`` row is always retryable, even if its old
+        lease has not expired.
     """
     if existing is None:
         return "run"
     if existing.status == "issued":
         return "skip"
-    if existing.lease_owner and existing.lease_until is not None and existing.lease_until > now:
+    if (
+        existing.status == "running"
+        and existing.lease_owner
+        and existing.lease_until is not None
+        and existing.lease_until > now
+    ):
         return "skip"
     return "run"
 

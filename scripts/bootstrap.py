@@ -45,6 +45,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from ml_registry import ensure_registry
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 FABRIC_ROOT: Path = ROOT / "fabric"
@@ -580,6 +582,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Source workspace: {source_workspace} (lh_gold resolved).")
     parameter_path: Path = write_parameter_file(config, workspace_id, ids, profile)
     print(f"Wrote {parameter_path} (generated; not committed).")
+
+    ml_settings: Any = config.get("ml")
+    if isinstance(ml_settings, dict):
+        ensure_registry(workspace_path, workspace_id, ml_settings)
 
     print("Bootstrap complete (idempotent).")
     return 0

@@ -37,3 +37,11 @@ lh_analytics = [
     "Train_Forecast",
     "Serve_Forecast",
 ]
+
+# MLflow creates MLExperiment/MLModel items at the workspace root. Bootstrap
+# keeps them in this nested folder instead: it creates the items there, or
+# moves an existing root item automatically (idempotent).
+[ml]
+folder = "ml/registry"
+experiment = "demand_168h"
+model = "demand_168h"
