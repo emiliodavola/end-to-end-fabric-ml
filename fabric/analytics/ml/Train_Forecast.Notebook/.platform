@@ -1,0 +1,11 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Notebook",
+        "displayName": "Train_Forecast"
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "9a7c1e42-3b6d-4f8a-b2c5-0e1d7f4a6b31"
+    }
+}

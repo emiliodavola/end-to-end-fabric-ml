@@ -286,6 +286,8 @@ DEFAULT_LAKEHOUSE_PATTERN: str = rf'\#\s*META\s+"default_lakehouse":\s*"({UUID_P
 DEFAULT_LAKEHOUSE_WORKSPACE_PATTERN: str = (
     rf'\#\s*META\s+"default_lakehouse_workspace_id":\s*"({UUID_PATTERN})"'
 )
+ENVIRONMENT_ID_PATTERN: str = rf'"environmentId":\s*"({UUID_PATTERN})"'
+ENVIRONMENT_WORKSPACE_ID_PATTERN: str = rf'"workspaceId":\s*"({UUID_PATTERN})"'
 
 
 def parameterization_block(config: dict[str, Any]) -> dict[str, Any]:
@@ -334,6 +336,8 @@ def render_parameter_yaml(
     workspace_name_items: list[str] = [
         str(item) for item in settings.get("workspace_name_items", [])
     ]
+    environment_name: str = str(settings.get("environment_name", "")).strip()
+    environment_items: list[str] = [str(item) for item in settings.get("environment_items", [])]
     lakehouse_items: Any = settings.get("lakehouse_items", {})
     if not isinstance(lakehouse_items, dict):
         raise SystemExit("[parameterization.lakehouse_items] must be a table")
@@ -378,6 +382,26 @@ def render_parameter_yaml(
                 f'  - find_value: "{source}"',
                 "    replace_value:",
                 f'      DEV: "{replacement}"',
+                '    item_type: "Notebook"',
+                f"    item_name: {rendered_items}",
+            ]
+        )
+    if environment_items:
+        if not environment_name:
+            raise SystemExit("environment_items requires environment_name")
+        rendered_items = json.dumps(environment_items)
+        lines.extend(
+            [
+                f"  - find_value: '{ENVIRONMENT_ID_PATTERN}'",
+                "    replace_value:",
+                f'      DEV: "$items.Environment.{environment_name}.$id"',
+                '    is_regex: "true"',
+                '    item_type: "Notebook"',
+                f"    item_name: {rendered_items}",
+                f"  - find_value: '{ENVIRONMENT_WORKSPACE_ID_PATTERN}'",
+                "    replace_value:",
+                '      DEV: "$workspace.$id"',
+                '    is_regex: "true"',
                 '    item_type: "Notebook"',
                 f"    item_name: {rendered_items}",
             ]

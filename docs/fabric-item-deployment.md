@@ -247,9 +247,10 @@ get subtly wrong. Let Fabric produce the first copy.
 - `fabric/analytics/` is the consumer profile root, deployed with
   `scripts/deploy.py --profile analytics`:
   - `fabric/analytics/ml/Analytics_Smoke.Notebook/`
+  - `fabric/analytics/ml/Train_Forecast.Notebook/`
   - `fabric/analytics/ops/Validate_Analytics.Notebook/`
-  The generated `fabric/analytics/parameter.yml` scopes the two notebooks to the `lh_analytics` id,
-  the analytics workspace id, and the `source_workspace` name.
+  The generated `fabric/analytics/parameter.yml` scopes the notebooks to the `lh_analytics` id,
+  the analytics workspace id, the `source_workspace` name, and the `Forecast_Environment` ids.
 - The forecast phase (#29) adds `fabric/analytics/ml/Forecast_Environment.Environment/` with the
   pinned Nixtla stack and the `fabric_forecast` wheel. It is published with
   `scripts/deploy.py --profile analytics --types Environment` (Full mode, 20+ minutes) and is kept
@@ -349,6 +350,29 @@ it.
 
 `scripts/deploy.py` builds the wheel with `uv build` and stages it into every `*.Environment/`
 folder before publishing, removing old versions of the same distribution.
+
+### Attaching the Environment to notebooks
+
+A notebook that must run on the forecast stack carries an `environment` block in its serialized
+metadata:
+
+```text
+# META     "environment": {
+# META       "environmentId": "00000000-0000-0000-0000-000000000000",
+# META       "workspaceId": "00000000-0000-0000-0000-000000000000"
+# META     }
+```
+
+The generated `parameter.yml` rewrites those placeholder GUIDs. `bootstrap.py` reads
+`environment_name` and `environment_items` from the profile's `[parameterization]` block and emits
+two scoped rules:
+
+- `"environmentId": "<guid>"` → `$items.Environment.Forecast_Environment.$id`;
+- `"workspaceId": "<guid>"` → `$workspace.$id`.
+
+The Environment must exist before the notebook is published, because `$items` resolves repository
+items at publish time. Publish with `--types Environment` first, then `--types Notebook`. The rule
+is scoped to `environment_items`, so it never rewrites the lakehouse workspace id.
 
 ## References
 

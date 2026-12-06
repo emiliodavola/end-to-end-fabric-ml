@@ -59,7 +59,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 |----|-------|-------|--------|--------|
 | T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
-| T3 | #31 | inline (notebook) | pending | — |
+| T3 | #31 | inline (notebook) | done | pending |
 | T4 | #32 | inline (live) | pending | — |
 
 ## Log
@@ -75,3 +75,11 @@ L2 (2026-12-06): #29 code committed as df11e7d (packaging + Environment + deploy
 `temporal=True`, so its conformal sampler cannot be fitted on the temporal step; temporal intervals
 are the empirical quantiles of the summed cross-sectionally reconciled conformal sample paths
 (recorded in D23 and the runbook). The live Environment publish and the notebook (#31/#32) remain.
+
+L3 (2026-12-06): #31 implemented: `Train_Forecast.Notebook` (selection on val, final refit on
+train+val, `@champion` alias, August walk-forward), train helpers (`window_frame`,
+`evaluate_base`, `calibration_from_cv`, `rolling_origin_mase`, `weekly_lag_present`,
+`fit_weekly_lag_candidate`, `august_walk_forward`) and Environment attachment parameterization in
+`bootstrap.py`/`conf/analytics.toml`. 145 tests green. Selection uses base MASE/WAPE on val to pick
+the scheme/family; product reconciliation and interval validation remain in #32. Live training run
+and Environment publish pending.

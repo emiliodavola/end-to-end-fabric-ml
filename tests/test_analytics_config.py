@@ -35,9 +35,12 @@ def test_analytics_lakehouse_and_parameterization() -> None:
     assert parameterization["workspace_name_items"] == [
         "Analytics_Smoke",
         "Validate_Analytics",
+        "Train_Forecast",
     ]
+    assert parameterization["environment_name"] == "Forecast_Environment"
+    assert parameterization["environment_items"] == ["Train_Forecast"]
     assert parameterization["lakehouse_items"] == {
-        "lh_analytics": ["Analytics_Smoke", "Validate_Analytics"]
+        "lh_analytics": ["Analytics_Smoke", "Validate_Analytics", "Train_Forecast"]
     }
 
 
@@ -45,6 +48,7 @@ def test_analytics_notebook_layout_exists() -> None:
     """Both notebooks exist with their platform and content files."""
     for relative in (
         Path("ml") / "Analytics_Smoke.Notebook",
+        Path("ml") / "Train_Forecast.Notebook",
         Path("ops") / "Validate_Analytics.Notebook",
     ):
         item: Path = ANALYTICS / relative

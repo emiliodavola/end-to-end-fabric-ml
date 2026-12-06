@@ -114,8 +114,16 @@ def _analytics_config() -> dict[str, Any]:
         "lakehouses": {"lh_analytics": "ml"},
         "parameterization": {
             "workspace_name_source": "ws_dataplatform_dev",
-            "workspace_name_items": ["Analytics_Smoke", "Validate_Analytics"],
-            "lakehouse_items": {"lh_analytics": ["Analytics_Smoke", "Validate_Analytics"]},
+            "workspace_name_items": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+            ],
+            "environment_name": "Forecast_Environment",
+            "environment_items": ["Train_Forecast"],
+            "lakehouse_items": {
+                "lh_analytics": ["Analytics_Smoke", "Validate_Analytics", "Train_Forecast"]
+            },
         },
     }
 
@@ -198,7 +206,11 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
             "replace_value": {"DEV": "analytics-lakehouse-id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Analytics_Smoke", "Validate_Analytics"],
+            "item_name": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+            ],
         },
         {
             "find_value": bootstrap.DEFAULT_LAKEHOUSE_WORKSPACE_PATTERN,
@@ -210,7 +222,25 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
             "find_value": "ws_dataplatform_dev",
             "replace_value": {"DEV": "ws_dataplatform_dev"},
             "item_type": "Notebook",
-            "item_name": ["Analytics_Smoke", "Validate_Analytics"],
+            "item_name": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+            ],
+        },
+        {
+            "find_value": bootstrap.ENVIRONMENT_ID_PATTERN,
+            "replace_value": {"DEV": "$items.Environment.Forecast_Environment.$id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Train_Forecast"],
+        },
+        {
+            "find_value": bootstrap.ENVIRONMENT_WORKSPACE_ID_PATTERN,
+            "replace_value": {"DEV": "$workspace.$id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": ["Train_Forecast"],
         },
     ]
     assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(
