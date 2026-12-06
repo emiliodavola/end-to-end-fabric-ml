@@ -84,6 +84,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-05 | CI on GitHub Actions (`.github/workflows/ci.yml`) | `ruff`, `mypy` and `pytest` on every pull request and `main` push with the committed `uv.lock`; no Azure/Fabric credentials, actions pinned to commit SHAs. |
 | 2026-12-05 | Branch protection via ruleset `main: require CI` | Requires the `Lint, type-check and test` check on `main`; no approvals or bypass, so a single maintainer can merge after CI passes. |
 | 2026-12-05 | Analytics consumer workspace `ws_analytics_dev` (D33) | Separate workspace + `ml/lh_analytics`; reads `lh_gold` by four-part reference without copying data; `Analytics_Smoke` and `Validate_Analytics` passed. |
+| 2026-12-05 | Hourly 168-hour forecast (#27, revised D23) | `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; `gold_predictions` in `lh_analytics`, exposed in `lh_gold` via a shortcut. |
 
 ## Environment layout (current)
 
@@ -105,6 +106,7 @@ conf/
   ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
   silver.json       # silver builder config (services, month range, target table, reset flag)
   gold.json         # gold builder config (services, month range, horizon, D_max, reset flag)
+  forecast.json     # forecast config (splits A/B/C, cv, selection, h=171, product_horizon=168)
   reference/
     tlc_codes.csv           # (domain, service, code, label, source, as_of)
     taxi_zone_lookup.csv    # official LocationID -> Borough / Zone / service_zone
@@ -240,6 +242,10 @@ uv run fab job run-status "ws_analytics_dev.Workspace/ops.Folder/Validate_Analyt
 parameter file. The smoke uses the DataFrame API (`spark.read.table`) for the cross-workspace read;
 `Validate_Analytics` compares per-service and total counts against the live gold tables. Evidence:
 [`docs/drills/2026-12-05-analytics-consumer.md`](drills/2026-12-05-analytics-consumer.md).
+
+The forecast phase (#27/#28) adds `conf/forecast.json` (uploaded to
+`lh_analytics/Files/_config/forecast.json` like the other JSON configs); the `gold_predictions`
+schema (grain, UTC/local columns, variants, conformal intervals) is in #28.
 
 ## From zero to gold
 
@@ -491,8 +497,8 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [x] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone`.
-- [ ] Train the 168-hour model (MLflow) -> register -> batch score; use `gold_features` and the
-      `lag7_baseline` column for MASE/WAPE per channel (D21/D23).
+- [ ] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
+      hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23).
 - [ ] Then monitoring (D10) and the August replay (D9).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.

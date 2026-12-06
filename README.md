@@ -53,6 +53,7 @@ The analytics consumer workspace `ws_analytics_dev` is also provisioned: `ml/lh_
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: train the 168-hour model on `gold_features` (MASE/WAPE per channel against `lag7_baseline`),
-then monitoring and the August replay. The Phase 0 checks (OneLake storage limit and 15-minute
-scheduler cadence) run in parallel and gate the replay.
+Next: the hourly 168-hour forecast (#27): `AutoMLForecast` tuning, the `MLForecast` registry,
+hierarchical reconciliation and conformal 85/90 intervals; `gold_features` and `lag7_baseline`
+are the evaluation contract. Then monitoring and the August replay. The Phase 0 checks (OneLake
+storage limit and 15-minute scheduler cadence) run in parallel and gate the replay.
