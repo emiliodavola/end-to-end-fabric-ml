@@ -491,8 +491,8 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [x] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone`.
-- [ ] Train the 168-hour model (MLflow) -> register -> batch score; use `gold_features` and the
-      `lag7_baseline` column for MASE/WAPE per channel (D21/D23).
+- [ ] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
+      hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23).
 - [ ] Then monitoring (D10) and the August replay (D9).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
