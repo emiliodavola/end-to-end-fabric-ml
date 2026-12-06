@@ -21,7 +21,11 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type. This applies to scripts, tests, and notebook code.
 10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
 11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`. Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
-12. **Documentation stays aligned with state.** Any change that affects the current state, a command, a resource, a verified milestone, the item/deployment format, or a decision must update the matching document in the same pull request: `docs/runbook.md` (current state, verified commands, gotchas, next steps), `README.md` (user-facing status), `docs/architecture-decisions.md` (decisions and target layout), and `docs/fabric-item-deployment.md` (notebook format and publishing). A pull request whose docs contradict the code or the live Fabric workspace is not reviewable. The PR template repeats this check.
+12. **Documentation stays aligned with state.** Any change that affects the current state, a command, a resource, a verified milestone, the item/deployment format, or a decision must update the matching document in the same pull request: `docs/runbook.md` (current state, verified commands, gotchas, next steps), `README.md` (user-facing status), `docs/architecture-decisions.md` (decisions and target layout), and `docs/fabric-item-deployment.md`
+(notebook format and publishing). A pull request whose docs contradict the code or the live Fabric workspace is not
+reviewable. The PR template repeats this check. When the Fabric runtime, capacity, a workspace runtime
+or the Forecast Environment runtime changes, rerun `uv run python scripts/versions.py` and commit
+`conf/fabric-versions.json` and `docs/fabric-versions.md`.
 
 ## Git workflow
 

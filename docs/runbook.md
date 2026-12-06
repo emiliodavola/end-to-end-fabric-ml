@@ -109,6 +109,7 @@ conf/
   forecast.json     # forecast config (splits A/B/C, cv, selection, h=171, product_horizon=168)
   forecast-requirements.in    # direct forecast stack dependencies
   forecast-requirements.lock  # full export resolved for Linux x86_64, Python 3.13
+  fabric-versions.json        # generated snapshot of Fabric platform versions
   reference/
     tlc_codes.csv           # (domain, service, code, label, source, as_of)
     taxi_zone_lookup.csv    # official LocationID -> Borough / Zone / service_zone
@@ -150,6 +151,7 @@ docs/               # documentation
   nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
   architecture-decisions.md     # decision record
   fabric-item-deployment.md     # notebook .py format, fabric-cicd publishing, parameterization
+  fabric-versions.md            # generated snapshot of Fabric platform versions
 ```
 
 ## Setup from scratch (verified)
@@ -324,6 +326,23 @@ calibration window** (actuals + fitted values), so the sampler is fitted on out-
 fitted there), so temporal intervals are empirical quantiles of the **summed cross-sectionally
 reconciled conformal sample paths** over 24 h / 168 h blocks. The result stays conformal and the
 points stay coherent; `Bootstrap` remains out of scope.
+
+## Version manifest
+
+`scripts/versions.py` snapshots the live Fabric platform: capacity SKU/region, each workspace's
+Spark runtime and pool, the `Forecast_Environment` runtime and the Runtime component matrix
+(Spark, Python, Java, Scala, Delta Lake, OS). It writes `conf/fabric-versions.json` and
+`docs/fabric-versions.md`. Repository pins are intentionally not duplicated; they live in
+`environment.yml`, `pyproject.toml` and `uv.lock`. Rerun it after a Fabric runtime, capacity or
+workspace runtime change, and commit the diff:
+
+```powershell
+uv run python scripts/versions.py
+uv run python scripts/versions.py --check
+```
+
+`--check` compares the committed manifest against the live workspace and exits non-zero on drift; it
+requires an authenticated `fab` session and is not part of CI.
 
 ## Training and registry (#31)
 

@@ -1,0 +1,45 @@
+{
+  "fabric": {
+    "capacity": {
+      "display_name": "Trial-20261127T190037Z-wOCDp3Ohh0C6aWhtwhGQIA",
+      "region": "South Central US",
+      "sku": "FTL64",
+      "state": "Active"
+    },
+    "environment": {
+      "name": "Forecast_Environment",
+      "runtime_version": "2.0"
+    },
+    "mlflow": "Fabric-managed (not exposed by the runtime settings)",
+    "rest_api": "v1",
+    "runtime_components": {
+      "delta_lake": "4.2",
+      "java": "21",
+      "os": "Mariner 3.0",
+      "python": "3.13",
+      "scala": "2.13.16",
+      "spark": "4.1"
+    },
+    "workspaces": {
+      "ws_analytics_dev": {
+        "default_pool": "Starter Pool",
+        "max_executors": "9",
+        "max_node_count": "10",
+        "profile": "analytics",
+        "runtime_version": "2.0"
+      },
+      "ws_dataplatform_dev": {
+        "default_pool": "Starter Pool",
+        "max_executors": "9",
+        "max_node_count": "10",
+        "profile": "dataplatform",
+        "runtime_version": "2.0"
+      }
+    }
+  },
+  "generated_at": "2026-12-06T22:54:52.936120+00:00",
+  "sources": [
+    "https://learn.microsoft.com/en-us/fabric/data-engineering/runtime",
+    "https://learn.microsoft.com/en-us/fabric/data-science/machine-learning-experiment"
+  ]
+}

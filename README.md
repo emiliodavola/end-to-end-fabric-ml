@@ -52,7 +52,10 @@ wheel, `Forecast_Environment` pins the Nixtla stack on Fabric Runtime 2.0 (Pytho
 2026-12-06 smoke registered a `B_postcovid`/`xgb` champion (version 3; MASE 0.4527, WAPE
 0.1404/0.0886/0.0828 hour/day/week). Fabric's managed MLflow does not expose model aliases, so the
 notebook falls back to the `Production` stage; August is pending the replay. Hourly serving follows
-(#32).
+(#32). The current Fabric platform versions are snapshotted in
+[`conf/fabric-versions.json`](conf/fabric-versions.json) and
+[`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
+`uv run python scripts/versions.py`.
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
