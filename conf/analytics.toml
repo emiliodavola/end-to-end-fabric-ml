@@ -21,9 +21,19 @@ lh_analytics = "ml"
 
 [parameterization]
 workspace_name_source = "ws_dataplatform_dev"
-workspace_name_items = ["Analytics_Smoke", "Validate_Analytics", "Train_Forecast"]
+workspace_name_items = [
+    "Analytics_Smoke",
+    "Validate_Analytics",
+    "Train_Forecast",
+    "Serve_Forecast",
+]
 environment_name = "Forecast_Environment"
-environment_items = ["Train_Forecast"]
+environment_items = ["Train_Forecast", "Serve_Forecast"]
 
 [parameterization.lakehouse_items]
-lh_analytics = ["Analytics_Smoke", "Validate_Analytics", "Train_Forecast"]
+lh_analytics = [
+    "Analytics_Smoke",
+    "Validate_Analytics",
+    "Train_Forecast",
+    "Serve_Forecast",
+]

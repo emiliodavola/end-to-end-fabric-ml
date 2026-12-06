@@ -118,11 +118,17 @@ def _analytics_config() -> dict[str, Any]:
                 "Analytics_Smoke",
                 "Validate_Analytics",
                 "Train_Forecast",
+                "Serve_Forecast",
             ],
             "environment_name": "Forecast_Environment",
-            "environment_items": ["Train_Forecast"],
+            "environment_items": ["Train_Forecast", "Serve_Forecast"],
             "lakehouse_items": {
-                "lh_analytics": ["Analytics_Smoke", "Validate_Analytics", "Train_Forecast"]
+                "lh_analytics": [
+                    "Analytics_Smoke",
+                    "Validate_Analytics",
+                    "Train_Forecast",
+                    "Serve_Forecast",
+                ]
             },
         },
     }
@@ -210,6 +216,7 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
                 "Analytics_Smoke",
                 "Validate_Analytics",
                 "Train_Forecast",
+                "Serve_Forecast",
             ],
         },
         {
@@ -226,6 +233,7 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
                 "Analytics_Smoke",
                 "Validate_Analytics",
                 "Train_Forecast",
+                "Serve_Forecast",
             ],
         },
         {
@@ -233,14 +241,14 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
             "replace_value": {"DEV": "$items.Environment.Forecast_Environment.$id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Train_Forecast"],
+            "item_name": ["Train_Forecast", "Serve_Forecast"],
         },
         {
             "find_value": bootstrap.ENVIRONMENT_WORKSPACE_ID_PATTERN,
             "replace_value": {"DEV": "$workspace.$id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Train_Forecast"],
+            "item_name": ["Train_Forecast", "Serve_Forecast"],
         },
     ]
     assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(
