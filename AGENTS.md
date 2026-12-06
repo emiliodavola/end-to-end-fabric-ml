@@ -131,6 +131,7 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
   ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
   lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
 - **Deployment**: `fabric-cicd` from `fabric/<profile>/` (`dataplatform`, `analytics`); workspace Git integration is optional.
+- **Model**: hourly 168-hour forecast (#27, D23): `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; predictions in `lh_analytics`, exposed in `lh_gold` via a shortcut.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
 
 ## Open decisions

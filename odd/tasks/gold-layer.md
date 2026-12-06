@@ -15,14 +15,17 @@ Branch: `feat/gold-layer`. Delivery: one PR (`Closes #<gold issue>`). Test runne
   `D_max = 2 h` already applied by silver). D4: the total is the sum of the four channels; no
   separate total source.
 - **S3 — Daily demand.** `gold_demand_daily` sums the hourly rows by New York calendar day; the
-  week is the sum of the seven days (no weekly model). It records how many hourly slots exist and
-  never assumes 24 hours/day or 168 hours/week (D19).
+  week is the sum of the seven days (no weekly gold table). The forecast product reconciles its
+  own week level (D4/D23). It records how many hourly slots exist and never assumes 24 hours/day
+  or 168 hours/week (D19).
 - **S4 — Time grid.** `America/New_York` local wall time, ISO week, `is_dst_fold` flags the
   duplicated fall-back 01:00 hour and is excluded from metrics (D19). The 2026-11-01 fold must be
   detected by the fold logic.
-- **S5 — Features.** `gold_features` is origin-relative only. Origin `o = 00:00
-  America/New_York`; last finalized hour `f = o - D_max - 1 h`; lags/rolling means end at `f`;
-  calendar features and horizon index `h = 0..167`. No target-relative lags for `h > 0` (D23).
+- **S5 — Features.** `gold_features` is origin-relative only and is the evaluation/serving
+  contract; the hourly model uses `mlforecast` internal features over `gold_demand_hourly` (#28).
+  Origin `o = 00:00 America/New_York`; last finalized hour `f = o - D_max - 1 h`; lags/rolling
+  means end at `f`; calendar features and horizon index `h = 0..167`. No target-relative lags for
+  `h > 0` (D23).
 - **S6 — Baseline.** The lag-7 baseline series per channel-hour is included. MAE is never summed
   across channels; MASE/WAPE per channel (D21).
 - **S7 — Leakage test.** Recompute features from demand truncated at `f` and require exact

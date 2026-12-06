@@ -447,14 +447,18 @@ plus `microsoft/fabric`, with `fabric-cicd` still owning the data plane.
   01:00 of the fall-back night would still be two different real instants with the same label.
 - **Schedules must use a timezone ID, never a fixed offset.** Fabric's scheduler takes
   `localTimeZoneId`; use `Eastern Standard Time` (the Windows ID for `America/New_York`) so the
-  00:00 issuance stays at New York midnight across DST changes. A fixed UTC-3 offset would drift
-  the issuance by one hour twice a year.
-- The analysis grid is the **local wall-time hour**: slot `h` covers `[h, h + 1 h)`.
-  Day = local calendar day. Week = **ISO week** (Monday 00:00 → Sunday 23:59 local).
+  hourly issuance stays aligned with New York local time across DST changes. A fixed UTC-3
+  offset would drift the issuance by one hour twice a year.
+- The **gold/data** grid is the **local wall-time hour**: slot `h` covers `[h, h + 1 h)`.
+  Day = local calendar day and week = ISO week for `gold_demand_daily` / `gold_features`.
+  The **model** uses a complete UTC hourly grid to avoid DST gaps, with calendar features
+  derived from New York local time (#28); the product's reconciled day/week levels are exact
+  24 h / 168 h blocks from the origin (#28), not calendar days.
 - **DST (daylight saving time)**: twice a year the clock shifts. In spring the 02:00 hour does not
   exist (that day has 23 hours); in autumn the 01:00 hour occurs twice (that day has 25 real
   hours). Rules: mark the duplicated hour (`is_dst_fold`), exclude it from metrics, and **always
-  aggregate over the slots that exist** — never assume 24 hours/day or 168 hours/week.
+  aggregate over the slots that exist for the gold tables** — never assume 24 hours/day or
+  168 hours/week there; the product's day/week levels are exact 24 h / 168 h blocks (#28).
   The 2026 US transitions are 2026-03-08 and 2026-11-01, so the August live month is clean; the
   rule matters for the 2019–2026 training history.
 
@@ -490,9 +494,9 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Primary metric**: **MASE per channel** (scale = train MAE of the lag-7 naive). Report
   **WAPE** per level. Never sum MAE across channels: the scales differ ~400× (fhvhv ~27,600/h vs
   green ~69/h).
-- **Intervals**: pinball loss at τ = 0.1 / 0.5 / 0.9 and empirical coverage. Hierarchical
-  intervals are produced by simulation from the hourly predictive distribution (quantiles do not
-  add); means are coherent by construction (bottom-up).
+- **Intervals**: conformal 85/90 (base + reconciled; D23/#28), evaluated with pinball loss at
+  τ = 0.1 / 0.5 / 0.9 and empirical coverage. `Bootstrap` is a deferred alternative, not the
+  primary. Means are coherent by construction; intervals are per-node.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
   `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
   Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 31 days.
@@ -770,7 +774,7 @@ file is environment-specific state and must not be committed.
 ### D36 — Gold layer contract `[decided]`
 
 Gold is built by `Build_Gold` from `lh_silver.dbo.silver_trips` and `conf/reference/`; it is the
-stable serving boundary consumed by the deferred ML workspace (D33).
+stable serving boundary consumed by the analytics consumer workspace (`ws_analytics_dev`, D33).
 
 Tables and grains:
 
@@ -784,22 +788,23 @@ Tables and grains:
   channels; no separate total row is stored (D4).
 - `gold_demand_daily` sums the hourly rows per `(service, local date)`, records `hour_slots`
   (23 or 24) and `has_dst_fold`, and carries ISO week/year columns. The week is the sum of its
-  days; there is no weekly table (D4).
+  days; there is no weekly gold table. The forecast product reconciles its own week level in
+  `lh_analytics` (D4/D23).
 - `gold_features` has one row per `(origin, service, horizon)`: `origin` at 00:00 local,
-  `f = origin − D_max − 1 h`, and `h = 0..167`. Model inputs are **origin-relative only**: hourly
-  lags (`lag_1`, `lag_2`, `lag_3`, `lag_24`, `lag_168`), rolling means ending at `f` (24 h and
-  168 h), target calendar fields (hour, ISO weekday, month, ISO year/week, weekend, DST fold) and
-  the horizon. No target-relative lag is used for `h > 0` (D23). `target_trips` and
-  `lag7_baseline` are labels and baselines evaluated after the fact, not model inputs; the
-  baseline is the actual demand at `target_hour − 168 h` (D21), so it is a column here rather than
-  a separate table.
+  `f = origin − D_max − 1 h`, and `h = 0..167`. It is the **evaluation/serving contract**, not the
+  model input: the hourly model uses `mlforecast` internal features over `gold_demand_hourly`
+  (#28). All columns are **origin-relative**: hourly lags (`lag_1`, `lag_2`, `lag_3`, `lag_24`,
+  `lag_168`), rolling means ending at `f` (24 h and 168 h), target calendar fields (hour, ISO
+  weekday, month, ISO year/week, weekend, DST fold) and the horizon. No target-relative lag is
+  used for `h > 0` (D23). `target_trips` and `lag7_baseline` are labels and baselines evaluated
+  after the fact; the baseline is the actual demand at `target_hour − 168 h` (D21).
 - Targets and baselines are null only on the eight nonexistent spring-forward slots (224 rows
   each on the full grid).
 
 Time handling: source timestamps are New York local wall time with no offset. The builder pins the
 Spark session to UTC so Spark does not re-convert the naive labels, and computes the US DST
 transitions with the deterministic rule (second Sunday of March, first Sunday of November). It
-never calls `to_utc_timestamp`/`from_utc_timestamp`. This is the D19 grid.
+never calls `to_utc_timestamp`/`from_utc_timestamp`. This is the D19 gold grid.
 
 Verification: the leakage test recomputes the anchor features from demand truncated at `f` and
 requires exact equality; `Validate_Gold` samples origins across the range and fails loudly on any
@@ -841,21 +846,24 @@ CD is deliberately separate: Fabric authentication, `parameter.yml` generation i
 
 ## 4. Formal definitions
 
-- **Grid**: `H` = local wall-time hour slots in America/New_York; slot `h` covers `[h, h+1 h)`.
-  Duplicated DST hours are flagged and excluded from metrics.
+- **Grid**: the gold/data grid is local wall-time hour slots in America/New_York (`h` covers
+  `[h, h+1 h)`); the model grid is the complete UTC hourly grid (#28). Duplicated DST hours are
+  flagged and excluded from metrics.
 - **Channel**: `c ∈ {yellow, green, fhv, fhvhv}`. Trip `i` has `pickup_i`, `dropoff_i`,
   `dur_i = dropoff_i − pickup_i` (uniformly, including fhvhv; `trip_time` is not used for V(i)).
 - **Valid for counting**: `V(i) = dur_i > 0 ∧ dur_i ≤ D_max` (no zone condition).
 - **Target**: `y_{c,h} = Σ_i 1[V(i) ∧ pickup_i ∈ h]`. Total `y_{T,h} = Σ_c y_{c,h}`.
-  Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`; the week is `Σ_{d∈w} y_{c,d}` (derived, not modelled).
-- **Finality**: `y_{c,h}` is final at `h + 1 h + D_max`. The last finalized hour at origin `o` is
-  `f = o − D_max − 1 h`.
-- **Forecast**: issued daily at `o = 00:00 America/New_York`; horizons `h = 0…167`; `ŷ_{c,o+h}`.
-- **Features**: origin-relative only — `y[f−k]` for `k ≥ 0`, rolling means ending at `f`,
-  calendar, and the horizon index `h`.
-- **Distribution**: `Y_{c,t} | x ~ Tweedie` or negative binomial with mean `μ_{c,t}`; test
-  overdispersion (deviance / df). Day and week levels are sums of the hourly means; intervals are
-  produced by simulation from the hourly predictive distribution.
+  Aggregates: `y_{c,d} = Σ_{h∈d} y_{c,h}`; the week is `Σ_{d∈w} y_{c,d}` (derived and reconciled
+  in the product; D4/D23).
+- **Finality**: `y_{c,h}` is final at `h + 1 h + D_max`. The last finalized hour at issuance `H` is
+  `f = H − D_max − 1 h`.
+- **Forecast**: issued hourly at `H`; product window `H+1…H+168`; horizons `h = 0…167`;
+  `ŷ_{c,H+1+h}`.
+- **Features**: the model uses `mlforecast` internal origin-relative lags, rolling transforms and
+  date features over the series (#28); `gold_features` remains the evaluation contract.
+- **Distribution**: `Y_{c,t} | x ~ Tweedie` or negative binomial with mean `μ_{c,t}`; the
+  gradient-boosted model uses a count-appropriate objective (D5). Day and week levels are sums of
+  the hourly means; intervals are conformal 85/90 (base + reconciled; D23/#28), not simulation.
 - **Metrics**: `MASE_c = mean|y − ŷ| / mean_train|y_t − y_{t−168}|`; `WAPE = Σ|y − ŷ| / Σ y`;
   pinball `ρ_τ` for τ ∈ {0.1, 0.5, 0.9}.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
@@ -868,7 +876,7 @@ CD is deliberately separate: Fabric authentication, `parameter.yml` generation i
 | 0. Verify | 12-01 → 12-05 | Months/etags for the full 2019-02 → 2026-07 range (manifest built programmatically, one HEAD per month), OneLake limit, scheduler limits/identity (confirm the 15-minute cadence and overlap behavior), benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
 | 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-07 into per-service `bronze_<service>` tables, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
 | 2. Gold + baselines | 12-13 → 12-18 | Hourly and daily gold with the DST grid, origin-relative features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ hours = 0; leakage test passes |
-| 3. Model | 12-19 → 12-21 | 168-hour path, windows W1–W3, intervals by simulation | MASE per channel beats lag-7 on val |
+| 3. Model | 12-19 → 12-21 | 168-hour hourly path, `AutoMLForecast` tuning, hierarchical reconciliation, conformal 85/90 intervals | MASE per channel beats lag-7 on val |
 | 4. Monitoring | 12-22 → 12-23 | `R_k`, calibrate δ/N, trigger tests via fault injection on the August replay, staging/champion | Trigger fires on injected faults and stays quiet on normal August weeks |
 | 5. Real-time replay | **12-24 → 01-18** | As many August days as fit (26 days = 2,496 cycles); the rest by backtest | Ledger complete; retraining decision recorded |
 | 6. Close | 01-19 → 01-20 | Report, scheduled export, `destroy` + `bootstrap` + `deploy` drill | Reproducibility demonstrated |
@@ -936,7 +944,8 @@ tests/                  # pytest for scripts and pure helpers
 - **Origin-relative feature**: a feature expressed from the origin (`y[o−k]`), valid for every
   horizon. A target-relative lag (`y[t−1]`) is only valid for `h = 0`.
 - **Horizon**: how many hours ahead a forecast goes. Here, 168 hours (7 days).
-- **Issuance**: one run that produces a forecast path. Here, once per day at 00:00 local.
+- **Issuance**: one run that produces a forecast path. Here, once per hour, after the last
+  finalized hour; the product window is `H+1…H+168` (D23/#28).
 - **DST**: daylight saving time; the clock shifts twice a year, so days are not always 24 hours.
 - **D_max**: the maximum trip duration accepted (2 h); it bounds the truth delay of an hour.
 - **MASE**: mean absolute error divided by the train error of a naive seasonal baseline; allows
