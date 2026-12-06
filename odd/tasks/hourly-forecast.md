@@ -60,7 +60,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 | T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
 | T3 | #31 | inline (notebook) | done (smoke passed 2026-12-06; alias fallback; August pending) | 1397188, 88b87cc, 7ad4c4a |
-| T4 | #32 | inline (live) | pending | — |
+| T4 | #32 | inline (live) | done | 7bd54e2, 8213c1f |
 
 ## Log
 
@@ -93,3 +93,16 @@ The tuned winner omits the 168 lag and the explicit `lags=[24,168]` candidate di
 notebook falls back to the `Production` stage and records `model_uri=models:/demand_168h/Production`
 and `alias_supported=false`. August is pending: gold has only 16 rows through 2026-08-01 03:00, so
 no full 168-hour window. Summary: `lh_analytics/Files/_train_log/summary.json`.
+
+L5 (2026-12-06): #32 served live. The champion model item was moved automatically into
+`ml/registry` (bootstrap `[ml]` block + `scripts/ml_registry.py`), and the retrain wrote
+`forecast_calibration` (5,376 rows). `Serve_Forecast` job `69ccc066-2dfa-43cf-b9a2-1fde6e13748b`
+Completed: origin `2026-08-01 06:00`, data through `2026-08-01 03:00`, 880 rows (840 hour + 35 day +
+5 week), 5 series, schema validated, `forecast_watermark` issued, `lag_minutes=183896`,
+`lag_alert=true` (the replay is not run). A second run `e5861df9-e419-4afc-a3dd-0774ac3ca4b3`
+Completed as `skipped` (idempotent). The `lh_gold/Tables/dbo/gold_predictions.Shortcut` shortcut is
+readable as `lh_gold.dbo.gold_predictions`; the hourly schedule
+`53134f26-9e24-4fd5-9497-efe0832d37e2` is enabled with `Eastern Standard Time`. Negative XGBoost
+points and lower bounds are clamped at zero. `docs/fabric-versions.md` /
+`conf/fabric-versions.json` snapshot the Fabric platform (Runtime 2.0: Spark 4.1, Python 3.13, Java
+21, Scala 2.13.16, Delta 4.2).

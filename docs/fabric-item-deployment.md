@@ -248,6 +248,7 @@ get subtly wrong. Let Fabric produce the first copy.
   `scripts/deploy.py --profile analytics`:
   - `fabric/analytics/ml/Analytics_Smoke.Notebook/`
   - `fabric/analytics/ml/Train_Forecast.Notebook/`
+  - `fabric/analytics/ml/Serve_Forecast.Notebook/`
   - `fabric/analytics/ops/Validate_Analytics.Notebook/`
   The generated `fabric/analytics/parameter.yml` scopes the notebooks to the `lh_analytics` id,
   the analytics workspace id, the `source_workspace` name, and the `Forecast_Environment` ids.
@@ -373,6 +374,12 @@ two scoped rules:
 The Environment must exist before the notebook is published, because `$items` resolves repository
 items at publish time. Publish with `--types Environment` first, then `--types Notebook`. The rule
 is scoped to `environment_items`, so it never rewrites the lakehouse workspace id.
+`conf/analytics.toml` scopes the rules to `Train_Forecast` and `Serve_Forecast`.
+
+`lh_gold` exposes `gold_predictions` through a one-time OneLake shortcut
+(`Tables/dbo/gold_predictions.Shortcut`), so the consumer workspace reads
+`lh_gold.dbo.gold_predictions` without copying data. Create it with `fab mklink ... --type oneLake`
+(see the runbook).
 
 ## References
 

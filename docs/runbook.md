@@ -131,6 +131,7 @@ fabric/             # item definitions in Git format, one profile per workspace
     ml/
       Analytics_Smoke.Notebook/
       Train_Forecast.Notebook/             # selection, final refit, MLflow registry
+      Serve_Forecast.Notebook/             # hourly product job, watermark and predictions
       Forecast_Environment.Environment/   # Runtime 2.0, pinned Nixtla stack + wheel
         .platform
         Libraries/PublicLibraries/environment.yml
@@ -386,6 +387,39 @@ Evidence: `lh_analytics/Files/_train_log/summary.json`.
 
 
 
+
+## Hourly serving (#32)
+
+`Serve_Forecast` runs the product job: read `gold_demand_hourly`, derive the latest finalized hour,
+compute `H = f + 3h`, acquire the lease, load `models:/demand_168h/Production`, update the champion
+with the new hours, predict 171, keep the last 168, reconcile, validate and write
+`gold_predictions` in `lh_analytics`. A second run for the same origin is skipped.
+
+The live validation on 2026-12-06:
+
+- Job `69ccc066-2dfa-43cf-b9a2-1fde6e13748b` Completed. Origin `2026-08-01 06:00`, data through
+  `2026-08-01 03:00`; **880 rows** (840 hour + 35 day + 5 week) for 5 series; schema validated.
+- `forecast_watermark` is `issued`; `lag_minutes=183896` and `lag_alert=true` because the replay
+  (D9) has not run. The forecast lags instead of blocking.
+- Rerun `e5861df9-e419-4afc-a3dd-0774ac3ca4b3` Completed as `skipped` (idempotent).
+- `forecast_calibration` holds 5,376 held-out rows used for the reconciled conformal intervals.
+- The unpacked OneLake shortcut `lh_gold/Tables/dbo/gold_predictions.Shortcut` is readable as
+  `lh_gold.dbo.gold_predictions`; no copy.
+- Negative XGBoost points and lower bounds are clamped at zero before the schema check.
+
+Create the schedule (hourly, `Eastern Standard Time`, end before the trial freeze):
+
+```powershell
+uv run python scripts/schedule_forecast.py --dry-run
+uv run python scripts/schedule_forecast.py
+```
+
+The live schedule is `53134f26-9e24-4fd5-9497-efe0832d37e2`, enabled, `interval=60`. Create the
+shortcut once (idempotent with `-f`):
+
+```powershell
+uv run fab mklink "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo/gold_predictions.Shortcut" --type oneLake --target "../../../../../ws_analytics_dev.Workspace/ml.Folder/lh_analytics.Lakehouse/Tables/dbo/gold_predictions" -f --json
+```
 
 ## From zero to gold
 
