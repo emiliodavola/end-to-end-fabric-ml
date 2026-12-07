@@ -195,8 +195,9 @@ mirror is only a CI fixture.
 
 ### D2 — History window `[decided]`
 
-The **ingestion** window runs from 2011-01 (first month with the modern schema and populated
-zones), each channel from its own first month. See D28 for the **staged** ingestion order.
+The **ingestion** window runs from 2019-02 (the first month with the complete four-channel
+hierarchy) to 2026-07, plus the August replay. The dataset's 2011-01 → 2019-01 total-only history
+is available but **descoped** (D39). See D28 for the staged ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`
 
@@ -398,7 +399,7 @@ smoothed over 24 hours.
 | Job | Compute | Cost |
 |---|---|---|
 | 15-minute replay cycle | Python kernel, 2 vCores | ~1 CU |
-| Bulk ingestion / backfill | Spark single-node, 4 vCores | 2 CUs |
+| Bulk ingestion (backfill descoped, D39) | Spark single-node, 4 vCores | 2 CUs |
 | Training | Spark single-node | 2 CUs |
 
 Ordered by impact: (1) stop the session at the end of every run; (2) use 2 CUs, not the 8-CU
@@ -411,7 +412,7 @@ Full history 2011-01 → 2026-09 ≈ **70 GB** raw; the **critical path** bulk s
 is ≈ **50 GB**; 2023-01 → 2026-07 ≈ 24 GB; fhvhv dominates the full set (~44 GB, ~480 MB/month).
 August is not bulk-ingested (replay slices only). The stored footprint (bronze + silver + gold +
 slices) is larger than the raw files: plan the OneLake limit against **~2× the critical-path set
-(≈100 GB)**, and add the optional 2011–2019 backfill (~20 GB raw) only if it is done (D27).
+(≈100 GB)**. The 2011–2019 backfill (~20 GB raw) is descoped (D39).
 
 **Measured (2026-12-03, `conf/manifest.csv`)**: the 2019-02 → 2026-07 set is 360 files and
 **47.75 GB decimal (44.5 GiB)** raw, of which `fhvhv` is 40.86 GB. All 360 files were present
@@ -622,10 +623,11 @@ now uniform.
 ### D27 — Storage footprint and maintenance `[open]`
 
 The ~50 GB **critical-path** raw set becomes bronze + silver + gold + slice files; plan for ≥ 2×
-(≈100 GB) and check the trial's OneLake limit. The optional 2011–2019 backfill adds ~20 GB raw if
-done. 2,976 cycles create many small Delta files: schedule `OPTIMIZE`/`VACUUM` (e.g. daily) and
-measure. The SQL analytics endpoint used by an external app has metadata-sync latency (unverified):
-measure before promising freshness.
+(≈100 GB) and check the trial's OneLake limit. The 2011–2019 backfill is descoped (D39), so the
+footprint is the critical path plus the replay slices, not the full 70 GB history. 2,976 cycles
+create many small Delta files: schedule `OPTIMIZE`/`VACUUM` (e.g. daily) and measure. The SQL
+analytics endpoint used by an external app has metadata-sync latency (unverified): measure before
+promising freshness.
 
 ### D28 — Staged ingestion and training window `[decided]`
 
@@ -634,9 +636,9 @@ measure before promising freshness.
   bulk-ingested**: it is produced by the 15-minute replay (D9) into `bronze_slice`. Within this
   range every channel has every month
   (yellow, green, fhv and fhvhv are continuous 2019-02 → 2026-07).
-- **Stage 2 (optional)**: backfill 2011-01 → 2019-01 (~20 GB). It only adds *total* history
-  (yellow, plus green from 2014 and fhv from 2015), not four-channel history, so it is not on the
-  critical path.
+- **Stage 2 (descoped, D39)**: the 2011-01 → 2019-01 backfill is not used. It would only add
+  *total* history (yellow, plus green from 2014 and fhv from 2015), not four-channel history, and
+  it is not on the critical path.
 - The training window is a hyperparameter: **W1** from 2019-02, **W2** from 2022-01 (post-COVID),
   **W3** from 2023-01 (~24 GB), evaluated by rolling origin (D21).
 
@@ -652,8 +654,8 @@ The team is one person. Only the critical path is in scope:
 6. Close: export and reproducibility drill.
 
 **Off the critical path**: a separate weekly model (the week is derived by summing days), the
-graph, the ETA model, the external dashboard and the 2011–2019 backfill. A week per phase is
-optimistic; the build must finish by ~2026-12-20 for a full real-time August run.
+graph, the ETA model and the external dashboard. The 2011–2019 backfill is descoped (D39). A week
+per phase is optimistic; the build must finish by ~2026-12-20 for a full real-time August run.
 
 ### D30 — Notebook format and item deployment `[decided]`
 
@@ -898,6 +900,14 @@ issue.
 - **Ruleset.** The `Secret scan` check is not part of the `main: require CI` ruleset yet; a
   maintainer adds it after the first green run.
 
+### D39 - 2011–2019 backfill descoped `[decided]`
+
+The 2011-01 → 2019-01 backfill is **not used** (decided 2026-12-07). It adds only *total* history
+before the four-channel split (green from 2014, fhv from 2015), so it cannot train the phase-1
+channel-hour model, and it would add ~20 GB raw to a trial with a fixed OneLake budget. The
+critical path stays 2019-02 → 2026-07 plus the August replay. Revisit only if a total-only model
+or a longer history becomes a product requirement.
+
 ## 4. Formal definitions
 
 - **Grid**: the gold/data grid is local wall-time hour slots in America/New_York (`h` covers
@@ -935,7 +945,7 @@ issue.
 | 5. Real-time replay | **12-24 → 01-18** | As many August days as fit (26 days = 2,496 cycles); the rest by backtest | Ledger complete; retraining decision recorded |
 | 6. Close | 01-19 → 01-20 | Report, scheduled export, `destroy` + `bootstrap` + `deploy` drill | Reproducibility demonstrated |
 | Buffer | 01-21 → 01-25 | Contingency | — |
-| Optional | parallel | Graph, ETA, external dashboard, 2011–2019 backfill | — |
+| Optional | parallel | Graph, ETA, external dashboard | Backfill descoped (D39) |
 
 A full 31-day real-time run must start by **2026-12-20** (to end on the 2027-01-20 freeze);
 starting on 12-24 covers 26 of the 31 August days in real time and the rest by backtest. The
@@ -994,7 +1004,7 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 
 - [ ] August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, `SMOKE = False`,
       trained 2026-12-07); the replay (D9) must produce the live month first.
-- [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the optional 2011–2019 backfill.
+- [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB); the 2011–2019 backfill is descoped (D39).
 - [ ] Scheduler limits for the replay (verify in Phase 0): minimum interval, overlap behavior,
       identity without an operator, ForEach limits. A notebook can be scheduled directly (the
       hourly `Serve_Forecast` schedule is live); the 15-minute replay cadence (D9) remains open.
