@@ -501,6 +501,23 @@ just status analytics
 just destroy dataplatform ws_dataplatform_dev -- --yes
 ```
 
+## Forecast dashboard (external app)
+
+The reconciled 168-hour path is read from the Fabric SQL analytics endpoint by a Streamlit app
+outside Fabric (D13). It is not part of the ML critical path and is not hosted in Fabric.
+
+```powershell
+uv sync --group app
+$env:FABRIC_SQL_SERVER = "<workspace>.datawarehouse.fabric.microsoft.com"
+$env:FABRIC_SQL_DATABASE = "lh_analytics"
+uv run streamlit run app/streamlit_app.py
+```
+
+`FABRIC_SQL_DRIVER` defaults to `ODBC Driver 18 for SQL Server`. Authentication uses
+`DefaultAzureCredential` and a `https://database.windows.net/.default` token; no secret is committed.
+The app reads `gold_predictions` (reconciled variant) and shows the hourly path with the 85/90 bands.
+If the endpoint or the table is missing, the app reports the error instead of crashing.
+
 ## From zero to gold
 
 The setup steps above end at a deployed workspace with the configs and reference data in place.

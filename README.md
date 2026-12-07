@@ -22,6 +22,9 @@ read-only report (or `just status analytics`), and
 `uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev`
 for a guarded teardown (it prints the plan; add `--yes` to execute).
 
+Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (D13; it reads the
+lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`).
+
 ## Documentation
 
 - [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decision record: target, hierarchy, medallion, ingestion, replay, monitoring, anti-clickops.

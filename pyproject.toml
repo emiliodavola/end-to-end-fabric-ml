@@ -29,6 +29,15 @@ forecast = [
     "scikit-learn==1.9.1",
     "scipy==1.18.1",
 ]
+# Optional external dashboard (D13: outside Fabric, SQL analytics endpoint only).
+app = [
+    "altair>=5.0.0",
+    "azure-identity>=1.17.0",
+    "pandas>=2.2.0",
+    "pyodbc>=5.1.0",
+    "sqlalchemy>=2.0.0",
+    "streamlit>=1.40.0",
+]
 
 [tool.ruff]
 line-length = 100

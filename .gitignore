@@ -122,3 +122,7 @@ desktop.ini
 .vscode/
 !.vscode/settings.json
 !.vscode/extensions.json
+
+# --- Dashboard secrets ------------------------------------------------------
+# The PoC uses environment variables; never commit Streamlit secrets.
+.streamlit/secrets.toml
