@@ -56,7 +56,7 @@ RESULT_DIR: str = "/lakehouse/default/Files/_train_log"
 EXPERIMENT: str = "demand_168h"
 REGISTERED_MODEL: str = "demand_168h"
 MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
-SMOKE: bool = True
+SMOKE: bool = False
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
