@@ -62,7 +62,9 @@
   `gold_predictions` through the `lh_gold` shortcut and is scheduled hourly. The August evaluation
   is pending the replay (D9).
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
-  gold bulk build deliberately stops at 2026-07 (`conf/gold.json`).
+  gold bulk build deliberately stops at 2026-07 (`conf/gold.json`). The ledger, slot planner and
+  status/quarantine rules live in `scripts/replay.py`. If the full 31-day window cannot start by
+  2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
 
 ## Objective
 
@@ -773,7 +775,7 @@ expressed in Git and must be enabled once:
       (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
       `overwriteSchema`/`float64` calibration fix.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
-- [ ] Then monitoring (D10) and the August replay (D9).
+- [ ] Then monitoring (D10), after the replay (D9) and the August evaluation.
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
 - [x] `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` by four-part

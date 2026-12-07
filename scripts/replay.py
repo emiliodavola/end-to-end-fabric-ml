@@ -1,0 +1,329 @@
+"""Replay planner and ledger helpers for the 15-minute August replay.
+
+The replay advances a persisted simulated slot (``slot_k = replay_start + k * 15 min``)
+and never uses the wall clock as the data time. This module owns the pure slot and
+ledger logic; the Fabric notebook persists the rows with an upsert on
+``(slice_id, service)`` and asks these helpers which slice to process next.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+DEFAULT_SLICE_MINUTES: int = 15
+DEFAULT_RETRY_CAP: int = 3
+DEFAULT_LEASE_MINUTES: int = 120
+
+
+class ReplayStatus(StrEnum):
+    """Lifecycle states of one ``(slice_id, service)`` ledger row."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    MISSING = "missing"
+    QUARANTINED = "quarantined"
+
+
+@dataclass(frozen=True)
+class ReplayPlan:
+    """The simulated replay window.
+
+    Attributes:
+        replay_start: First simulated slot start.
+        replay_end: Last simulated slot start, inclusive.
+        services: Channel names in scope.
+        slice_minutes: Slot width in minutes.
+    """
+
+    replay_start: datetime
+    replay_end: datetime
+    services: tuple[str, ...]
+    slice_minutes: int = DEFAULT_SLICE_MINUTES
+
+    def __post_init__(self) -> None:
+        """Validate the window and the slot width."""
+        if self.replay_start.tzinfo is None or self.replay_end.tzinfo is None:
+            raise ValueError("replay_start and replay_end must be timezone-aware")
+        if self.replay_end < self.replay_start:
+            raise ValueError("replay_end must not be before replay_start")
+        if not self.services:
+            raise ValueError("services must not be empty")
+        if self.slice_minutes <= 0:
+            raise ValueError("slice_minutes must be positive")
+        span_minutes: int = int((self.replay_end - self.replay_start).total_seconds() // 60)
+        if span_minutes % self.slice_minutes:
+            raise ValueError("the replay window must be a multiple of slice_minutes")
+
+    def slot_count(self) -> int:
+        """Return the number of slots in the window.
+
+        Returns:
+            The inclusive slot count.
+        """
+        span_minutes: int = int((self.replay_end - self.replay_start).total_seconds() // 60)
+        return span_minutes // self.slice_minutes + 1
+
+    def slot_at(self, index: int) -> datetime:
+        """Return the simulated slot start at ``index``.
+
+        Args:
+            index: Zero-based slot index.
+
+        Returns:
+            The slot start.
+
+        Raises:
+            ValueError: If the index is outside the window.
+        """
+        if index < 0 or index >= self.slot_count():
+            raise ValueError("slot index outside the replay window")
+        return self.replay_start + timedelta(minutes=index * self.slice_minutes)
+
+    def ledger_keys(self) -> list[tuple[datetime, str]]:
+        """Return the ``(slice_id, service)`` keys in processing order.
+
+        Returns:
+            Every service of a slot, then the next slot.
+        """
+        return [
+            (self.slot_at(index), service)
+            for index in range(self.slot_count())
+            for service in self.services
+        ]
+
+
+@dataclass(frozen=True)
+class LedgerRow:
+    """One ``gold_replay_ledger`` row.
+
+    Attributes:
+        slice_id: Simulated slot start (``slot_k``).
+        service: Channel name.
+        slice_start: Simulated slot start; the schema keeps both D20 columns.
+        status: Lifecycle state.
+        attempts: Started attempts so far.
+        started_at: Last start timestamp.
+        ended_at: Last end timestamp.
+        run_id: Last run identifier.
+    """
+
+    slice_id: datetime
+    service: str
+    slice_start: datetime
+    status: ReplayStatus = ReplayStatus.PENDING
+    attempts: int = 0
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    run_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate that the duplicated slot columns agree."""
+        if self.slice_id != self.slice_start:
+            raise ValueError("slice_id and slice_start must be the same simulated slot")
+
+    @property
+    def key(self) -> tuple[datetime, str]:
+        """Return the ledger key ``(slice_id, service)``.
+
+        Returns:
+            The composite key.
+        """
+        return (self.slice_id, self.service)
+
+
+def initial_ledger(plan: ReplayPlan) -> list[LedgerRow]:
+    """Build the pending rows for a plan.
+
+    Args:
+        plan: Replay window.
+
+    Returns:
+        One pending row per ``(slice_id, service)`` key, in processing order.
+    """
+    return [
+        LedgerRow(slice_id=slot, service=service, slice_start=slot)
+        for slot in (plan.slot_at(index) for index in range(plan.slot_count()))
+        for service in plan.services
+    ]
+
+
+def merge_ledger(plan: ReplayPlan, existing: Iterable[LedgerRow]) -> list[LedgerRow]:
+    """Overlay persisted rows on the plan keys.
+
+    Args:
+        plan: Replay window.
+        existing: Persisted ledger rows in any order; unknown keys are ignored.
+
+    Returns:
+        One row per plan key: the persisted row when present, otherwise pending.
+    """
+    by_key: dict[tuple[datetime, str], LedgerRow] = {row.key: row for row in existing}
+    rows: list[LedgerRow] = []
+    for slot, service in plan.ledger_keys():
+        rows.append(
+            by_key.get(
+                (slot, service),
+                LedgerRow(slice_id=slot, service=service, slice_start=slot),
+            )
+        )
+    return rows
+
+
+def next_actionable(
+    rows: Iterable[LedgerRow],
+    *,
+    now: datetime,
+    lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    retry_cap: int = DEFAULT_RETRY_CAP,
+) -> LedgerRow | None:
+    """Return the next row to process, in ledger order.
+
+    A row is actionable when it is pending, missing, failed below the retry cap,
+    or running with an expired lease. Done and quarantined rows are skipped, and a
+    failed row at the cap is skipped so it never blocks the queue forever. A live
+    running row blocks the window so slices are never processed out of order.
+
+    Args:
+        rows: Ledger rows, in processing order.
+        now: Current timestamp, used only for lease expiry.
+        lease_minutes: Lease lifetime in minutes.
+        retry_cap: Attempts after which a failed row is skipped.
+
+    Returns:
+        The row to process, ``None`` when the window is complete, or ``None``
+        while a live run holds the next slot.
+
+    Raises:
+        ValueError: If ``now`` is naive or ``retry_cap`` is below one.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    if retry_cap < 1:
+        raise ValueError("retry_cap must be at least 1")
+    for row in rows:
+        if row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED):
+            continue
+        if row.status is ReplayStatus.FAILED and row.attempts >= retry_cap:
+            continue
+        if row.status is ReplayStatus.RUNNING:
+            if row.started_at is None or now >= row.started_at + timedelta(minutes=lease_minutes):
+                return row
+            return None
+        return row
+    return None
+
+
+def mark_running(row: LedgerRow, *, run_id: str, now: datetime) -> LedgerRow:
+    """Return a copy moved to running, counting the attempt.
+
+    Args:
+        row: Current ledger row.
+        run_id: Unique run identifier.
+        now: Start timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(
+        row,
+        status=ReplayStatus.RUNNING,
+        attempts=row.attempts + 1,
+        started_at=now,
+        ended_at=None,
+        run_id=run_id,
+    )
+
+
+def mark_done(row: LedgerRow, *, now: datetime) -> LedgerRow:
+    """Return a copy marked done.
+
+    Args:
+        row: Current ledger row.
+        now: End timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.DONE, ended_at=now)
+
+
+def mark_failed(row: LedgerRow, *, now: datetime) -> LedgerRow:
+    """Return a copy marked failed.
+
+    Args:
+        row: Current ledger row.
+        now: End timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.FAILED, ended_at=now)
+
+
+def mark_missing(row: LedgerRow) -> LedgerRow:
+    """Return a copy marked missing.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.MISSING)
+
+
+def quarantine(row: LedgerRow) -> LedgerRow:
+    """Return a copy quarantined after the retry cap.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.QUARANTINED)
+
+
+def apply_row(rows: Iterable[LedgerRow], updated: LedgerRow) -> list[LedgerRow]:
+    """Return the ledger with the row of the same key replaced.
+
+    Args:
+        rows: Ledger rows, in processing order.
+        updated: Replacement row.
+
+    Returns:
+        The ledger with the replacement in place.
+    """
+    return [updated if row.key == updated.key else row for row in rows]
+
+
+def summarize(rows: Iterable[LedgerRow]) -> dict[str, int]:
+    """Count rows per status value.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        A mapping of status value to row count, including zero counts.
+    """
+    counts: dict[str, int] = {status.value: 0 for status in ReplayStatus}
+    for row in rows:
+        counts[row.status.value] += 1
+    return counts
+
+
+def window_complete(rows: Iterable[LedgerRow]) -> bool:
+    """Return whether every row is done or quarantined.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        ``True`` when the window has no actionable work left.
+    """
+    return all(row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED) for row in rows)
