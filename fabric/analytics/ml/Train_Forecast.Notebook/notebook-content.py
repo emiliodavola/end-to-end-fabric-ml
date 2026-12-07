@@ -230,9 +230,9 @@ def main() -> dict[str, Any]:
         calibration = build_calibration_frame(
             champion, train_and_val, model_name=champion_name, weeks=8
         )
-        spark.createDataFrame(calibration).write.mode("overwrite").format("delta").saveAsTable(
-            "forecast_calibration"
-        )
+        spark.createDataFrame(calibration).write.mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).format("delta").saveAsTable("forecast_calibration")
         mlflow.log_metric("calibration_rows", float(len(calibration)))
         run_id: str = run.info.run_id
 

@@ -406,8 +406,15 @@ candidate was evaluated but did not beat the tuned winner, so the selected featu
 Load the champion with `models:/demand_168h/Production` (or read `model_uri` from the summary).
 August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
 2026-08-01 03:00, so there is no full 168-hour window until the replay (D9) runs.
-The **full-budget run has not run yet**; set `SMOKE = False`, redeploy the notebook and start the
-job. Evidence: `lh_analytics/Files/_train_log/summary.json`.
+The **full-budget run (2026-12-07)** tuned a whole new champion and registered it as a new
+`Production` version, but the job failed at the final calibration write with
+`[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields 'y_hat' and 'y_hat'`: the winning family's
+`predict` dtype (XGBoost `float32` vs LightGBM/ElasticNet `float64`) no longer matched the existing
+`forecast_calibration` schema, and `mode("overwrite")` does not replace the schema by default. The
+notebook now casts `y`/`y_hat` to `float64` (`build_calibration_frame`) and writes with
+`.option("overwriteSchema", "true")`; redeploy and rerun the full job so `forecast_calibration`
+matches the new champion. Until the rerun, `Production` is the new model while the calibration
+table still belongs to the previous one. Evidence: `lh_analytics/Files/_train_log/summary.json`.
 
 
 
@@ -665,6 +672,11 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - **`forecast_calibration` is a serving dependency.** The training notebook writes the held-out
   8-week calibration frame; `Serve_Forecast` reads it for the reconciled conformal intervals. A
   missing or empty table fails the serving job before writing predictions.
+- **`forecast_calibration` schema drifts across model families.** `predict()` returns `float32`
+  (XGBoost) or `float64` (LightGBM/ElasticNet); `mode("overwrite")` does not replace the Delta
+  schema, so a family change on a full-budget run fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
+  `build_calibration_frame` casts `y`/`y_hat` to `float64` and the notebook writes with
+  `overwriteSchema=true`, keeping the table schema stable across champions.
 - **Negative XGBoost points are clamped at zero.** The schema validator rejects negative counts;
   `reconcile.py` clips points, `base_y_hat` and lower bounds at zero (and keeps the interval
   ordering) before the check.
@@ -728,8 +740,10 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
       hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23)
       — code, smoke training, registry, serving, watermark and shortcut are live (2026-12-06).
-- [ ] Run the **full-budget** training (`SMOKE = False`) and evaluate the champion on August once
-      the replay (D9) has produced the live month.
+- [ ] Re-run the **full-budget** training (`SMOKE = False`) after the calibration-write fix
+      (`overwriteSchema=true` + `float64` cast); the 2026-12-07 attempt selected a new champion but
+      failed at `forecast_calibration`. Evaluate the champion on August once the replay (D9) has
+      produced the live month.
 - [ ] Then monitoring (D10) and the August replay (D9).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
