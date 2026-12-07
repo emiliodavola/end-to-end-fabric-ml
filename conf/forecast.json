@@ -1,0 +1,58 @@
+{
+  "services": [],
+  "freq": "h",
+  "season_length": 24,
+  "d_max_hours": 2,
+  "raw_steps": 171,
+  "product_horizon": 168,
+  "intervals": [85, 90],
+  "cv": {
+    "n_windows": 8,
+    "step_size": 168,
+    "mode": "rolling"
+  },
+  "selection": {
+    "schemes": ["A_full", "B_postcovid"],
+    "primary_metric": "mase",
+    "levels": ["hour", "day", "week"],
+    "reconciliation": ["bottom_up", "mint_ols"]
+  },
+  "splits": {
+    "A_full": {
+      "train_start": "2019-02",
+      "train_end": "2026-05",
+      "val_start": "2026-06",
+      "val_end": "2026-07",
+      "test_start": "2026-08",
+      "test_end": "2026-08"
+    },
+    "B_postcovid": {
+      "train_start": "2022-01",
+      "train_end": "2026-05",
+      "val_start": "2026-06",
+      "val_end": "2026-07",
+      "test_start": "2026-08",
+      "test_end": "2026-08"
+    },
+    "C_recent": {
+      "train_start": "2023-01",
+      "train_end": "2026-05",
+      "val_start": "2026-06",
+      "val_end": "2026-07",
+      "test_start": "2026-08",
+      "test_end": "2026-08"
+    }
+  },
+  "tuning": {
+    "smoke": {
+      "num_samples": 5,
+      "timeout_s": 300,
+      "n_windows": 3
+    },
+    "full": {
+      "num_samples": 40,
+      "timeout_s": 1200,
+      "n_windows": 8
+    }
+  }
+}

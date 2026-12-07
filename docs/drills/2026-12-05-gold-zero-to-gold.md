@@ -1,5 +1,8 @@
 # Zero-to-gold drill — 2026-12-05
 
+> Historical evidence snapshot (2026-12-05). The current state and commands are in
+> [`docs/runbook.md`](../runbook.md).
+>
 > Clean subset drill on an isolated workspace. This is evidence for PR #14; it does not replace
 > the full 360-month clean-workspace drill.
 

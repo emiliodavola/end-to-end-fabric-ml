@@ -31,6 +31,7 @@ Closes #
 - [ ] `README.md` status is current (if the change affects user-visible state).
 - [ ] `docs/architecture-decisions.md` is updated if a decision, target layout, or open item changed.
 - [ ] `docs/fabric-item-deployment.md` is updated if the item format, deployment, or parameters changed.
+- [ ] If the Fabric runtime, capacity, workspace runtime or Environment runtime changed, `docs/fabric-versions.md` and `conf/fabric-versions.json` are regenerated with `uv run python scripts/versions.py`.
 - [ ] No stale "current state" claim remains: the docs match the code and the Fabric workspace.
 
 ## Checks
@@ -38,10 +39,10 @@ Closes #
 - [ ] The pull request has an assignee.
 - [ ] Documentation checked for drift (AGENTS.md rule 12).
 - [ ] Data-plane change: the Fabric validation notebook/job passed (result attached or linked).
-- [ ] `uv sync --frozen`
+- [ ] `uv sync --frozen --group forecast`
 - [ ] `uv run ruff check .`
 - [ ] `uv run ruff format --check .`
-- [ ] `uv run mypy scripts tests`
+- [ ] `uv run mypy scripts src tests`
 - [ ] `uv run pytest`
 - [ ] `uv run pre-commit run --all-files`
 - [ ] No secrets, tokens, or connection strings in the diff.

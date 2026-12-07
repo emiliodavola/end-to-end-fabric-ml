@@ -1,0 +1,75 @@
+"""Tests for the UTC grid and the DST conventions."""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from fabric_forecast.series import build_model_series, filter_for_metrics
+
+
+def frame_from_local_hours(local_hours: list[str], service: str = "yellow") -> pd.DataFrame:
+    """Build a demand frame from naive New York local hour strings."""
+    return pd.DataFrame(
+        {
+            "service": [service] * len(local_hours),
+            "pickup_hour": pd.to_datetime(local_hours),
+            "trips": [1.0] * len(local_hours),
+        }
+    )
+
+
+def test_fall_back_inserts_the_second_0100_hour() -> None:
+    """The merged fall-back bucket is assigned to the first 01:00."""
+    local: list[str] = [f"2026-11-01 {hour:02d}:00" for hour in range(24)]
+    series: pd.DataFrame = build_model_series(frame_from_local_hours(local))
+    assert len(series) == 25
+    assert series["ds"].diff().dropna().eq(pd.Timedelta(hours=1)).all()
+    assert int(series["is_dst_missing"].sum()) == 1
+    assert int(series["is_dst_fold"].sum()) == 1
+    filled: pd.DataFrame = series.loc[series["is_dst_missing"]]
+    assert float(filled["y"].iloc[0]) == 0.0
+    assert int(filled["hour_local"].iloc[0]) == 1
+    assert float(series["y"].sum()) == 24.0
+
+
+def test_spring_forward_has_no_gap_in_utc() -> None:
+    """The skipped local 02:00 is not a UTC gap."""
+    local: list[str] = [
+        *(f"2026-03-08 {hour:02d}:00" for hour in range(2)),
+        *(f"2026-03-08 {hour:02d}:00" for hour in range(3, 24)),
+    ]
+    series: pd.DataFrame = build_model_series(frame_from_local_hours(local))
+    assert len(series) == 23
+    assert not series["is_dst_missing"].any()
+    assert series["ds"].diff().dropna().eq(pd.Timedelta(hours=1)).all()
+
+
+def test_generic_gap_is_filled_and_flagged() -> None:
+    """A missing hour is filled with zero and excluded from metrics."""
+    frame: pd.DataFrame = frame_from_local_hours(["2026-01-01 00:00", "2026-01-01 02:00"])
+    series: pd.DataFrame = build_model_series(frame)
+    assert len(series) == 3
+    assert int(series["is_dst_missing"].sum()) == 1
+    assert float(series.loc[series["is_dst_missing"], "y"].iloc[0]) == 0.0
+    assert len(filter_for_metrics(series)) == 2
+
+
+def test_local_calendar_features_come_from_new_york() -> None:
+    """Weekday and hour are derived from local wall time."""
+    series: pd.DataFrame = build_model_series(
+        frame_from_local_hours(["2026-01-03 23:00", "2026-01-04 00:00"])
+    )
+    assert int(series["hour_local"].iloc[0]) == 23
+    assert int(series["weekday_local"].iloc[0]) == 6
+    assert bool(series["is_weekend"].iloc[0]) is True
+
+
+def test_missing_column_is_rejected() -> None:
+    """A frame without the trip count cannot be normalized."""
+    frame: pd.DataFrame = frame_from_local_hours(["2026-01-01 00:00"]).drop(columns=["trips"])
+    try:
+        build_model_series(frame)
+    except ValueError as exc:
+        assert "trips" in str(exc)
+    else:  # pragma: no cover - defensive
+        raise AssertionError("a missing column must raise")

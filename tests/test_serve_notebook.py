@@ -1,0 +1,34 @@
+"""Structural tests for the serving notebook item."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+ITEM: Path = ROOT / "fabric" / "analytics" / "ml" / "Serve_Forecast.Notebook"
+
+
+def test_serve_notebook_platform() -> None:
+    """The item is a Notebook with a logical id."""
+    platform: dict[str, Any] = json.loads((ITEM / ".platform").read_text(encoding="utf-8"))
+    assert platform["metadata"]["type"] == "Notebook"
+    assert platform["metadata"]["displayName"] == "Serve_Forecast"
+    assert platform["config"]["logicalId"]
+
+
+def test_serve_notebook_wires_the_pipeline() -> None:
+    """The notebook runs the job, the watermark and the predictions table."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "run_hourly_job" in text
+    assert "forecast_watermark" in text
+    assert "forecast_calibration" in text
+    assert "gold_predictions" in text
+
+
+def test_serve_notebook_declares_the_environment_block() -> None:
+    """The metadata carries the Environment attachment placeholders."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert '"environmentId": "00000000-0000-0000-0000-000000000000"' in text
+    assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text

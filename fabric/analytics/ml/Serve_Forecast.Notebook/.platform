@@ -1,0 +1,11 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Notebook",
+        "displayName": "Serve_Forecast"
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "5e2d9b7c-4a1f-4c6e-8b3d-2f9a7c1e5d40"
+    }
+}

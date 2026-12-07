@@ -1,0 +1,43 @@
+"""Tests for the ML registry folder provisioning."""
+
+from __future__ import annotations
+
+import ml_registry
+import pytest
+
+
+def test_registry_settings_reads_the_block() -> None:
+    """The folder, experiment and model come from the [ml] block."""
+    folder, experiment, model = ml_registry.registry_settings(
+        {"folder": "ml/registry", "experiment": "demand_168h", "model": "demand_168h"}
+    )
+    assert folder == "ml/registry"
+    assert experiment == "demand_168h"
+    assert model == "demand_168h"
+
+
+def test_registry_settings_requires_all_values() -> None:
+    """An incomplete [ml] block is an error."""
+    with pytest.raises(SystemExit):
+        ml_registry.registry_settings({"folder": "ml/registry"})
+
+
+def test_resolve_folder_id_walks_nested_folders() -> None:
+    """The nested path resolves through parentFolderId."""
+    folders = [
+        {"id": "ml-id", "displayName": "ml"},
+        {"id": "ops-id", "displayName": "ops"},
+        {"id": "registry-id", "displayName": "registry", "parentFolderId": "ml-id"},
+    ]
+    assert ml_registry.resolve_folder_id(folders, "ml") == "ml-id"
+    assert ml_registry.resolve_folder_id(folders, "ml/registry") == "registry-id"
+    with pytest.raises(SystemExit):
+        ml_registry.resolve_folder_id(folders, "ml/missing")
+
+
+def test_item_action_creates_moves_or_keeps() -> None:
+    """The existing item is moved only when it is outside the target folder."""
+    assert ml_registry.item_action(None, "registry-id") == "create"
+    assert ml_registry.item_action({"folderId": "registry-id"}, "registry-id") == "exists"
+    assert ml_registry.item_action({"folderId": "root"}, "registry-id") == "move"
+    assert ml_registry.item_action({}, "registry-id") == "move"

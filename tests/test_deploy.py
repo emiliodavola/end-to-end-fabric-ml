@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -207,3 +208,94 @@ def test_workspace_options_analytics_requires_parameter_file(
             item_types=["Notebook"],
             fabric_dir=analytics,
         )
+
+
+def test_wheel_distribution_name_normalizes_underscores() -> None:
+    """The wheel prefix maps to a PEP 503 distribution name."""
+    wheel: Path = Path("end_to_end_fabric_ml-0.1.0-py3-none-any.whl")
+    assert deploy.wheel_distribution_name(wheel) == "end-to-end-fabric-ml"
+
+
+def test_build_project_wheel_returns_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``uv build`` is invoked in the repository and the newest wheel is returned."""
+
+    def fake_run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        (tmp_path / "fabric_forecast-0.1.0-py3-none-any.whl").write_bytes(b"new")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr(deploy.subprocess, "run", fake_run)
+
+    wheel: Path = deploy.build_project_wheel(tmp_path)
+    assert wheel.name == "fabric_forecast-0.1.0-py3-none-any.whl"
+
+
+def test_build_project_wheel_fails_without_uv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing uv is an explicit error, not a silent empty Environment."""
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
+    with pytest.raises(SystemExit):
+        deploy.build_project_wheel()
+
+
+def test_stage_environment_wheels_replaces_same_distribution(tmp_path: Path) -> None:
+    """Staging removes old versions of the same distribution and keeps others."""
+    profile: Path = tmp_path / "fabric" / "analytics"
+    libraries: Path = (
+        profile / "ml" / "Forecast_Environment.Environment" / "Libraries" / "CustomLibraries"
+    )
+    libraries.mkdir(parents=True)
+    old: Path = libraries / "end_to_end_fabric_ml-0.1.0-py3-none-any.whl"
+    old.write_bytes(b"old")
+    other: Path = libraries / "other_package-1.0.0-py3-none-any.whl"
+    other.write_bytes(b"other")
+    wheel: Path = tmp_path / "end_to_end_fabric_ml-0.2.0-py3-none-any.whl"
+    wheel.write_bytes(b"new")
+
+    staged: list[Path] = deploy.stage_environment_wheels(profile, wheel)
+
+    assert staged == [libraries / wheel.name]
+    assert not old.exists()
+    assert other.exists()
+    assert (libraries / wheel.name).read_bytes() == b"new"
+
+
+def test_main_stages_the_wheel_for_the_environment_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--types Environment`` builds and stages the wheel before publishing."""
+    captured: dict[str, Any] = {}
+    was_staged: list[Path] = []
+
+    class FakeWorkspace:
+        """Capture the keyword arguments passed to ``FabricWorkspace``."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    fabric_dir: Path = tmp_path / "fabric" / "analytics"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    wheel: Path = tmp_path / "end_to_end_fabric_ml-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_analytics_dev"})
+    monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
+    monkeypatch.setattr(deploy, "publish_all_items", lambda _: None)
+    monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+    monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
+    monkeypatch.setattr(deploy, "build_project_wheel", lambda: wheel)
+
+    def fake_stage(_root: Path, staged_wheel: Path) -> list[Path]:
+        """Record the wheel passed to the staging step."""
+        was_staged.append(staged_wheel)
+        return []
+
+    monkeypatch.setattr(deploy, "stage_environment_wheels", fake_stage)
+
+    assert deploy.main(["--profile", "analytics", "--types", "Environment"]) == 0
+    assert captured["item_type_in_scope"] == ["Environment"]
+    assert was_staged == [wheel]

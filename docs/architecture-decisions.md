@@ -509,6 +509,12 @@ Registry aliases:
 - `champion`: the model that issues the hourly forecast.
 - `champion_prev`: the previous champion, kept for one-step rollback.
 
+**Implementation note (#31)**: the live smoke on 2026-12-06 showed that Fabric's managed MLflow
+returns **404** on the registered-model alias endpoint. The training notebook still attempts
+`set_registered_model_alias`; on failure it assigns the `Production` stage and records the physical
+`model_uri` (`models:/demand_168h/Production`). `@champion` remains the logical contract; the
+serving job resolves the physical URI from the training summary until Fabric exposes aliases.
+
 The registered artifact is the winning `MLForecast` produced by the `AutoMLForecast` tuning; its
 conformal calibration is stored with the model.
 
@@ -548,8 +554,9 @@ retired as a misread of the product cadence.
   (`lag7_baseline`), not the model input.
 - **Origin-relative by construction**: the recursive `MLForecast` uses its own past values up to
   the origin; no target-relative `y[t−k]` is used for `h > 1`.
-- **Inference**: load the champion with `mlforecast.flavor.load_model("models:/…@champion")`,
-  call `update(new observations since the model's train end)`, `predict(171, level=[85, 90])` and
+- **Inference**: load the registered champion (the physical URI recorded by training;
+  `models:/demand_168h/Production` when aliases are unavailable, D22), call
+  `update(new observations since the model's train end)`, `predict(171, level=[85, 90])` and
   keep the last 168 steps (`H+1 … H+168`, #28). The conformal calibration is saved with the model;
   no retraining per hour.
 - **Reconciliation**: `hierarchicalforecast` reconciles cross-sectionally (total ↔ 4 channels)
@@ -557,9 +564,17 @@ retired as a misread of the product cadence.
   `get_cross_temporal_tags`). `BottomUp` is the coherence baseline; `MinTrace(method='ols')` is
   the challenger. Intervals: conformal at 85 % and 90 %, base and reconciled
   (`intervals_method='conformal'`).
+- **Reconciliation implementation note (#30)**: `hierarchicalforecast` 1.5.3 rejects `Y_df` for a
+  `temporal=True` reconciliation, so its conformal sampler cannot be fitted for the temporal step.
+  The library reconciles cross-sectionally with a **held-out calibration window** (actuals plus
+  fitted values), then sums the cross-sectionally reconciled conformal sample paths over exact
+  24 h / 168 h blocks and takes empirical quantiles for the day and week levels. This keeps the
+  intervals conformal and the points coherent; `Bootstrap` remains out of scope.
 - **Serving**: the hourly batch pipeline writes `gold_predictions` to `lh_analytics`; `lh_gold`
   exposes it through a shortcut (no copy, D6). The table is partitioned by local date/hour
   (America/New_York) for consumers; the model axis and `origin` stay UTC to avoid DST gaps. The
+  job is gated by `forecast_watermark` (origin key, lease) and is idempotent by origin; a stale gold
+  table makes the forecast lag (`lag_minutes`/`lag_alert`) instead of blocking on the replay. The
   real-time endpoint is optional and limited to a native point model (LightGBM/XGBoost/sklearn);
   the reconciled 168-hour path with intervals stays batch.
 - **Evaluation**: D21's rolling-origin protocol (weekly origins) remains the selection and
@@ -644,6 +659,12 @@ optimistic; the build must finish by ~2026-12-20 for a full real-time August run
   `$items.Lakehouse.<name>.$id`.
 - The repository keeps `.py`; `.ipynb` is only for items exported through the Get Item Definition
   API. Resources and cell outputs are not deployed.
+- The forecast code is a pure-Python wheel (`src/fabric_forecast`, `py3-none-any`) built by
+  `uv build` and staged by `scripts/deploy.py` into
+  `fabric/analytics/ml/Forecast_Environment.Environment/Libraries/CustomLibraries/`. The wheel is
+  gitignored. The Environment pins Fabric **Runtime 2.0 (Spark 4.1, Python 3.13)** in
+  `Setting/Sparkcompute.yml` and the Nixtla stack in `Libraries/PublicLibraries/environment.yml`.
+  The local `uv` environment remains Python 3.12; it is not the notebook runtime.
 - Full reference: [`fabric-item-deployment.md`](fabric-item-deployment.md).
 
 ### D31 — Schedules `[decided]`
@@ -888,6 +909,10 @@ starting on 12-24 covers 26 of the 31 August days in real time and the rest by b
 replay is unattended: one person starts it and reviews the trace. With a single person, expect the
 early phases to slip; the "replay what fits + backtest the rest" fallback (D9) is the safety valve.
 
+Phase 3 code (Environment, core library, training/registry and serving) was delivered on
+2026-12-06 with the **smoke budget**; the full-budget training run and the August evaluation remain
+open because the replay has not produced the live month yet.
+
 ## 6. Repository layout
 
 ```
@@ -899,38 +924,49 @@ fabric/                 # item definitions in Git format, one profile per worksp
     ops/                # Enable_Bronze_CDF + Validate_Silver + Validate_Gold
     parameter.yml       # generated by bootstrap; gitignored (workspace/lakehouse ids)
   analytics/            # ws_analytics_dev consumer profile
-    ml/                 # lh_analytics (via bootstrap) + Analytics_Smoke notebook
+    ml/                 # lh_analytics + Analytics_Smoke + Train_Forecast + Serve_Forecast
+                        # + Forecast_Environment + ml/registry
     ops/                # Validate_Analytics notebook
     parameter.yml       # generated by bootstrap; gitignored
 conf/dataplatform.toml  # capacity, workspace, folders, medallion lakehouses
-conf/analytics.toml     # capacity, workspace, folders, source_workspace, analytics lakehouse
+conf/analytics.toml     # capacity, workspace, folders, source_workspace, analytics lakehouse, [ml]
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
 conf/ingest.json        # bronze ingester config (services, month range, keep_landing, reset_tables)
 conf/silver.json        # silver builder config (services, month range, target table, reset flag)
 conf/gold.json          # gold builder config (services, month range, horizon, D_max, reset flag)
+conf/forecast.json      # forecast config (splits A/B/C, cv, selection, raw_steps, product_horizon)
+conf/forecast-requirements.{in,lock}  # Nixtla stack pins and the Python 3.13 lock
+conf/fabric-versions.json             # generated Fabric platform version snapshot
 conf/reference/         # committed reference data: tlc_codes.csv, taxi_zone_lookup.csv
-scripts/bootstrap.py    # workspace + lakehouses + schemas (idempotent)
-scripts/deploy.py       # fabric-cicd create-or-update
+scripts/bootstrap.py    # workspace + lakehouses + schemas + ml/registry (idempotent)
+scripts/deploy.py       # fabric-cicd create-or-update + Environment wheel staging
 scripts/gold_helpers.py # pure gold config, month-grid and US-DST helpers
 scripts/manifest.py     # regenerate conf/manifest.csv (one HEAD per file)
+scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
+scripts/schedule_forecast.py  # hourly Serve_Forecast schedule
+scripts/versions.py     # Fabric platform version snapshot
 scripts/ingest.py       # planned: read manifest, land files
 scripts/replay.py       # planned: trigger the Fabric replay pipeline on demand + status
 scripts/status.py       # planned: job status without the portal
 scripts/destroy.py      # planned: explicit and guarded
 justfile                # planned: bootstrap | deploy | ingest | replay | status | drill | destroy
-src/<pkg>/              # planned: only if shared Python code is needed outside the notebooks
-tests/                  # pytest for scripts and pure helpers
+src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
+odd/tasks/              # ODD feature documents
+tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
+docs/fabric-versions.md # generated Fabric platform version snapshot
 ```
 
 ## 7. Open items
 
+- [ ] Full-budget training (`SMOKE = False`, 40 trials/1200 s/8 windows) and the August evaluation;
+      the replay (D9) must produce the live month first.
 - [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the optional 2011–2019 backfill.
-- [ ] Scheduler limits (verify in Phase 0): minimum interval, overlap behavior, identity without an
-      operator, ForEach limits, whether a notebook can be scheduled directly. Primary plan: 15 min
-      (D9); fallback: adaptive cadence (D31).
+- [ ] Scheduler limits for the replay (verify in Phase 0): minimum interval, overlap behavior,
+      identity without an operator, ForEach limits. A notebook can be scheduled directly (the
+      hourly `Serve_Forecast` schedule is live); the 15-minute replay cadence (D9) remains open.
 - [ ] Whether the trial supports Reflex (event triggers) and capacity suspend.
-- [ ] Exact gold feature list (D21 defines the protocol; the list is still open).
-- [ ] Re-measure the counting funnel without the zone filter (§2.5).
+- [ ] Gold feature expansion (D36): the phase-1 list is decided; holiday/UNGA-week features need a
+      committed reference calendar.
 - [ ] Visualization: notebooks only, or an external Streamlit/marimo/Shiny app.
 - [ ] Whether the zone flow graph ships as a gold artifact.
 

@@ -8,7 +8,7 @@ only one-time portal step.
 ## Quickstart
 
 ```powershell
-uv sync --frozen
+uv sync --frozen --group forecast
 uv run pre-commit install
 uv run fab auth login
 uv run fab ls
@@ -23,6 +23,7 @@ For the full bootstrap → deploy → bronze → silver → gold sequence, see
 - [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md) — measured dataset evidence: schemas, data quality, baselines, zone flow graph.
 - [`docs/runbook.md`](docs/runbook.md) — current state, verified commands, gotchas, next steps.
 - [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) — Fabric item format, publishing and parameterization.
+- [`docs/fabric-versions.md`](docs/fabric-versions.md) — generated snapshot of the Fabric platform versions in use.
 - [`AGENTS.md`](AGENTS.md) — conventions and hard rules for AI coding agents.
 
 ## Status
@@ -47,13 +48,24 @@ The analytics consumer workspace `ws_analytics_dev` is also provisioned: `ml/lh_
 `ws_dataplatform_dev/lh_gold` by four-part reference without copying data, and `Analytics_Smoke` +
 `Validate_Analytics` passed (4 services, 1,830,528 features, 262,816 hourly rows). Evidence:
 [`docs/drills/2026-12-05-analytics-consumer.md`](docs/drills/2026-12-05-analytics-consumer.md).
+Forecast packaging and the training smoke are in place: `src/fabric_forecast` builds a pure-Python
+wheel, `Forecast_Environment` pins the Nixtla stack on Fabric Runtime 2.0 (Python 3.13), and the
+2026-12-06 smoke/calibration runs registered a `B_postcovid`/`xgb` champion (version 4; MASE
+0.4527, WAPE 0.1404/0.0886/0.0828 hour/day/week). The **full-budget training run is pending**.
+Fabric's managed MLflow does not expose model aliases, so the notebook falls back to the
+`Production` stage; August is pending the replay. Hourly serving is implemented and validated:
+880 rows (840 hour + 35 day + 5 week), `forecast_watermark` issued, idempotent rerun skipped,
+`lh_gold` OneLake shortcut and an hourly `Eastern Standard Time` schedule. The current Fabric
+platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-versions.json) and
+[`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
+`uv run python scripts/versions.py`.
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, history from
 2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: the hourly 168-hour forecast (#27): `AutoMLForecast` tuning, the `MLForecast` registry,
-hierarchical reconciliation and conformal 85/90 intervals; `gold_features` and `lag7_baseline`
-are the evaluation contract. Then monitoring and the August replay. The Phase 0 checks (OneLake
-storage limit and 15-minute scheduler cadence) run in parallel and gate the replay.
+Next: run the full-budget training (`SMOKE = False`) and evaluate the champion on August once the
+replay (D9) produces the live month. Monitoring/retraining (D10), the replay itself, and the
+remaining Phase 0 checks (OneLake storage limit and 15-minute scheduler cadence) are the open
+follow-ups. PR #34 carries this feature branch.

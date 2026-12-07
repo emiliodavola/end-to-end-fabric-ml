@@ -1,0 +1,21 @@
+# Direct dependencies of the Fabric forecast Environment (Runtime 2.0, Python 3.13).
+# The exact versions are pinned in
+# fabric/analytics/ml/Forecast_Environment.Environment/Libraries/PublicLibraries/environment.yml.
+# Regenerate the full export with:
+#   uv pip compile conf/forecast-requirements.in \
+#     --python-version 3.13 --python-platform x86_64-manylinux_2_28 \
+#     --no-header --no-annotate -o conf/forecast-requirements.lock
+mlforecast
+hierarchicalforecast
+lightgbm
+xgboost
+catboost
+scikit-learn
+utilsforecast
+coreforecast
+pandas
+numpy
+scipy
+optuna
+cloudpickle
+joblib
