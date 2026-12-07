@@ -21,7 +21,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 
 | ID | Spec | Route | Status | Commit / evidence |
 | --- | --- | --- | --- | --- |
-| T1 | S1, S2, S7, S12 | inline | done | `scripts/replay.py`, `tests/test_replay.py`; RED `ModuleNotFoundError`, GREEN 13 passed |
+| T1 | S1, S2, S7, S12 | inline | done | `31cb58c`; `scripts/replay.py`, `tests/test_replay.py`; RED `ModuleNotFoundError`, GREEN 13 passed |
 | T2 | S8, S10 | inline | pending | slice write into hourly gold |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
 | T4 | S3 | inline | pending | 2026-07 equivalence |
@@ -38,4 +38,4 @@ L2 (2026-12-07): Decisions: #25 closed, D13 stands; #27 keeps #36 as its only op
 
 L3 (2026-12-07): T1 started. Design: pure slot and ledger helpers live in `scripts/replay.py` (same pattern as `gold_helpers.py`); the Fabric notebook mirrors them or imports them through an Environment, decided in T2.
 
-L4 (2026-12-07): T1 delivered. `ReplayPlan`, `LedgerRow`, `ReplayStatus`, `initial_ledger`, `merge_ledger`, `next_actionable`, the `mark_*` transitions, `apply_row`, `summarize` and `window_complete`. 13 tests; `ruff check`, `ruff format --check`, `mypy scripts src tests` and the full `pytest` (181 passed) are green. D9 and D20 updated with the fallback, the ledger key, the status enum and the retry/quarantine rule.
+L4 (2026-12-07): T1 delivered in `31cb58c`. `ReplayPlan`, `LedgerRow`, `ReplayStatus`, `initial_ledger`, `merge_ledger`, `next_actionable`, the `mark_*` transitions, `apply_row`, `summarize` and `window_complete`. 13 tests; `ruff check`, `ruff format --check`, `mypy scripts src tests` and the full `pytest` (181 passed) are green. D9 and D20 updated with the fallback, the ledger key, the status enum and the retry/quarantine rule.
