@@ -99,6 +99,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 | 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
+| 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 
 ## Environment layout (current)
 
@@ -161,6 +162,9 @@ scripts/
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
   replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; mirrored by the notebook)
+  fabric_cli.py     # shared fab wrapper (JSON envelope, existence, listing)
+  status.py         # read-only workspace/items/runs/serving summary
+  destroy.py        # guarded workspace teardown (exact name + --yes)
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
   schedule_forecast.py  # hourly Serve_Forecast schedule
   versions.py       # Fabric platform version snapshot
@@ -459,6 +463,40 @@ shortcut once (idempotent with `-f`):
 
 ```powershell
 uv run fab mklink "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo/gold_predictions.Shortcut" --type oneLake --target "../../../../../ws_analytics_dev.Workspace/ml.Folder/lh_analytics.Lakehouse/Tables/dbo/gold_predictions" -f --json
+```
+
+## Status, destroy and the justfile
+
+Read-only status (human-readable by default; `--json` for machines):
+
+```powershell
+uv run python scripts/status.py --profile dataplatform
+uv run python scripts/status.py --profile analytics --json
+```
+
+`status` lists the workspace items, the scheduled serving runs and the last serving summary
+(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a missing summary is
+reported as unknown.
+
+Teardown is separate from deploy and never runs implicitly. It requires the exact workspace name and
+`--yes`; without `--yes` it prints the plan and exits 2. An absent workspace is a no-op. Destroy the
+analytics consumer before the dataplatform workspace because it reads `lh_gold`:
+
+```powershell
+uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev
+uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev --yes
+uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev --yes
+```
+
+`--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A workspace not in the
+profile TOML (for example the drill workspace) needs `--allow-unlisted`.
+
+`just` wraps the implemented commands; `ingest`, `replay` and `drill` wait for their scripts:
+
+```powershell
+just --list
+just status analytics
+just destroy dataplatform ws_dataplatform_dev -- --yes
 ```
 
 ## From zero to gold
