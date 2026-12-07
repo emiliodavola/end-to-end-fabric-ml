@@ -25,6 +25,7 @@ For the full bootstrap → deploy → bronze → silver → gold sequence, see
 - [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) — Fabric item format, publishing and parameterization.
 - [`docs/fabric-versions.md`](docs/fabric-versions.md) — generated snapshot of the Fabric platform versions in use.
 - [`AGENTS.md`](AGENTS.md) — conventions and hard rules for AI coding agents.
+- [`SECURITY.md`](SECURITY.md) — how to report a vulnerability privately.
 
 ## Status
 
@@ -70,3 +71,13 @@ and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-datas
 Next: evaluate the full-budget champion on August once the replay (D9) produces the live month.
 Monitoring/retraining (D10), the replay itself, and the remaining Phase 0 checks (OneLake storage
 limit and 15-minute scheduler cadence) are the open follow-ups.
+
+## Security
+
+Report a vulnerability privately as described in [`SECURITY.md`](SECURITY.md). The repository runs
+gitleaks secret scanning (pre-commit and CI), `pip-audit` dependency auditing in CI, and Dependabot
+updates for `uv` and GitHub Actions; see [`docs/runbook.md`](docs/runbook.md#quality-tooling).
+
+## License
+
+[MIT](LICENSE).

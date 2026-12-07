@@ -44,7 +44,8 @@ Closes #
 - [ ] `uv run ruff format --check .`
 - [ ] `uv run mypy scripts src tests`
 - [ ] `uv run pytest`
-- [ ] `uv run pre-commit run --all-files`
+- [ ] `uv run pip-audit`
+- [ ] `uv run pre-commit run --all-files` (includes gitleaks)
 - [ ] No secrets, tokens, or connection strings in the diff.
 - [ ] Commits are on a feature branch (never `main`) and are reviewable work units.
 - [ ] Docs and tests updated alongside the behavior.

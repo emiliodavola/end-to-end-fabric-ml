@@ -853,10 +853,11 @@ through `.github/workflows/ci.yml`. The workflow uses the committed `uv.lock` an
 offline. It is a validation gate only: it never deploys items, runs notebooks, touches a lakehouse,
 or calls `bootstrap.py` / `deploy.py`.
 
-Security posture: `permissions: contents: read`, no `pull_request_target`, and both third-party
-actions pinned to full commit SHAs (`actions/checkout` v7.0.1, `astral-sh/setup-uv` v10.4.2). The job
-runs on `ubuntu-latest`; the suite is OS-independent, and the Windows Azure CLI path in
-`scripts/deploy.py` is only a hint that the tests monkeypatch.
+Security posture: `permissions: contents: read`, no `pull_request_target`, and the third-party
+actions pinned to full commit SHAs (`actions/checkout` v7.0.1, `astral-sh/setup-uv` v10.4.2,
+`gitleaks/gitleaks-action` v3.0.0). A separate `Secret scan` job scans the full history, and the
+`checks` job runs `pip-audit` (D38). The job runs on `ubuntu-latest`; the suite is OS-independent,
+and the Windows Azure CLI path in `scripts/deploy.py` is only a hint that the tests monkeypatch.
 
 A repository ruleset (`main: require CI`, id 28824092) makes the `Lint, type-check and test` check
 required on `main`. It has no bypass actors and requires no pull-request approvals, so a single
@@ -864,6 +865,28 @@ maintainer can still merge after CI passes; force-push and deletion rules are no
 
 CD is deliberately separate: Fabric authentication, `parameter.yml` generation in the runner, and
 `fabric-cicd` publication remain out of scope until their own decision and issue.
+
+### D38 - Public release security posture `[decided]`
+
+The repository is public under the MIT license (`LICENSE`). Vulnerability reports use the private
+GitHub advisory flow in `SECURITY.md`; an unpatched vulnerability must not be described in a public
+issue.
+
+- **No secrets in Git.** `.env` and the generated `fabric/<profile>/parameter.yml` stay gitignored.
+  Authentication uses the `fab`/Azure CLI session, `DefaultAzureCredential`, or `AZURE_*`
+  environment variables; none of them is committed.
+- **Secret scanning.** gitleaks runs in pre-commit over staged changes and in CI over the full
+  history (`gitleaks-action`, pinned by commit SHA). A finding fails the check.
+- **The committed Fabric identifiers are not credentials.** The tenant, capacity, workspace and
+  lakehouse ids belong to a Fabric trial that expires and is deprovisioned automatically; keeping
+  them makes the runbook and item definitions reproducible.
+- **Dependency auditing.** `pip-audit` runs in CI over the `uv` environment and the Fabric runtime
+  lock (`conf/forecast-requirements.lock`); Dependabot opens **monthly** `uv` and `github-actions`
+  updates (`.github/dependabot.yml`).
+- **GitHub-native controls** (secret scanning, push protection, Dependabot alerts and security
+  updates) are repository settings enabled manually in the GitHub UI; they are not expressed in Git.
+- **Ruleset.** The `Secret scan` check is not part of the `main: require CI` ruleset yet; a
+  maintainer adds it after the first green run.
 
 ## 4. Formal definitions
 
