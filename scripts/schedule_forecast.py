@@ -6,9 +6,9 @@ The schedule runs ``Serve_Forecast`` every hour in New York local time
     uv run python scripts/schedule_forecast.py --dry-run
     uv run python scripts/schedule_forecast.py
 
-The start defaults to today at 00:00 UTC and the end to 2027-01-25, before the
-trial freeze (D26). ``fab job run-rm`` / ``run-update`` manage an existing
-schedule when the configuration changes.
+The start defaults to today at 00:00 UTC and the end to 2027-01-19 23:00, the
+last hour before the D26 freeze on 2027-01-20. ``fab job run-rm`` /
+``run-update`` manage an existing schedule when the configuration changes.
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "analytics"
 DEFAULT_START: str = datetime.now(UTC).strftime("%Y-%m-%dT00:00:00")
-DEFAULT_END: str = "2027-01-25T00:00:00"
+FREEZE_AT: str = "2027-01-20T00:00:00"
+DEFAULT_END: str = "2027-01-19T23:00:00"
 DEFAULT_INTERVAL: int = 60
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
 ITEM_PATH: str = "ml.Folder/Serve_Forecast.Notebook"

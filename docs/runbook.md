@@ -447,7 +447,8 @@ The live validation on 2026-12-06:
   `lh_gold.dbo.gold_predictions`; no copy.
 - Negative XGBoost points and lower bounds are clamped at zero before the schema check.
 
-Create the schedule (hourly, `Eastern Standard Time`, end before the trial freeze):
+Create the schedule (hourly, `Eastern Standard Time`, ending 2027-01-19 23:00, the last hour
+before the D26 freeze on 2027-01-20):
 
 ```powershell
 uv run python scripts/schedule_forecast.py --dry-run
