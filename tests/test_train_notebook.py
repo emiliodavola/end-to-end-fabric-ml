@@ -32,3 +32,10 @@ def test_train_notebook_declares_the_environment_block() -> None:
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert '"environmentId": "00000000-0000-0000-0000-000000000000"' in text
     assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text
+
+
+def test_train_notebook_overwrites_the_calibration_schema() -> None:
+    """The calibration write forces a schema overwrite for a stable table."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert '"forecast_calibration"' in text
+    assert "overwriteSchema" in text

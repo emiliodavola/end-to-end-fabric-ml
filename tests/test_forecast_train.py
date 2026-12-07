@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -86,6 +87,37 @@ class FakeWindowForecast:
             window["family"] = window["y"] * 0.9 + 1.0
             rows.append(window[["unique_id", "ds", "y", "family"]])
         return pd.concat(rows, ignore_index=True)
+
+
+class Float32Forecast:
+    """A fake forecast that emits float32 predictions, like XGBoost."""
+
+    def __init__(self) -> None:
+        """Start the fake model with one fitted model name."""
+        self.models_ = {"family": object()}
+        self.last = pd.Timestamp("2026-01-01")
+
+    def fit(self, frame: pd.DataFrame) -> Float32Forecast:
+        """Record the end of the fitted frame and return the model."""
+        self.last = pd.Timestamp(frame["ds"].max())
+        return self
+
+    def predict(self, h: int) -> pd.DataFrame:
+        """Predict ``h`` float32 rows per channel after the last observation."""
+        start: pd.Timestamp = self.last + pd.Timedelta(hours=1)
+        rows: list[dict[str, Any]] = []
+        for index, service in enumerate(SERVICES):
+            for step in range(h):
+                rows.append(
+                    {
+                        "unique_id": service,
+                        "ds": start + pd.Timedelta(hours=step),
+                        "family": np.float32(10 + (index + 1) * step),
+                    }
+                )
+        frame = pd.DataFrame(rows)
+        frame["family"] = frame["family"].astype("float32")
+        return frame
 
 
 def test_window_frame_uses_inclusive_months() -> None:
@@ -203,3 +235,11 @@ def test_build_calibration_frame_is_held_out() -> None:
     calibration = build_calibration_frame(model, frame, model_name="m", weeks=1)
     assert set(calibration.columns) == {"unique_id", "ds", "y", "y_hat"}
     assert len(calibration) == 4 * 168
+
+
+def test_build_calibration_frame_uses_stable_float64() -> None:
+    """The calibration frame is float64 even when the model predicts float32."""
+    frame = channel_frame("2026-01-01", 2000)
+    calibration = build_calibration_frame(Float32Forecast(), frame, model_name="family", weeks=1)
+    assert calibration["y_hat"].dtype == "float64"
+    assert calibration["y"].dtype == "float64"

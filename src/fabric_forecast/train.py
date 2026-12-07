@@ -268,7 +268,9 @@ def build_calibration_frame(
         weeks: Held-out calibration length in weeks.
 
     Returns:
-        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows.
+        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows; ``y`` and ``y_hat``
+        are cast to ``float64`` so the Delta table keeps a stable schema across
+        model families.
 
     Raises:
         ValueError: If the calibration split leaves no rows or the model column
@@ -297,7 +299,10 @@ def build_calibration_frame(
             how="inner",
         )
     )
-    return merged[["unique_id", "ds", "y", "y_hat"]]
+    calibration: pd.DataFrame = merged[["unique_id", "ds", "y", "y_hat"]].copy()
+    calibration["y"] = calibration["y"].astype("float64")
+    calibration["y_hat"] = calibration["y_hat"].astype("float64")
+    return calibration
 
 
 def weekly_lag_present(selected: Mapping[str, Mapping[str, Any]]) -> bool:

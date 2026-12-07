@@ -60,7 +60,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 |----|-------|-------|--------|--------|
 | T1 | #29 | inline | done (Environment published 2026-12-06) | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
-| T3 | #31 | inline (notebook) | done (smoke passed 2026-12-06; alias fallback; August pending) | 1397188, 88b87cc, 7ad4c4a |
+| T3 | #31 | inline (notebook) | done (smoke 2026-12-06; full-budget champion 2026-12-07: `B_postcovid`/`lgb` v6; August pending) | 1397188, 88b87cc, 7ad4c4a, 86d64e0 |
 | T4 | #32 | inline (live) | done | 7bd54e2, 8213c1f |
 
 ## Log
@@ -107,3 +107,21 @@ readable as `lh_gold.dbo.gold_predictions`; the hourly schedule
 points and lower bounds are clamped at zero. `docs/fabric-versions.md` /
 `conf/fabric-versions.json` snapshot the Fabric platform (Runtime 2.0: Spark 4.1, Python 3.13, Java
 21, Scala 2.13.16, Delta 4.2).
+
+L6 (2026-12-07): the full-budget training (`SMOKE=False`) failed on `ws_analytics_dev` after ~1h55m
+with the generic `System_Cancelled_Session_Statements_Failed`; `summary.json` held the real error:
+`[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields 'y_hat' and 'y_hat'`. The full-budget champion
+changed family, so `predict()` returned a different `y_hat` dtype (float32 XGBoost vs float64
+LightGBM/ElasticNet); `mode("overwrite")` does not replace the Delta schema by default, so the write
+to `forecast_calibration` tried to merge incompatible types. The model had already been registered
+and moved to `Production` before the write, so the registry and the old calibration table diverged.
+Fix on branch `fix/forecast-calibration-schema`: `build_calibration_frame` casts `y`/`y_hat` to
+`float64` and the notebook writes with `.option("overwriteSchema", "true")`; tests cover both. Rerun
+the full job after redeploy to rewrite `forecast_calibration` for the new champion.
+
+L7 (2026-12-07): the calibration fix (L6) was deployed (Environment wheel + notebook) and the
+full-budget job reran to completion: `status=ok`, champion `B_postcovid`/`lgb` version 6
+(`mase_mean=0.2268`, `rolling_mase=0.1436`, WAPE hour/day/week `0.0913/0.0740/0.0733`),
+`load_check_rows=684`, `calibration_rows=5,376`. `Production` and `forecast_calibration` now belong
+to the same champion; the xgb→lgb family change is what triggered the original dtype mismatch.
+August remains pending the replay (D9). PR #45 carries the code and docs fix.

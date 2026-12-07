@@ -275,9 +275,9 @@ get subtly wrong. Let Fabric produce the first copy.
 - The generated `parameter.yml` has a gold rule mapping `Build_Gold` / `Validate_Gold` to the
   `lh_gold` id, and the workspace-name rule includes both gold notebooks (their code references
   `ws_dataplatform_dev.lh_silver.dbo.silver_trips`).
-- Next: the analytics consumer, the forecast training/registry and the hourly serving are in place
-  (2026-12-06). Monitoring (D10) and the August replay (D9) follow; the full-budget training run is
-  pending. Fabric platform versions are snapshotted in `docs/fabric-versions.md`.
+- Next: the analytics consumer, the forecast training/registry (smoke and full-budget champion
+  `B_postcovid`/`lgb` v6, 2026-12-07) and the hourly serving are in place. Monitoring (D10) and the
+  August replay (D9) follow. Fabric platform versions are snapshotted in `docs/fabric-versions.md`.
 
 ## 9. Troubleshooting: `PyToIPynbFailure` on deploy
 
