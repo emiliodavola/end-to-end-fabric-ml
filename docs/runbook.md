@@ -832,8 +832,8 @@ expressed in Git and must be enabled once:
 - Scheduler overlap behavior (the scheduler supports 1–720 min; there is no automatic
   serialization) and schedule expiry after 90 days without a login; Reflex event triggers; capacity
   suspend on `FTL`.
-- Visualization: notebooks only, or an external Python/R app.
-- Whether the zone flow graph ships as a gold artifact.
+- Visualization: external app over the SQL analytics endpoint (decided 2026-12-07; `app/`).
+- Zone flow graph: deferred (2026-12-07); it stays an exploration notebook.
 
 Resolved decisions are recorded in [`architecture-decisions.md`](architecture-decisions.md).
 
