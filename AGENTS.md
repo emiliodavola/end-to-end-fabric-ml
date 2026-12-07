@@ -102,13 +102,14 @@ conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, s
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
                # reference/
 scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions,
-               # replay (ledger + slot planner)
-               # planned: ingest, status, destroy
+               # replay (ledger + slot planner), fabric_cli, status, destroy
+               # planned: ingest
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
-justfile       # planned: bootstrap | deploy | ingest | replay | status | drill | destroy
+justfile       # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
+               # pending: ingest | replay | drill
 ```
 
 There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
@@ -139,15 +140,19 @@ uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run python scripts/ml_registry.py            # idempotent ml/registry check
 uv run python scripts/versions.py               # Fabric platform version manifest
 uv run python scripts/schedule_forecast.py      # hourly Serve_Forecast schedule
+uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
+uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook" --json
 ```
 
-Planned wrappers (not implemented yet):
+`just` wrappers (install `just` first):
 
 ```bash
-just bootstrap|deploy|ingest|replay|status|drill|destroy
+just bootstrap|deploy|status|status-all|destroy|versions|test|lint
 ```
+
+`ingest`, `replay` and `drill` wait for their scripts.
 
 ## Security
 

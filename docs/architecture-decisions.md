@@ -614,6 +614,9 @@ now uniform.
   workspace (if the tenant allows a second one) and record whether the system rebuilds from the
   repo. `destroy` is destructive and therefore **manual and guarded** (`just drill`), not
   scheduled.
+- **Implemented**: `scripts/destroy.py` requires the exact workspace name and `--yes`; without
+  `--yes` it prints the plan and changes nothing. An absent workspace is a no-op. Destroy the
+  analytics consumer before the dataplatform workspace because it reads `lh_gold`.
 - After expiry, items and data may become unavailable; do not assume they survive.
 
 ### D27 — Storage footprint and maintenance `[open]`

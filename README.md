@@ -17,6 +17,11 @@ uv run fab ls
 For the full bootstrap → deploy → bronze → silver → gold sequence, see
 [`from zero to gold`](docs/runbook.md#from-zero-to-gold).
 
+Operate without the portal: `uv run python scripts/status.py --profile analytics` for a
+read-only report (or `just status analytics`), and
+`uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev`
+for a guarded teardown (it prints the plan; add `--yes` to execute).
+
 ## Documentation
 
 - [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decision record: target, hierarchy, medallion, ingestion, replay, monitoring, anti-clickops.
