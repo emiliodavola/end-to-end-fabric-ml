@@ -910,8 +910,9 @@ replay is unattended: one person starts it and reviews the trace. With a single 
 early phases to slip; the "replay what fits + backtest the rest" fallback (D9) is the safety valve.
 
 Phase 3 code (Environment, core library, training/registry and serving) was delivered on
-2026-12-06 with the **smoke budget**; the full-budget training run and the August evaluation remain
-open because the replay has not produced the live month yet.
+2026-12-06 with the **smoke budget**, and the **full-budget** champion (`B_postcovid`/`lgb`,
+version 6) trained on 2026-12-07; the August evaluation remains open because the replay has not
+produced the live month yet.
 
 ## 6. Repository layout
 
@@ -958,8 +959,8 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 
 ## 7. Open items
 
-- [ ] Full-budget training (`SMOKE = False`, 40 trials/1200 s/8 windows) and the August evaluation;
-      the replay (D9) must produce the live month first.
+- [ ] August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, `SMOKE = False`,
+      trained 2026-12-07); the replay (D9) must produce the live month first.
 - [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the optional 2011–2019 backfill.
 - [ ] Scheduler limits for the replay (verify in Phase 0): minimum interval, overlap behavior,
       identity without an operator, ForEach limits. A notebook can be scheduled directly (the

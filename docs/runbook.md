@@ -56,10 +56,11 @@
   262,816 hourly rows, totals match). No gold data is copied.
 - **Forecast (analytics workspace)**: `Forecast_Environment` published on Runtime 2.0;
   `Train_Forecast` smoke/calibration registered `B_postcovid`/`xgb` (version 4) and
-  `forecast_calibration` (5,376 rows); `Serve_Forecast` issued 880 rows for origin
-  `2026-08-01 06:00`, wrote `forecast_watermark`, exposed `gold_predictions` through the `lh_gold`
-  shortcut and is scheduled hourly. The full-budget training run and the August evaluation are
-  pending the replay (D9).
+  `forecast_calibration` (5,376 rows); the full-budget run (2026-12-07) registered
+  `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); `Serve_Forecast`
+  issued 880 rows for origin `2026-08-01 06:00`, wrote `forecast_watermark`, exposed
+  `gold_predictions` through the `lh_gold` shortcut and is scheduled hourly. The August evaluation
+  is pending the replay (D9).
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
   gold bulk build deliberately stops at 2026-07 (`conf/gold.json`).
 
@@ -92,8 +93,9 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-05 | Analytics consumer workspace `ws_analytics_dev` (D33) | Separate workspace + `ml/lh_analytics`; reads `lh_gold` by four-part reference without copying data; `Analytics_Smoke` and `Validate_Analytics` passed. |
 | 2026-12-05 | Hourly 168-hour forecast (#27, revised D23) | `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; `gold_predictions` in `lh_analytics`, exposed in `lh_gold` via a shortcut. |
 | 2026-12-06 | Forecast Environment published on Runtime 2.0 | `Forecast_Environment` pins the Nixtla stack and the `fabric_forecast` wheel; the live publish takes ~7–9 minutes. |
-| 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4), wrote `forecast_calibration`; the full-budget run is pending. |
+| 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4) and wrote `forecast_calibration`; the full-budget run followed on 2026-12-07. |
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
+| 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 
 ## Environment layout (current)
 
@@ -406,15 +408,18 @@ candidate was evaluated but did not beat the tuned winner, so the selected featu
 Load the champion with `models:/demand_168h/Production` (or read `model_uri` from the summary).
 August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
 2026-08-01 03:00, so there is no full 168-hour window until the replay (D9) runs.
-The **full-budget run (2026-12-07)** tuned a whole new champion and registered it as a new
-`Production` version, but the job failed at the final calibration write with
-`[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields 'y_hat' and 'y_hat'`: the winning family's
-`predict` dtype (XGBoost `float32` vs LightGBM/ElasticNet `float64`) no longer matched the existing
-`forecast_calibration` schema, and `mode("overwrite")` does not replace the schema by default. The
-notebook now casts `y`/`y_hat` to `float64` (`build_calibration_frame`) and writes with
-`.option("overwriteSchema", "true")`; redeploy and rerun the full job so `forecast_calibration`
-matches the new champion. Until the rerun, `Production` is the new model while the calibration
-table still belongs to the previous one. Evidence: `lh_analytics/Files/_train_log/summary.json`.
+
+**Full-budget run (2026-12-07)**: the first attempt tuned a new champion (`B_postcovid`/`lgb`) but
+failed at the final calibration write with `[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields
+'y_hat' and 'y_hat'` — the winning family's `predict` dtype (XGBoost `float32` vs
+LightGBM/ElasticNet `float64`) no longer matched the existing `forecast_calibration` schema, and
+`mode("overwrite")` does not replace the schema by default. `build_calibration_frame` now casts
+`y`/`y_hat` to `float64` and the notebook writes with `.option("overwriteSchema", "true")`. The
+rerun after redeploying the Environment and the notebook completed: `status=ok`, champion
+`B_postcovid`/`lgb` (version 6), `mase_mean=0.2268`, `rolling_mase=0.1436`, WAPE hour/day/week
+`0.0913/0.0740/0.0733`, `load_check_rows=684`, `calibration_rows=5,376`; `Production` and the
+calibration table now belong to the same champion. Evidence:
+`lh_analytics/Files/_train_log/summary.json`.
 
 
 
@@ -674,7 +679,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
   missing or empty table fails the serving job before writing predictions.
 - **`forecast_calibration` schema drifts across model families.** `predict()` returns `float32`
   (XGBoost) or `float64` (LightGBM/ElasticNet); `mode("overwrite")` does not replace the Delta
-  schema, so a family change on a full-budget run fails with `DELTA_FAILED_TO_MERGE_FIELDS`.
+  schema, so a family change on a full-budget run failed with `DELTA_FAILED_TO_MERGE_FIELDS`.
   `build_calibration_frame` casts `y`/`y_hat` to `float64` and the notebook writes with
   `overwriteSchema=true`, keeping the table schema stable across champions.
 - **Negative XGBoost points are clamped at zero.** The schema validator rejects negative counts;
@@ -714,6 +719,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Ruleset `main: require CI` active: the `Lint, type-check and test` check is required on `main` (2026-12-05)
 - [x] `Forecast_Environment` published on Runtime 2.0 with the `fabric_forecast` wheel (2026-12-06)
 - [x] `Train_Forecast` smoke/calibration: `B_postcovid`/`xgb` v4, `forecast_calibration` 5,376 rows; experiment/model in `ml/registry` (2026-12-06)
+- [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
 - [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
 
@@ -740,10 +746,10 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
       hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23)
       — code, smoke training, registry, serving, watermark and shortcut are live (2026-12-06).
-- [ ] Re-run the **full-budget** training (`SMOKE = False`) after the calibration-write fix
-      (`overwriteSchema=true` + `float64` cast); the 2026-12-07 attempt selected a new champion but
-      failed at `forecast_calibration`. Evaluate the champion on August once the replay (D9) has
-      produced the live month.
+- [x] Run the **full-budget** training (`SMOKE = False`) — completed 2026-12-07
+      (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
+      `overwriteSchema`/`float64` calibration fix.
+- [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Then monitoring (D10) and the August replay (D9).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
@@ -752,7 +758,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 
 ## Open decisions
 
-- Full-budget training (`SMOKE = False`, 40 trials/1200 s/8 windows) and the August evaluation; the
+- August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, trained 2026-12-07); the
   replay (D9) must produce the live month first.
 - Gold feature expansion: the initial contract is D36. Holiday/UNGA-week features need a committed
   reference calendar, and a stage switch for feature-only rebuilds is a follow-up.
