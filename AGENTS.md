@@ -171,8 +171,9 @@ just bootstrap|deploy|status|status-all|destroy|versions|test|lint
 The full record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md); the
 dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-- **Dataset**: NYC TLC trip records from the official source. Ingestion window from 2011-01;
-  critical-path bulk ingestion 2019-02 → 2026-07, August 2026 produced by the 15-minute replay.
+- **Dataset**: NYC TLC trip records from the official source. Critical-path bulk ingestion
+  2019-02 → 2026-07; August 2026 produced by the 15-minute replay. The 2011–2019 backfill is
+  descoped (D39).
 - **Target**: `completed_trips` per channel × hour (cross-sectional total → channel; temporal
   hour → day → week, 168-hour horizon). No borough in phase 1.
 - **Control-plane IaC**: no Terraform in the PoC. The capacity is a Fabric trial, which is not an
@@ -190,8 +191,8 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
   replay (D9) must produce the live month first.
 - Gold feature expansion (D36): holiday/UNGA-week features need a committed reference calendar, and
   a feature-only rebuild stage switch is a follow-up.
-- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB), plus the
-  optional 2011–2019 backfill.
+- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB); the
+  2011–2019 backfill is descoped (D39).
 - Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
   fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
 - Visualization and whether the zone flow graph ships as a gold artifact.
