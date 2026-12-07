@@ -85,8 +85,8 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 - **`fab mklink` needs `-f` headless.** Without it the CLI looks for a Windows console and fails;
   the shortcut is created with `--type oneLake --target <relative path> -f`.
 - **A stale gold table makes the forecast lag.** The serving job computes `H = f + 3h` from the last
-  finalized gold hour and records `lag_minutes`/`lag_alert` in `forecast_watermark`; it never blocks
-  on the replay.
+  finalized gold hour, records `lag_minutes` in `forecast_watermark` and reports `lag_alert` in the
+  serving summary; it never blocks on the replay.
 
 ## Repository layout (current)
 
@@ -101,10 +101,11 @@ fabric/        # Fabric item definitions in Git format, one profile per workspac
 conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, silver.json,
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
                # reference/
-scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions
-               # planned: ingest, replay, status, destroy
+scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions,
+               # replay (ledger + slot planner)
+               # planned: ingest, status, destroy
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
-odd/tasks/     # ODD feature documents (current: hourly-forecast.md)
+odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
 justfile       # planned: bootstrap | deploy | ingest | replay | status | drill | destroy

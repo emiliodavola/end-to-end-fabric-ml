@@ -98,6 +98,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4) and wrote `forecast_calibration`; the full-budget run followed on 2026-12-07. |
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
+| 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
 
 ## Environment layout (current)
 
@@ -159,11 +160,12 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
+  replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; mirrored by the notebook)
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
   schedule_forecast.py  # hourly Serve_Forecast schedule
   versions.py       # Fabric platform version snapshot
 odd/
-  tasks/            # ODD feature documents (current: hourly-forecast.md)
+  tasks/            # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -709,8 +711,9 @@ expressed in Git and must be enabled once:
   `reconcile.py` clips points, `base_y_hat` and lower bounds at zero (and keeps the interval
   ordering) before the check.
 - **A stale gold table makes the forecast lag.** Serving derives `H = f + 3h` from the last
-  finalized gold hour and records `lag_minutes`/`lag_alert` in `forecast_watermark`; it never blocks
-  on the replay. The 2026-12-06 live run had `lag_minutes=183896` because August was not replayed.
+  finalized gold hour, records `lag_minutes` in `forecast_watermark` and reports `lag_alert` in the
+  serving summary; it never blocks on the replay. The 2026-12-06 live run had `lag_minutes=183896`
+  because August was not replayed.
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and registers a new `Production` version.
