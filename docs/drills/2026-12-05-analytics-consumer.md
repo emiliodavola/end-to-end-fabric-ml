@@ -1,5 +1,8 @@
 # Analytics consumer drill — 2026-12-05
 
+> Historical evidence snapshot (2026-12-05). The current state and commands are in
+> [`docs/runbook.md`](../runbook.md).
+>
 > Live proof of the D33 split: `ws_analytics_dev` reads `ws_dataplatform_dev/lh_gold` by four-part
 > reference without copying data. This is the #24 evidence.
 

@@ -54,6 +54,12 @@
   `ws_dataplatform_dev.lh_gold.dbo.gold_features` and `...gold_demand_hourly` and writes
   `analytics_smoke` + `summary.json`; `Validate_Analytics` passed (4 services, 1,830,528 features,
   262,816 hourly rows, totals match). No gold data is copied.
+- **Forecast (analytics workspace)**: `Forecast_Environment` published on Runtime 2.0;
+  `Train_Forecast` smoke/calibration registered `B_postcovid`/`xgb` (version 4) and
+  `forecast_calibration` (5,376 rows); `Serve_Forecast` issued 880 rows for origin
+  `2026-08-01 06:00`, wrote `forecast_watermark`, exposed `gold_predictions` through the `lh_gold`
+  shortcut and is scheduled hourly. The full-budget training run and the August evaluation are
+  pending the replay (D9).
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
   gold bulk build deliberately stops at 2026-07 (`conf/gold.json`).
 
@@ -85,6 +91,9 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-05 | Branch protection via ruleset `main: require CI` | Requires the `Lint, type-check and test` check on `main`; no approvals or bypass, so a single maintainer can merge after CI passes. |
 | 2026-12-05 | Analytics consumer workspace `ws_analytics_dev` (D33) | Separate workspace + `ml/lh_analytics`; reads `lh_gold` by four-part reference without copying data; `Analytics_Smoke` and `Validate_Analytics` passed. |
 | 2026-12-05 | Hourly 168-hour forecast (#27, revised D23) | `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; `gold_predictions` in `lh_analytics`, exposed in `lh_gold` via a shortcut. |
+| 2026-12-06 | Forecast Environment published on Runtime 2.0 | `Forecast_Environment` pins the Nixtla stack and the `fabric_forecast` wheel; the live publish takes ~7–9 minutes. |
+| 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4), wrote `forecast_calibration`; the full-budget run is pending. |
+| 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 
 ## Environment layout (current)
 
@@ -146,7 +155,12 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
-tests/              # pytest (bootstrap, deploy, manifest, reference data, gold helpers, notebooks)
+  ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
+  schedule_forecast.py  # hourly Serve_Forecast schedule
+  versions.py       # Fabric platform version snapshot
+odd/
+  tasks/            # ODD feature documents (current: hourly-forecast.md)
+tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
   nyc-tlc-dataset-notes.md      # dataset evidence: schemas, quality, baselines, graph
@@ -158,8 +172,8 @@ docs/               # documentation
 ## Setup from scratch (verified)
 
 ```powershell
-# 1. Install the project environment
-uv sync --frozen
+# 1. Install the project environment (the forecast group is needed by the tests)
+uv sync --frozen --group forecast
 
 # 2. Authenticate (interactive web browser; uses the Fabric account)
 uv run fab auth login
@@ -204,6 +218,11 @@ uv run fab cp "conf/reference/taxi_zone_lookup.csv" "ws_dataplatform_dev.Workspa
 uv run pre-commit install
 ```
 
+The analytics profile (`--profile analytics`) additionally creates `ml/registry` and pre-creates or
+moves the MLflow `MLExperiment`/`MLModel` items there. The forecast path starts from the validated
+gold layer: see [Forecast Environment](#forecast-environment-runtime-20),
+[Training and registry](#training-and-registry-31) and [Hourly serving](#hourly-serving-32).
+
 The bronze notebook reads `/lakehouse/default/Files/_config/manifest.csv` and `ingest.json`; a fresh
 workspace has neither until step 10 runs. The silver notebooks read `silver.json` from `lh_silver`
 after step 11. The gold notebooks read `gold.json` from `lh_gold` and the reference CSVs from
@@ -234,14 +253,14 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 
 `ws_analytics_dev` is a separate consumer workspace that reads `lh_gold` by four-part reference,
 without copying data. Its lakehouse is `ml/lh_analytics` (schema-enabled, for ML artifacts only;
-gold facts stay in `lh_gold`). The two notebooks are self-contained and the generated
+gold facts stay in `lh_gold`). The analytics notebooks are self-contained and the generated
 `fabric/analytics/parameter.yml` is the only deployment input.
 
 ```powershell
-# Provision the workspace, the ml/ops folders, ml/lh_analytics and the generated parameter file.
+# Provision the workspace, the ml/ops folders, ml/lh_analytics, ml/registry and the parameter file.
 uv run python scripts/bootstrap.py --profile analytics
 
-# Publish Analytics_Smoke and Validate_Analytics.
+# Publish all analytics notebooks (smoke, validation, training and serving).
 uv run python scripts/deploy.py --profile analytics --types Notebook
 
 # Run the smoke (reads gold, writes analytics_smoke + summary.json), then the validation.
@@ -256,9 +275,9 @@ parameter file. The smoke uses the DataFrame API (`spark.read.table`) for the cr
 `Validate_Analytics` compares per-service and total counts against the live gold tables. Evidence:
 [`docs/drills/2026-12-05-analytics-consumer.md`](drills/2026-12-05-analytics-consumer.md).
 
-The forecast phase (#27/#28) adds `conf/forecast.json` (uploaded to
-`lh_analytics/Files/_config/forecast.json` like the other JSON configs); the `gold_predictions`
-schema (grain, UTC/local columns, variants, conformal intervals) is in #28.
+The forecast is implemented on top of this consumer workspace. `conf/forecast.json` is uploaded to
+`lh_analytics/Files/_config/forecast.json`; the `gold_predictions` schema (grain, UTC/local columns,
+variants, conformal intervals) is in #28. See the Environment, training and serving sections below.
 
 ## Forecast Environment (Runtime 2.0)
 
@@ -353,12 +372,14 @@ requires an authenticated `fab` session and is not part of CI.
 1. tunes `AutoMLForecast` per scheme (`A_full`, `B_postcovid`) with the smoke or full budget;
 2. reports per-family MASE per channel, WAPE per level and rolling-origin MASE on `val`;
 3. refits the winning scheme/family on `train + val` (never August);
-4. registers the winning `MLForecast` as `demand_168h` and sets the `@champion` alias;
-5. evaluates the champion once on August as a walk-forward (`update`, no refit).
+4. registers the winning `MLForecast` as `demand_168h` and attempts the `@champion` alias;
+5. evaluates the champion once on August as a walk-forward (`update`, no refit) when August is
+   available.
 
-`SMOKE = True` at the top of the notebook selects the smoke budget (`num_samples=5`,
-`timeout=300`, `n_windows=3`); set it to `False` for the full budget. The summary is written to
-`lh_analytics/Files/_train_log/summary.json`.
+`SMOKE = False` at the top of the notebook selects the full budget (`num_samples=40`,
+`timeout=1200`, `n_windows=8`); set it to `True` for the smoke budget (`5`/`300`/`3`). The summary
+is written to `lh_analytics/Files/_train_log/summary.json`; the final refit also writes the
+held-out `forecast_calibration` table used by serving.
 
 The notebook metadata carries an `environment` block with placeholder GUIDs; the generated
 `parameter.yml` rewrites `environmentId` to `$items.Environment.Forecast_Environment.$id` and
@@ -371,19 +392,22 @@ uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
 ```
 
-MLflow uses the Fabric-managed experiment `demand_168h`; the registered model is
-`demand_168h` with the `@champion` alias. No `champion_prev` exists at bootstrap.
+MLflow uses the Fabric-managed experiment `demand_168h`; the registered model is `demand_168h` with
+the `@champion` alias as the logical name. Fabric returns **404** on the alias endpoint, so the
+notebook falls back to the `Production` stage and records the physical `model_uri`. The experiment
+and model items are kept in `ml/registry` by `bootstrap.py`/`scripts/ml_registry.py`; no
+`champion_prev` exists at bootstrap.
 
-**Live smoke (2026-12-06)**: the job completed in ~17 min. Eight scheme/family candidates were
-measured; the champion is `B_postcovid`/`xgb` (version 3, `mase_mean=0.4527`,
+**Live smoke and calibration (2026-12-06)**: the first job completed in ~17 min and registered
+version 3; the calibration rerun completed and registered **version 4** with
+`forecast_calibration` (5,376 rows). The champion is `B_postcovid`/`xgb` (`mase_mean=0.4527`,
 `rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`). The explicit `lags=[24,168]`
 candidate was evaluated but did not beat the tuned winner, so the selected feature space omits 168.
-Fabric's managed MLflow returns **404** on the model-alias endpoint; the notebook falls back to the
-`Production` stage and records `model_uri=models:/demand_168h/Production` and
-`alias_supported=false`. Load the champion with that URI (or read `model_uri` from the summary).
+Load the champion with `models:/demand_168h/Production` (or read `model_uri` from the summary).
 August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
 2026-08-01 03:00, so there is no full 168-hour window until the replay (D9) runs.
-Evidence: `lh_analytics/Files/_train_log/summary.json`.
+The **full-budget run has not run yet**; set `SMOKE = False`, redeploy the notebook and start the
+job. Evidence: `lh_analytics/Files/_train_log/summary.json`.
 
 
 
@@ -493,6 +517,10 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
 The clean 2026-07 subset drill on an isolated workspace is recorded in
 [`drills/2026-12-05-gold-zero-to-gold.md`](drills/2026-12-05-gold-zero-to-gold.md).
 
+The forecast path starts from the validated gold layer. Run `bootstrap.py --profile analytics`,
+upload `conf/forecast.json` to `lh_analytics/Files/_config/`, publish the Environment and the
+notebooks, then run `Train_Forecast` and `Serve_Forecast` (see the forecast sections above).
+
 `Enable_Bronze_CDF` is only a maintenance notebook for tables that already exist or were created
 outside the ingester. A fresh `Ingest_Bronze` already enables CDF through its internal `ensure_cdf`;
 do not run `Enable_Bronze_CDF` as part of the from-zero sequence.
@@ -511,10 +539,10 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 ## Quality tooling
 
 - **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format --check .` (CI), `uv run ruff format .` (write)
-- **mypy** — type checking (pragmatic, non-strict): `uv run mypy scripts tests`
-- **pytest** — tests: `uv run pytest`
+- **mypy** — type checking (pragmatic, non-strict): `uv run mypy scripts src tests`
+- **pytest** — tests: `uv run pytest` (install the forecast group first: `uv sync --frozen --group forecast`)
 - **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`/`master`
-- **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen`, ruff check/format, mypy and pytest on every pull request and `main` push; it needs no Azure/Fabric credentials.
+- **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format, mypy and pytest on every pull request and `main` push; it needs no Azure/Fabric credentials.
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
 - `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
   runtime-sensitive `datetime.UTC`); mypy still excludes it.
@@ -593,7 +621,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
   the current workspace and lakehouse ids; `deploy.py` requires it. Rerun bootstrap after recreating
   the workspace. `fabric-cicd` resolves `$items` only for repository items, so the generated file
   uses static ids instead of `$items.Lakehouse...`. The analytics profile writes
-  `fabric/analytics/parameter.yml` and scopes the rules to its two notebooks.
+  `fabric/analytics/parameter.yml` and scopes the rules to its analytics notebooks.
 - **The analytics smoke reads gold cross-workspace.** `Analytics_Smoke` uses the DataFrame API
   (`spark.read.table("ws_dataplatform_dev.lh_gold.dbo.<table>")`) from `ws_analytics_dev`; it does
   not copy data and does not need a shortcut. `Validate_Analytics` compares the `analytics_smoke`
@@ -625,6 +653,27 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
   `gold_validation.json` with per-check counts before it raises; on failure the payload carries a
   `details` object. The hourly reconciliation mirrors the builder's `year_month` range, so stray
   trips in an adjacent month partition are not double-counted or missed.
+- **Fabric MLflow creates `MLExperiment`/`MLModel` at the workspace root.** `bootstrap.py` reads the
+  `[ml]` block and creates or moves them into `ml/registry` (`scripts/ml_registry.py`). `fab mkdir`
+  can create an ML item directly in a nested folder; `fab mv` does not support ML items, so the
+  move uses `POST /v1/workspaces/{wsId}/items/{itemId}/move`.
+- **Model aliases are unavailable in Fabric MLflow.** The alias endpoint returns 404. The training
+  notebook attempts `@champion`, then falls back to the `Production` stage and records the physical
+  `model_uri` (`models:/demand_168h/Production`); `@champion` remains the logical name.
+- **`fab mklink` needs `-f` headless.** Without `-f` the CLI looks for a Windows console and fails;
+  the OneLake shortcut is created with `--type oneLake --target <relative path> -f`.
+- **`forecast_calibration` is a serving dependency.** The training notebook writes the held-out
+  8-week calibration frame; `Serve_Forecast` reads it for the reconciled conformal intervals. A
+  missing or empty table fails the serving job before writing predictions.
+- **Negative XGBoost points are clamped at zero.** The schema validator rejects negative counts;
+  `reconcile.py` clips points, `base_y_hat` and lower bounds at zero (and keeps the interval
+  ordering) before the check.
+- **A stale gold table makes the forecast lag.** Serving derives `H = f + 3h` from the last
+  finalized gold hour and records `lag_minutes`/`lag_alert` in `forecast_watermark`; it never blocks
+  on the replay. The 2026-12-06 live run had `lag_minutes=183896` because August was not replayed.
+- **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
+  40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
+  The full run can take hours and registers a new `Production` version.
 
 ## Verified milestones
 
@@ -651,6 +700,10 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] `Analytics_Smoke` read `ws_dataplatform_dev/lh_gold` cross-workspace, wrote `analytics_smoke` + `summary.json` (1,830,528 features, 262,816 hourly rows, 4 services)
 - [x] `Validate_Analytics` passed: services, per-service and total counts match; evidence in `docs/drills/2026-12-05-analytics-consumer.md`
 - [x] Ruleset `main: require CI` active: the `Lint, type-check and test` check is required on `main` (2026-12-05)
+- [x] `Forecast_Environment` published on Runtime 2.0 with the `fabric_forecast` wheel (2026-12-06)
+- [x] `Train_Forecast` smoke/calibration: `B_postcovid`/`xgb` v4, `forecast_calibration` 5,376 rows; experiment/model in `ml/registry` (2026-12-06)
+- [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
+- [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
 
 ## Next steps
 
@@ -664,15 +717,19 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
-- [ ] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv.
+- [x] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv:
+      `Forecast_Environment` published on Runtime 2.0 (2026-12-06).
 - [x] Deploy and run `Build_Silver`: one canonical row per trip, `valid_for_count` +
       `rejection_reasons`, excluding `bronze_file` and `bronze_ingest_log`; enable CDF.
 - [x] Run `Validate_Silver` and attach `silver_validation.json`: row counts, rejection distribution,
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [x] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone`.
-- [ ] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
-      hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23).
+- [x] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
+      hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23)
+      — code, smoke training, registry, serving, watermark and shortcut are live (2026-12-06).
+- [ ] Run the **full-budget** training (`SMOKE = False`) and evaluate the champion on August once
+      the replay (D9) has produced the live month.
 - [ ] Then monitoring (D10) and the August replay (D9).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
@@ -681,6 +738,8 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 
 ## Open decisions
 
+- Full-budget training (`SMOKE = False`, 40 trials/1200 s/8 windows) and the August evaluation; the
+  replay (D9) must produce the live month first.
 - Gold feature expansion: the initial contract is D36. Holiday/UNGA-week features need a committed
   reference calendar, and a stage switch for feature-only rebuilds is a follow-up.
 - Scheduler overlap behavior (the scheduler supports 1–720 min; there is no automatic

@@ -42,8 +42,9 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 - **S12 (#30)** — Idempotency by `(origin, variant, reconciliation)`: delete+insert preserves
   other origins.
 - **S13 (#31)** — Training notebook in `ws_analytics_dev` registers the winner with
-  `mlforecast.flavor.log_model(...)` as `demand_168h` and sets `@champion`; no `champion_prev`
-  initially; loads with `mlforecast.flavor.load_model`.
+  `mlforecast.flavor.log_model(...)` as `demand_168h` and attempts the `@champion` alias; Fabric
+  returns 404 on aliases, so it falls back to the `Production` stage and records the physical
+  `model_uri`. No `champion_prev` initially; loads with `mlforecast.flavor.load_model`.
 - **S14 (#32)** — Hourly job writes `gold_predictions` to `lh_analytics`, keeps the four-part
   reference, and exposes it in `lh_gold` through a OneLake shortcut (no copy).
 - **S15 (#32)** — `forecast_watermark` columns: `origin` (UTC), `data_through` (UTC),
@@ -57,7 +58,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 
 | ID | Issue | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T1 | #29 | inline | code done; live Environment publish pending | df11e7d |
+| T1 | #29 | inline | done (Environment published 2026-12-06) | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
 | T3 | #31 | inline (notebook) | done (smoke passed 2026-12-06; alias fallback; August pending) | 1397188, 88b87cc, 7ad4c4a |
 | T4 | #32 | inline (live) | done | 7bd54e2, 8213c1f |
