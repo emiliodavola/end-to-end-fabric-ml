@@ -760,8 +760,9 @@ expressed in Git and must be enabled once:
 
 ## Trial storage, freeze and backfill
 
-- **Trial cap**: the Fabric trial includes up to **1 TB of OneLake storage** (Microsoft Learn).
-  Treat it as the hard budget; the critical path plus replay slices is ~2× the ~50 GB raw set.
+- **Trial cap**: the Fabric trial includes up to **1 TB of OneLake storage**
+  ([Microsoft Learn](https://learn.microsoft.com/fabric/fundamentals/fabric-trial)). Treat it as the
+  hard budget; the critical path plus replay slices is ~2× the ~50 GB raw set.
 - **Measurement**: `scripts/status.py` reports items and the serving summary, not bytes. Measure the
   footprint with `fab ls -l` on each lakehouse `Tables`/`Files` (verify the size column) before the
   replay and after the last August cycle, and record both numbers here. If the CLI does not expose
