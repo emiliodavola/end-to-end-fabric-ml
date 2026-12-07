@@ -43,8 +43,8 @@ Retro-added columns exist in the old files: 2011-01 already carries `congestion_
 was last modified on 2022-06-30, so the old months were rebuilt into the modern shape by the
 TLC.
 
-**Decision**: the history window starts at **2011-01**, the first month with the modern schema
-and populated zones.
+**Decision**: the dataset's modern-schema history starts at **2011-01**, but the phase-1 model
+ingests **2019-02 → 2026-07**; the 2011–2019 backfill is descoped (D39).
 
 ### 1.3 Channel availability vs the hierarchy
 
@@ -60,7 +60,7 @@ The four-channel hierarchy is only complete from **2019-02**:
 Before 2019-02 the **total** series still exists (yellow + green + fhv), but the channel split
 does not. Two options: model the total from 2011 and the split from 2019-02, or start the whole
 hierarchy at 2019-02 (92 months). **Decided (D28): start the whole hierarchy at 2019-02; the
-2011–2019 backfill is optional.**
+2011–2019 backfill is descoped (D39).**
 
 ### 1.4 Ingestion manifest
 
@@ -416,7 +416,7 @@ street hail the destination is unknown, so the bar is 7.80 min.
 Decided:
 
 - **Target**: `completed_trips` (not "demand" — the dataset only records fulfilled trips).
-- **History window**: from **2011-01** (first month with the modern schema and populated zones).
+- **History window**: **2019-02 → 2026-07** for the four-channel model; the dataset's 2011–2019 total-only history is not ingested (D39).
 - **Canonical source**: the official TLC URLs, pinned through a manifest with etag.
 - **Hierarchy shape (phase 1)**: total → channel (4), temporal hour → day → week, horizon of
   168 hours. No borough in phase 1.
@@ -426,7 +426,7 @@ Decided:
 Resolved since (see `architecture-decisions.md`):
 
 - [x] Modeling window: start the whole hierarchy at **2019-02** (D28).
-- [x] Backfill staging: critical path **2019-02 → 2026-07** first; 2011–2019 optional later (D28).
+- [x] Backfill staging: critical path **2019-02 → 2026-07**; the 2011–2019 backfill is descoped (D39).
 - [x] Critical-path volume measured: **360/360 files present**, ~44.5 GiB raw (47.7 GB), recorded
       in `conf/manifest.csv`.
 

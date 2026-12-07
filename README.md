@@ -71,10 +71,11 @@ platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-v
 [`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
 `uv run python scripts/versions.py`.
 
-**Dataset and target are decided**: NYC TLC trip records from the official source, history from
-2011-01, predicting `completed_trips` per channel × hour through a bronze → silver → gold
-medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
-and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
+**Dataset and target are decided**: NYC TLC trip records from the official source, critical-path
+ingestion 2019-02 → 2026-07 (the 2011–2019 backfill is descoped), predicting `completed_trips` per
+channel × hour through a bronze → silver → gold medallion. The decision record is in
+[`docs/architecture-decisions.md`](docs/architecture-decisions.md) and the dataset evidence in
+[`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
 Next: implement the replay pipeline (the ledger and planner are in place), produce August and
 evaluate the full-budget champion once the live month exists. Monitoring/retraining (D10) and the

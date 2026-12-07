@@ -28,9 +28,9 @@
   - Gold is a **lakehouse**, not a Warehouse, because it feeds the Spark/ML pipeline (D33).
   - The advanced-analytics/ML workspace (`ws_analytics_dev`) is provisioned as a consumer (D33); it
     reads `lh_gold` by four-part reference and does not copy gold data.
-- **Dataset**: NYC TLC trip records (official source), history from 2011-01; critical-path bulk
-  ingestion 2019-02 → 2026-07, August 2026 produced by the replay; target `completed_trips` per
-  channel × hour. See `docs/architecture-decisions.md`.
+- **Dataset**: NYC TLC trip records (official source); critical-path bulk ingestion
+  2019-02 → 2026-07, August 2026 produced by the replay; the 2011–2019 backfill is descoped (D39);
+  target `completed_trips` per channel × hour. See `docs/architecture-decisions.md`.
 - **Ingestion manifest**: `conf/manifest.csv` — 360/360 files present for 2019-02 → 2026-07
   (4 services × 90 months), ~44.5 GiB raw (47.7 GB), `fhvhv` ≈ 40.9 GB.
 - **Bronze**: one table per service (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`),
@@ -81,7 +81,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-11-27 | Fabric CLI pinned in the repo (`ms-fabric-cli`, dev dependency) | `uvx` uses a global cache and ignores `uv.lock`; pinning guarantees the same `fab` locally and in CI. |
 | 2026-11-27 | `fabric-cicd` as runtime dependency | Deploy scripts import it; handles create-or-update and parameterization. |
 | 2026-11-27 | Start with the **Fabric trial** capacity | Free, 64 CU, no credit card, per-user — no tenant admin role needed. |
-| 2026-11-30 | Dataset: NYC TLC from 2011-01, target `completed_trips` | Monthly batches, real history, no clickops; see `docs/architecture-decisions.md`. |
+| 2026-11-30 | Dataset: NYC TLC, phase-1 ingestion 2019-02 → 2026-07, target `completed_trips` | Monthly batches, real history, no clickops; the 2011–2019 backfill is descoped (D39); see `docs/architecture-decisions.md`. |
 | 2026-11-30 | No Terraform in the PoC | The trial capacity is not an ARM resource and the Fabric provider does not support trials; `fab`/REST cover the control plane. |
 | 2026-11-30 | `fabric-cicd` for the data plane | Definitions deploy from Git without wiring the workspace to a repository. |
 | 2026-11-30 | Real-time replay window: **August 2026** | 31 days, 2,976 cycles at 15 minutes; bulk ingestion stops at 2026-07, August is produced by the replay. |
@@ -100,6 +100,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 | 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
+| 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 
 ## Environment layout (current)
 
@@ -756,6 +757,21 @@ expressed in Git and must be enabled once:
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and registers a new `Production` version.
+
+## Trial storage, freeze and backfill
+
+- **Trial cap**: the Fabric trial includes up to **1 TB of OneLake storage**
+  ([Microsoft Learn](https://learn.microsoft.com/fabric/fundamentals/fabric-trial)). Treat it as the
+  hard budget; the critical path plus replay slices is ~2× the ~50 GB raw set.
+- **Measurement**: `scripts/status.py` reports items and the serving summary, not bytes. Measure the
+  footprint with `fab ls -l` on each lakehouse `Tables`/`Files` (verify the size column) before the
+  replay and after the last August cycle, and record both numbers here. If the CLI does not expose
+  sizes, use the Fabric REST API; the portal is not a required step.
+- **Freeze/expiry**: internal freeze **2027-01-20** (D26), trial expiry **~2027-01-25**. The hourly
+  schedule ends 2027-01-19 23:00. After expiry, workspaces revert to Pro, non-Power BI items go
+  inactive, content survives 7 days, and reactivation needs a paid F/P capacity.
+- **Export before the freeze**: final report, manifest, small gold tables and the MLflow run metadata.
+- **Backfill**: the 2011–2019 backfill is **descoped** (D39); do not ingest it.
 
 ## Verified milestones
 
