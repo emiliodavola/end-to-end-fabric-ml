@@ -26,6 +26,9 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 reviewable. The PR template repeats this check. When the Fabric runtime, capacity, a workspace runtime
 or the Forecast Environment runtime changes, rerun `uv run python scripts/versions.py` and commit
 `conf/fabric-versions.json` and `docs/fabric-versions.md`.
+13. **Security checks are part of the gate.** gitleaks (pre-commit and CI) and `pip-audit` (CI) must
+    pass. Never bypass them, and never `git add -f` an ignored file (`.env`,
+    `fabric/*/parameter.yml`, wheels).
 
 ## Git workflow
 
@@ -88,6 +91,9 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ## Repository layout (current)
 
 ```text
+.github/       # CI (ruff/mypy/pytest + gitleaks + pip-audit) and Dependabot
+LICENSE        # MIT
+SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
                # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
@@ -120,6 +126,8 @@ Available now:
 uv sync --frozen --group forecast
 uv run ruff check .
 uv run pytest
+uv run pip-audit                                # dependency vulnerability audit
+uv run pre-commit run gitleaks                  # secret scan (staged changes)
 uv run fab auth login                           # user; SPN for CI
 uv run fab ls
 uv run python scripts/bootstrap.py              # dataplatform: workspace + folders + lakehouses
@@ -143,8 +151,14 @@ just bootstrap|deploy|ingest|replay|status|drill|destroy
 ## Security
 
 - Least privilege for the service principal.
-- Secrets via environment/secret store, never in Git.
+- Secrets via environment/secret store, never in Git. `.env` and generated `fabric/*/parameter.yml`
+  are gitignored.
+- Secret scanning: gitleaks in pre-commit (staged) and CI (full history); dependency audit:
+  `pip-audit` in CI; Dependabot opens monthly `uv` and `github-actions` updates.
+- Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md); never open a public issue with
+  an unpatched exploit.
 - Treat Fabric item definitions as code: review the diff before deploying.
+- The repository is MIT-licensed ([`LICENSE`](LICENSE)).
 
 ## Decisions
 

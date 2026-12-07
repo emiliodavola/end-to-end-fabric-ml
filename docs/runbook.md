@@ -5,7 +5,7 @@
 
 ## Status snapshot
 
-- **Updated**: 2026-12-05
+- **Updated**: 2026-12-07
 - **Tenant**: `estudiantes.untref.edu.ar` (UNTREF student tenant)
 - **Account**: student account (no Entra directory roles)
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active
@@ -553,16 +553,37 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format --check .` (CI), `uv run ruff format .` (write)
 - **mypy** — type checking (pragmatic, non-strict): `uv run mypy scripts src tests`
 - **pytest** — tests: `uv run pytest` (install the forecast group first: `uv sync --frozen --group forecast`)
-- **pre-commit** — runs ruff + hygiene hooks and blocks commits to `main`/`master`
-- **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format, mypy and pytest on every pull request and `main` push; it needs no Azure/Fabric credentials.
+- **gitleaks** — secret scanning: the `gitleaks` pre-commit hook scans staged changes; CI scans the
+  full history with `gitleaks-action` (pinned by commit SHA). A finding fails the check.
+- **pip-audit** — dependency vulnerability audit: `uv run pip-audit` (project environment) and
+  `uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps` (Fabric runtime
+  lock). Both run in CI.
+- **Dependabot** — monthly `uv` and `github-actions` updates in `.github/dependabot.yml`.
+- **pre-commit** — runs ruff, gitleaks and hygiene hooks and blocks commits to `main`/`master`
+- **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
+  mypy, pytest and the dependency audit on every pull request and `main` push, plus a `Secret scan`
+  job over the full history; it needs no Azure/Fabric credentials.
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
 - `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
   runtime-sensitive `datetime.UTC`); mypy still excludes it.
+
+### Public-release security settings (manual, GitHub UI)
+
+The workflows cover secret scanning and dependency auditing, but these repository settings are not
+expressed in Git and must be enabled once:
+
+- **Secret scanning** and **Push protection** (Settings → Code security).
+- **Dependabot alerts** and **Dependabot security updates**.
+- Add the `Secret scan` check to the `main: require CI` ruleset; the ruleset currently requires only
+  `Lint, type-check and test`.
 
 ## Gotchas / lessons
 
 - **`uvx fab` is wrong.** The PyPI package is `ms-fabric-cli`; `uvx fab` resolves to an unrelated
   package with no executable. Use `uv run fab` (pinned) or `uvx --from ms-fabric-cli fab`.
+- **gitleaks scans Git history.** A secret removed in a later commit is still exposed; rotate it and
+  rewrite history if it was real. The committed Fabric trial identifiers are not credentials and are
+  kept by decision (D38).
 - **`fab mkdir <workspace>` needs a capacity.** Without `default_capacity` (or `-P capacityName=`),
   it fails with `InvalidInput`. A new workspace is not assigned to a capacity automatically.
 - **`default_capacity` is user-level config**, not repo state. For reproducible scripts, pass
@@ -722,6 +743,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
 - [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
+- [x] Public-release hardening: MIT license, `SECURITY.md`, gitleaks (pre-commit + CI), `pip-audit` and monthly Dependabot (2026-12-07)
 
 ## Next steps
 
@@ -733,6 +755,7 @@ a quick smoke test use the subset config in step 7a; for a full rebuild use `con
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
 - [x] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main` (run [47548442562](https://github.com/emiliodavola/end-to-end-fabric-ml/actions/runs/47548442562), 2026-12-05).
 - [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
+- [ ] In the GitHub UI: enable secret scanning + push protection and Dependabot alerts/security updates, and add the `Secret scan` check to the `main: require CI` ruleset.
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
 - [x] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv:

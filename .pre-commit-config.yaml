@@ -1,6 +1,8 @@
 # Pre-commit hooks — run on every `git commit`.
 # Install the hook locally with: uv run pre-commit install
 # Update pinned revisions with:  uv run pre-commit autoupdate
+# The gitleaks hook builds from source and needs Go; CI runs the full-history
+# scan independently with gitleaks-action.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -23,3 +25,8 @@ repos:
       - id: ruff
         args: [--fix]
       - id: ruff-format
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
