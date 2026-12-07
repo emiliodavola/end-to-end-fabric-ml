@@ -1,0 +1,171 @@
+"""Tests for the replay slot planner and ledger helpers."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import replay
+
+UTC = UTC
+START: datetime = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
+
+
+def _plan(
+    start: datetime = START,
+    end: datetime | None = None,
+    services: tuple[str, ...] = ("yellow", "green"),
+    slice_minutes: int = 15,
+) -> replay.ReplayPlan:
+    """Build a small replay plan, overriding fields when needed."""
+    return replay.ReplayPlan(
+        replay_start=start,
+        replay_end=end if end is not None else start + timedelta(minutes=30),
+        services=services,
+        slice_minutes=slice_minutes,
+    )
+
+
+def test_plan_rejects_naive_and_invalid_windows() -> None:
+    """A plan needs aware timestamps, a positive window and whole slots."""
+    with pytest.raises(ValueError):
+        replay.ReplayPlan(
+            replay_start=datetime(2026, 8, 1),
+            replay_end=START,
+            services=("yellow",),
+        )
+    with pytest.raises(ValueError):
+        _plan(end=START - timedelta(minutes=15))
+    with pytest.raises(ValueError):
+        _plan(services=())
+    with pytest.raises(ValueError):
+        _plan(slice_minutes=0)
+    with pytest.raises(ValueError):
+        _plan(end=START + timedelta(minutes=10))
+
+
+def test_slot_count_and_slot_at() -> None:
+    """The window is inclusive of both ends and rejects out-of-range indexes."""
+    plan = _plan()
+    assert plan.slot_count() == 3
+    assert plan.slot_at(0) == START
+    assert plan.slot_at(2) == START + timedelta(minutes=30)
+    with pytest.raises(ValueError):
+        plan.slot_at(3)
+    with pytest.raises(ValueError):
+        plan.slot_at(-1)
+
+
+def test_keys_are_slot_major() -> None:
+    """All services of a slot are processed before the next slot."""
+    plan = _plan()
+    assert plan.ledger_keys() == [
+        (START, "yellow"),
+        (START, "green"),
+        (START + timedelta(minutes=15), "yellow"),
+        (START + timedelta(minutes=15), "green"),
+        (START + timedelta(minutes=30), "yellow"),
+        (START + timedelta(minutes=30), "green"),
+    ]
+
+
+def test_initial_ledger_is_pending_and_ordered() -> None:
+    """Fresh rows are pending, keep the plan order and have zero attempts."""
+    plan = _plan()
+    rows = replay.initial_ledger(plan)
+    assert [row.key for row in rows] == plan.ledger_keys()
+    assert all(row.status is replay.ReplayStatus.PENDING for row in rows)
+    assert all(row.attempts == 0 for row in rows)
+    assert all(row.slice_id == row.slice_start for row in rows)
+
+
+def test_merge_ledger_preserves_persisted_state() -> None:
+    """Persisted rows win; unknown keys are dropped and order is preserved."""
+    plan = _plan()
+    rows = replay.initial_ledger(plan)
+    done = replay.mark_done(rows[0], now=START)
+    ghost = replay.LedgerRow(slice_id=START, service="ghost", slice_start=START)
+    merged = replay.merge_ledger(plan, [done, ghost])
+    assert merged[0] == done
+    assert merged[1].status is replay.ReplayStatus.PENDING
+    assert [row.key for row in merged] == plan.ledger_keys()
+
+
+def test_next_actionable_processes_in_order() -> None:
+    """A done row is skipped and the next pending row is returned."""
+    rows = replay.initial_ledger(_plan())
+    rows = replay.apply_row(rows, replay.mark_done(rows[0], now=START))
+    assert replay.next_actionable(rows, now=START) == rows[1]
+
+
+def test_next_actionable_blocks_on_a_live_lease_and_retries_a_stale_one() -> None:
+    """A live running row blocks the window; an expired lease is retried."""
+    rows = replay.initial_ledger(_plan())
+    running = replay.mark_running(rows[0], run_id="run-1", now=START)
+    rows = replay.apply_row(rows, running)
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=30)) is None
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=121)) == running
+
+
+def test_failed_below_the_cap_is_retried_and_at_the_cap_is_skipped() -> None:
+    """A failure under the cap is retried; a capped failure never blocks."""
+    rows = replay.initial_ledger(_plan())
+    failed = replay.mark_failed(replay.mark_running(rows[0], run_id="run-1", now=START), now=START)
+    rows = replay.apply_row(rows, failed)
+    assert replay.next_actionable(rows, now=START, retry_cap=3) == failed
+    capped = replace(failed, attempts=3)
+    rows = replay.apply_row(rows, capped)
+    assert replay.next_actionable(rows, now=START, retry_cap=3) == rows[1]
+    all_capped = [replace(row, status=replay.ReplayStatus.FAILED, attempts=3) for row in rows]
+    assert replay.next_actionable(all_capped, now=START, retry_cap=3) is None
+
+
+def test_mark_running_counts_the_attempt_and_mark_done_closes_it() -> None:
+    """Starting counts an attempt; finishing records the end timestamp."""
+    rows = replay.initial_ledger(_plan())
+    running = replay.mark_running(rows[0], run_id="run-1", now=START)
+    assert running.status is replay.ReplayStatus.RUNNING
+    assert running.attempts == 1
+    assert running.started_at == START
+    assert running.ended_at is None
+    assert running.run_id == "run-1"
+    done = replay.mark_done(running, now=START + timedelta(minutes=1))
+    assert done.status is replay.ReplayStatus.DONE
+    assert done.ended_at == START + timedelta(minutes=1)
+
+
+def test_quarantined_rows_are_terminal_and_counted() -> None:
+    """A quarantined row is skipped and summarized."""
+    rows = replay.initial_ledger(_plan())
+    rows = replay.apply_row(rows, replay.quarantine(rows[0]))
+    assert replay.next_actionable(rows, now=START) == rows[1]
+    counts = replay.summarize(rows)
+    assert counts[replay.ReplayStatus.QUARANTINED.value] == 1
+    assert counts[replay.ReplayStatus.PENDING.value] == len(rows) - 1
+
+
+def test_window_is_complete_only_when_every_row_is_terminal() -> None:
+    """Done and quarantined are terminal; anything else keeps the window open."""
+    rows = replay.initial_ledger(_plan())
+    assert not replay.window_complete(rows)
+    terminal = [replay.mark_done(row, now=START) for row in rows]
+    assert replay.window_complete(terminal)
+    mixed = [replay.quarantine(rows[0]), *rows[1:]]
+    assert not replay.window_complete(mixed)
+
+
+def test_apply_row_replaces_in_place() -> None:
+    """Updating a row keeps the ledger order unchanged."""
+    rows = replay.initial_ledger(_plan())
+    updated = replay.mark_done(rows[3], now=START)
+    applied = replay.apply_row(rows, updated)
+    assert applied[3] == updated
+    assert [row.key for row in applied] == [row.key for row in rows]
+
+
+def test_retried_tick_resolves_to_the_same_slot() -> None:
+    """Slot math is deterministic, so a retry re-processes the same value."""
+    first = _plan().slot_at(2)
+    second = _plan().slot_at(2)
+    assert first == second == START + timedelta(minutes=30)

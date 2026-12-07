@@ -56,7 +56,10 @@ wheel, `Forecast_Environment` pins the Nixtla stack on Fabric Runtime 2.0 (Pytho
 `B_postcovid`/`lgb` (version 6; MASE 0.2268, WAPE 0.0913/0.0740/0.0733) and rewrote
 `forecast_calibration` (5,376 rows) after a calibration-schema fix. Fabric's managed MLflow does
 not expose model aliases, so the notebook falls back to the `Production` stage; August is pending
-the replay. Hourly serving is implemented and validated:
+the replay. The replay ledger and simulated slot planner are implemented in `scripts/replay.py`
+(`(slice_id, service)` keys, statuses, retry and quarantine); if the full 31-day real-time window
+cannot start by 2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
+Hourly serving is implemented and validated:
 880 rows (840 hour + 35 day + 5 week), `forecast_watermark` issued, idempotent rerun skipped,
 `lh_gold` OneLake shortcut and an hourly `Eastern Standard Time` schedule. The current Fabric
 platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-versions.json) and
@@ -68,9 +71,10 @@ platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-v
 medallion. The decision record is in [`docs/architecture-decisions.md`](docs/architecture-decisions.md)
 and the dataset evidence in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
 
-Next: evaluate the full-budget champion on August once the replay (D9) produces the live month.
-Monitoring/retraining (D10), the replay itself, and the remaining Phase 0 checks (OneLake storage
-limit and 15-minute scheduler cadence) are the open follow-ups.
+Next: implement the replay pipeline (the ledger and planner are in place), produce August and
+evaluate the full-budget champion once the live month exists. Monitoring/retraining (D10) and the
+remaining Phase 0 checks (OneLake storage limit and 15-minute scheduler cadence) are the open
+follow-ups.
 
 ## Security
 

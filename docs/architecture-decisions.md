@@ -305,10 +305,11 @@ The medallion runs every **15 minutes** during the live month, in **real time**:
 15 real minutes, for 31 real days.
 
 - **Calendar**: a full 31-day real-time run must start by **2026-12-20** to end on **2027-01-20**
-  (the freeze, D26). If the build finishes later, replay as many August days as fit before the
-  freeze and cover the rest with a single-session walk-forward backtest. The real-time portion is
-  whatever fits; the backtest closes the gap (e.g. starting 2026-12-24 fits ~26 August days in
-  real time and the remaining ~5 days are backtested).
+  (the freeze, D26). If the build finishes later, run as many real-time 15-minute cycles as fit
+  before the freeze and process the remaining August slots in a single **accelerated pass** (D9
+  fallback, decided 2026-12-07): the same `bronze_slice` → silver → gold path, with a simulated
+  clock and no wall-clock wait. The accelerated pass is not a separate pipeline; it writes the
+  same ledger and is idempotent. #36 evaluates the union as a walk-forward.
 - **Capacity**: 2,976 cycles at ~1 CU and ~1 minute = **~50 CU-hours ≈ 0.05 %** of the trial's
   ~90,600 CU-hours. Capacity is never the constraint; wall clock and reliability are.
 - Each cycle is a **Python-kernel notebook** (~1 CU, 2 vCores) that slices the historical file,
@@ -470,6 +471,10 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
   started_at, ended_at, run_id)` with upsert. It lives in **gold** (it is operational metadata, not
   a data layer). `slice_id` is the **simulated** slot start (`slot_k`, below), never from `now()`,
   so a delayed or retried run processes the same slice.
+- The ledger key is **`(slice_id, service)`**. `status` is
+  `pending | running | done | failed | missing | quarantined`; a failed row is retried up to
+  **3 attempts** and then quarantined and skipped, so a poison slice never blocks the in-order
+  queue forever. A `running` row whose lease expired is retryable.
 - **Replay clock vs data time**: each real scheduled tick `k` maps to a fixed simulated slot
   `slot_k = replay_start + k · 15 min`, where `replay_start` is a stored constant (the first August
   slot to emit). `slice_id` is `slot_k`, not the wall-clock time of the run, so a delayed or
@@ -481,6 +486,8 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
   in a test schema and assert its gold equals the bulk gold for the same period, exactly. (August
   is not bulk-ingested, so it cannot serve as the comparison target.)
+- The replay clock is **simulated** in both modes: `lag_minutes` and `lag_alert` must compare
+  against the simulated slot, not the wall clock, or every replay run alerts.
 
 ### D21 — Evaluation protocol `[decided]`
 

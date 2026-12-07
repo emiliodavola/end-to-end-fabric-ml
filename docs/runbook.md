@@ -62,7 +62,9 @@
   `gold_predictions` through the `lh_gold` shortcut and is scheduled hourly. The August evaluation
   is pending the replay (D9).
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
-  gold bulk build deliberately stops at 2026-07 (`conf/gold.json`).
+  gold bulk build deliberately stops at 2026-07 (`conf/gold.json`). The ledger, slot planner and
+  status/quarantine rules live in `scripts/replay.py`. If the full 31-day window cannot start by
+  2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
 
 ## Objective
 
@@ -96,6 +98,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4) and wrote `forecast_calibration`; the full-budget run followed on 2026-12-07. |
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
+| 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
 
 ## Environment layout (current)
 
@@ -157,11 +160,12 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
+  replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; mirrored by the notebook)
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
   schedule_forecast.py  # hourly Serve_Forecast schedule
   versions.py       # Fabric platform version snapshot
 odd/
-  tasks/            # ODD feature documents (current: hourly-forecast.md)
+  tasks/            # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -707,8 +711,9 @@ expressed in Git and must be enabled once:
   `reconcile.py` clips points, `base_y_hat` and lower bounds at zero (and keeps the interval
   ordering) before the check.
 - **A stale gold table makes the forecast lag.** Serving derives `H = f + 3h` from the last
-  finalized gold hour and records `lag_minutes`/`lag_alert` in `forecast_watermark`; it never blocks
-  on the replay. The 2026-12-06 live run had `lag_minutes=183896` because August was not replayed.
+  finalized gold hour, records `lag_minutes` in `forecast_watermark` and reports `lag_alert` in the
+  serving summary; it never blocks on the replay. The 2026-12-06 live run had `lag_minutes=183896`
+  because August was not replayed.
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and registers a new `Production` version.
@@ -773,7 +778,7 @@ expressed in Git and must be enabled once:
       (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
       `overwriteSchema`/`float64` calibration fix.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
-- [ ] Then monitoring (D10) and the August replay (D9).
+- [ ] Then monitoring (D10), after the replay (D9) and the August evaluation.
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
 - [x] `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` by four-part
