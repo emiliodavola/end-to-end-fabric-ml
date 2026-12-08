@@ -118,33 +118,57 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
         series: Series name, for the caption.
         x_title: X-axis title.
     """
+    display: pd.DataFrame = rows.copy()
+    display["y_hat_label"] = display["y_hat"].map(format_number)
+    display["lo_85_label"] = display["lo_85"].map(format_number)
+    display["hi_85_label"] = display["hi_85"].map(format_number)
+    display["lo_90_label"] = display["lo_90"].map(format_number)
+    display["hi_90_label"] = display["hi_90"].map(format_number)
+    y_axis = alt.Axis(format=",.1f", labelExpr=EURO_LABEL_EXPR)
+    x_axis = alt.Axis(format="d")
+    tooltip: list[alt.Tooltip] = [
+        alt.Tooltip("h:Q", title="h", format="d"),
+        alt.Tooltip("y_hat_label:N", title="Forecast"),
+        alt.Tooltip("lo_85_label:N", title="85% low"),
+        alt.Tooltip("hi_85_label:N", title="85% high"),
+        alt.Tooltip("lo_90_label:N", title="90% low"),
+        alt.Tooltip("hi_90_label:N", title="90% high"),
+    ]
     band_90 = (
-        alt.Chart(rows)
+        alt.Chart(display)
         .mark_area(opacity=0.15)
         .encode(
-            x=alt.X("h:Q", title=x_title, axis=alt.Axis(format="d")),
-            y=alt.Y(
-                "lo_90:Q",
-                title="Trips (forecast)",
-                axis=alt.Axis(format=",.1f", labelExpr=EURO_LABEL_EXPR),
-            ),
+            x=alt.X("h:Q", title=x_title, axis=x_axis),
+            y=alt.Y("lo_90:Q", title="Trips (forecast)", axis=y_axis),
             y2="hi_90:Q",
         )
     )
     band_85 = (
-        alt.Chart(rows)
+        alt.Chart(display)
         .mark_area(opacity=0.15, color="gray")
-        .encode(x="h:Q", y=alt.Y("lo_85:Q", axis=None), y2="hi_85:Q")
+        .encode(
+            x=alt.X("h:Q", axis=x_axis),
+            y=alt.Y("lo_85:Q", axis=y_axis),
+            y2="hi_85:Q",
+        )
     )
-    line = alt.Chart(rows).mark_line(point=True).encode(x="h:Q", y=alt.Y("y_hat:Q", axis=None))
+    line = (
+        alt.Chart(display)
+        .mark_line()
+        .encode(
+            x=alt.X("h:Q", axis=x_axis),
+            y=alt.Y("y_hat:Q", title="Trips (forecast)", axis=y_axis),
+            tooltip=tooltip,
+        )
+    )
     chart = band_90 + band_85 + line
-    if len(rows) == 1:
+    if len(display) == 1:
         chart = chart + (
-            alt.Chart(rows)
+            alt.Chart(display)
             .mark_rule(color="black")
             .encode(
-                x=alt.X("h:Q", axis=None),
-                y=alt.Y("lo_90:Q", axis=None),
+                x=alt.X("h:Q", axis=x_axis),
+                y=alt.Y("lo_90:Q", axis=y_axis),
                 y2="hi_90:Q",
             )
         )
