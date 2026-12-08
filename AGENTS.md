@@ -41,6 +41,18 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 - Use Conventional Commit messages.
 - Enforcement: a repository ruleset on `main` requires the `Lint, type-check and test` CI check. Required reviews remain a convention until a second reviewer or bot exists. A rule in this file is a convention; the ruleset is the guard.
 
+## Agent workflow
+
+- **Evaluate delegation on a large task.** When a task spans several sessions, needs broad
+  read-only exploration, or has several independent work units, evaluate whether a subagent should
+  carry part of it: a read-only explorer for the first map, a bounded writer for a disjoint unit, or
+  an independent verifier for a high-risk change. Keep the parent context thin and synthesize the
+  result. Do not delegate work that is already understood and fits inline, and never split one
+  behavior across writers.
+- **Verify high-risk changes independently.** A change that can delete or corrupt stored data,
+  touch credentials or permissions, or alter a public contract gets its own checks plus an
+  independent read-only verification before it is reported as done.
+
 ## Environment & tooling
 
 - **Python**: managed with **uv** (Python 3.12 locally). Use `uv add`, `uv sync --frozen --group forecast` (the group installs the forecast stack needed by the tests), `uv run`. Never `pip install` into the project.
