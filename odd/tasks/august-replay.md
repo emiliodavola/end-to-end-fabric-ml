@@ -22,7 +22,8 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | ID | Spec | Route | Status | Commit / evidence |
 | --- | --- | --- | --- | --- |
 | T1 | S1, S2, S7, S12 | inline | done | `31cb58c`; `scripts/replay.py`, `tests/test_replay.py`; RED `ModuleNotFoundError`, GREEN 13 passed |
-| T2 | S8, S10 | inline | partial: gold contract + tests; notebook wiring in T7 | `91df9af` |
+| T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
+| T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
 | T4 | S3 | inline | pending | 2026-07 equivalence |
 | T5 | S6 | inline | pending | accelerated mode |
@@ -54,3 +55,17 @@ fall-back `is_dst_fold`, and a real zero for a finalized hour without trips) and
 notebook **mirrors** these small functions; the dataplatform workspace has no Environment wheel and
 adding one is out of scope. Remaining T2 work (tracked with T7): the notebook wiring, which needs
 the D9 pre-split per-slot chunks and the silver slice builder.
+
+L6 (2026-12-08): T2b delivered in the same branch. `scripts/replay_split.py` owns the path-safe
+slot label (`2026-08-01T0015`), the chunk path, the timezone-aware finality glue and
+`not_before` filtering; `Prepare_Replay.Notebook` downloads the official August files (deterministic
+CloudFront URL, retries, size check), enriches them with the bronze metadata and writes
+`Files/_replay/<service>/slice_label=...` chunks. `scripts/replay_silver.py` owns the counting rule
+and the half-open delete predicate; `Replay_August.Notebook` runs one `(service, slot)` data path:
+read the chunk, delete+insert the canonical silver range (canonicalization mirrored verbatim from
+`Build_Silver`), count the finalized hours from silver and MERGE them into `gold_demand_hourly`
+(finality from T2). 30 new tests; the full suite is 285 passed. Known limits: the ledger, lease,
+watermark, schedule and accelerated pass stay in T3/T5/T6/T7; the cross-lakehouse Delta writes
+(`ws_dataplatform_dev.lh_silver/lh_gold`) and the silver canonicalization parity still need a live
+run and the T4 equivalence. Null-pickup rows are dropped from the chunks and counted as
+`dropped_null_pickup` (they would be rejected rows anyway).

@@ -119,6 +119,7 @@ LICENSE        # MIT
 SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
                # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
+               # dataplatform/ops: Validate_Gold, Prepare_Replay, Replay_August
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
                #               Monitor_Forecast, Forecast_Environment.Environment, ml/registry
                #               (demand.MLExperiment / demand.MLModel)
