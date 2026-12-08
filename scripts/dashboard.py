@@ -1,6 +1,6 @@
 """Data contract for the external forecast dashboard.
 
-The dashboard reads the reconciled 168-hour path from the Fabric SQL analytics
+The dashboard reads the reconciled path from the Fabric SQL analytics
 endpoint. This module owns the query and the DataFrame shape; the Streamlit UI
 lives in ``app/`` and is not imported here.
 """

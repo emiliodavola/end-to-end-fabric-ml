@@ -75,6 +75,9 @@ platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-v
 [`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
 `uv run python scripts/versions.py`.
 
+The forecast product horizon is configured at **4 weeks (672 h, D40)**; the live v6 champion is
+still the 168-hour product until the retrain runs with the new config.
+
 An external Streamlit dashboard reads `gold_predictions` from the `lh_analytics` SQL endpoint
 (hour/day/week, 85/90 bands); it runs outside Fabric (D13).
 

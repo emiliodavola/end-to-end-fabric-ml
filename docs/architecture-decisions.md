@@ -545,7 +545,10 @@ of these hold:
 Anything that fails a guard stays in `staging`. The operator can still promote or roll back
 manually via CLI/REST, recording who and when.
 
-### D23 — Forecast product: a 168-hour path, issued hourly `[decided]`
+### D23 — Forecast product: a 168-hour path, issued hourly `[revised by D40]`
+
+> Revised 2026-12-08 by D40: the horizon is now 672 h (4 weeks). The 168-hour contract below is
+> historical; the retrain is pending.
 
 The product is a **168-hour forecast** (7 days), refreshed **hourly**; the daily issuance is
 retired as a misread of the product cadence.
@@ -910,6 +913,28 @@ before the four-channel split (green from 2014, fhv from 2015), so it cannot tra
 channel-hour model, and it would add ~20 GB raw to a trial with a fixed OneLake budget. The
 critical path stays 2019-02 → 2026-07 plus the August replay. Revisit only if a total-only model
 or a longer history becomes a product requirement.
+
+### D40 - Four-week product horizon `[decided]`
+
+The product horizon is **672 h (4 weeks)**, issued hourly; `conf/forecast.json` sets
+`product_horizon=672` and `raw_steps=675`. The levels are hour (672), day (28) and week (4). The
+config validator accepts any positive multiple of 168, and `schema.level_max_h(product_horizon)`
+derives the per-level `h` range; the temporal reconciliation already aggregates `horizon // 168`
+week blocks.
+
+Consequences:
+
+- **Retrain is mandatory.** The v6 champion was tuned with `h=171`; the new model retunes with
+  `h=675`, refits on train + val, rewrites `forecast_calibration` and is re-evaluated. The live v6
+  remains the 168-hour product until that run lands.
+- **Evaluation caveat.** The val window (8 weeks) yields two non-overlapping 4-week origins and
+  August (31 days) yields one; interval coverage must be measured with rolling origins
+  (`scripts/evaluate_intervals.py`). The current conformal sampler pools the 8-week residuals and
+  applies the same quantile at every horizon; #41 is the follow-up.
+- **Model name.** The registered model keeps the historical name `demand_168h`; the name is a
+  label, not the horizon.
+- **Gold features.** `gold_features` stays a 168-hour evaluation/serving contract (D23/D36); it is
+  not the model input.
 
 ## 4. Formal definitions
 

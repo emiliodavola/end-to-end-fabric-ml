@@ -46,7 +46,7 @@
 - **Gold**: `lh_gold` built and validated on 2026-12-05 from `silver_trips` and
   `conf/reference/`. `Build_Gold` produced `gold_code_lookup` (41), `gold_taxi_zone` (265),
   `gold_demand_hourly` (262,816 = 4 × 65,704 existing hours), `gold_demand_daily` (10,952 = 4 ×
-  2,738 days) and `gold_features` (1,830,528 = 2,724 origins × 168 × 4) for 2019-02 → 2026-07.
+  2,738 days) and `gold_features` (1,830,528 = 2,724 origins × 168 × 4; the feature/eval contract) for 2019-02 → 2026-07.
   `Validate_Gold` passed the dimensions, hourly↔silver reconciliation, total coherence, daily
   coherence, DST (7 fold hours flagged, 8 spring gaps omitted) and the feature leakage test.
 - **Analytics (consumer workspace, D33)**: `ws_analytics_dev` created on 2026-12-05 with the `ml` and
@@ -60,7 +60,8 @@
   `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); `Serve_Forecast`
   issued 880 rows for origin `2026-08-01 06:00`, wrote `forecast_watermark`, exposed
   `gold_predictions` through the `lh_gold` shortcut and is scheduled hourly. The August evaluation
-  is pending the replay (D9).
+  is pending the replay (D9). The configured product horizon is **672 h (4 weeks, D40)**; the live
+  v6 is the 168-hour product until the retrain runs.
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
   gold bulk build deliberately stops at 2026-07 (`conf/gold.json`). The ledger, slot planner and
   status/quarantine rules live in `scripts/replay.py`. If the full 31-day window cannot start by
@@ -96,7 +97,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-05 | CI on GitHub Actions (`.github/workflows/ci.yml`) | `ruff`, `mypy` and `pytest` on every pull request and `main` push with the committed `uv.lock`; no Azure/Fabric credentials, actions pinned to commit SHAs. |
 | 2026-12-05 | Branch protection via ruleset `main: require CI` | Requires the `Lint, type-check and test` check on `main`; no approvals or bypass, so a single maintainer can merge after CI passes. |
 | 2026-12-05 | Analytics consumer workspace `ws_analytics_dev` (D33) | Separate workspace + `ml/lh_analytics`; reads `lh_gold` by four-part reference without copying data; `Analytics_Smoke` and `Validate_Analytics` passed. |
-| 2026-12-05 | Hourly 168-hour forecast (#27, revised D23) | `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; `gold_predictions` in `lh_analytics`, exposed in `lh_gold` via a shortcut. |
+| 2026-12-05 | Hourly 4-week (672-hour) forecast (#27, D40) | `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; `gold_predictions` in `lh_analytics`, exposed in `lh_gold` via a shortcut. |
 | 2026-12-06 | Forecast Environment published on Runtime 2.0 | `Forecast_Environment` pins the Nixtla stack and the `fabric_forecast` wheel; the live publish takes ~7–9 minutes. |
 | 2026-12-06 | Training smoke and registry | `Train_Forecast` selected `B_postcovid`/`xgb` (version 4) and wrote `forecast_calibration`; the full-budget run followed on 2026-12-07. |
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
@@ -126,7 +127,7 @@ conf/
   ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
   silver.json       # silver builder config (services, month range, target table, reset flag)
   gold.json         # gold builder config (services, month range, horizon, D_max, reset flag)
-  forecast.json     # forecast config (splits A/B/C, cv, selection, h=171, product_horizon=168)
+  forecast.json     # forecast config (splits A/B/C, cv, selection, h=675, product_horizon=672)
   forecast-requirements.in    # direct forecast stack dependencies
   forecast-requirements.lock  # full export resolved for Linux x86_64, Python 3.13
   fabric-versions.json        # generated snapshot of Fabric platform versions
@@ -340,8 +341,8 @@ uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_anal
 
 | Module | Responsibility |
 |---|---|
-| `config.py` | load and validate `conf/forecast.json` (splits A/B/C, CV, selection, `raw_steps=171`, `product_horizon=168`) |
-| `horizon.py` | `ForecastOrigin` (`H`, `f=H-3h`, `H+1`, 171) and `forecast_path` (predict 171, keep the last 168) |
+| `config.py` | load and validate `conf/forecast.json` (splits A/B/C, CV, selection, `raw_steps=675`, `product_horizon=672`) |
+| `horizon.py` | `ForecastOrigin` (`H`, `f=H-3h`, `H+1`, 675) and `forecast_path` (predict 675, keep the last 672) |
 | `series.py` | `gold_demand_hourly` → complete UTC hourly grid; New York calendar features; fall-back convention |
 | `tune.py` | `AutoMLForecast` construction, conformal `PredictionIntervals`, tuned-config extraction |
 | `train.py` | `fit_selection(train)` and `fit_final(train+val)`; never August |
@@ -423,7 +424,7 @@ version 3; the calibration rerun completed and registered **version 4** with
 candidate was evaluated but did not beat the tuned winner, so the selected feature space omits 168.
 Load the champion with `models:/demand_168h/Production` (or read `model_uri` from the summary).
 August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
-2026-08-01 03:00, so there is no full 168-hour window until the replay (D9) runs.
+2026-08-01 03:00, so there is no full 672-hour window until the replay (D9) runs.
 
 **Full-budget run (2026-12-07)**: the first attempt tuned a new champion (`B_postcovid`/`lgb`) but
 failed at the final calibration write with `[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields
@@ -444,7 +445,7 @@ calibration table now belong to the same champion. Evidence:
 
 `Serve_Forecast` runs the product job: read `gold_demand_hourly`, derive the latest finalized hour,
 compute `H = f + 3h`, acquire the lease, load `models:/demand_168h/Production`, update the champion
-with the new hours, predict 171, keep the last 168, reconcile, validate and write
+with the new hours, predict 675, keep the last 672, reconcile, validate and write
 `gold_predictions` in `lh_analytics`. A second run for the same origin is skipped.
 
 The live validation on 2026-12-06:
@@ -510,7 +511,7 @@ just destroy dataplatform ws_dataplatform_dev -- --yes
 
 ## Forecast dashboard (external app)
 
-The reconciled 168-hour path is read from the Fabric SQL analytics endpoint by a Streamlit app
+The reconciled path is read from the Fabric SQL analytics endpoint by a Streamlit app
 outside Fabric (D13). It is not part of the ML critical path and is not hosted in Fabric.
 
 ```powershell
@@ -855,7 +856,7 @@ expressed in Git and must be enabled once:
       null-zone rate, duplicate sample and the fhvhv total formula.
 - [x] Build gold: hourly and daily aggregates, DST grid, origin-relative features, lag-7 baseline;
       load `conf/reference/` into `gold_code_lookup`/`gold_taxi_zone`.
-- [x] Train the 168-hour hourly forecast (#27): `AutoMLForecast` tuning, `MLForecast` registry,
+- [x] Train the 4-week (672-hour) forecast (#27, D40): `AutoMLForecast` tuning, `MLForecast` registry,
       hourly batch pipeline, hierarchical reconciliation and conformal 85/90 intervals (D21/D22/D23)
       — code, smoke training, registry, serving, watermark and shortcut are live (2026-12-06).
 - [x] Run the **full-budget** training (`SMOKE = False`) — completed 2026-12-07

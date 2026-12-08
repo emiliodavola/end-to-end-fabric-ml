@@ -1,4 +1,4 @@
-"""Horizon alignment for the hourly 168-hour product.
+"""Horizon alignment for the hourly forecast product.
 
 The product window is fixed by the #28 contract: at issuance hour ``H`` the last
 finalized hour is ``f = H - (D_max + 1)``; the model predicts ``171`` steps and
@@ -28,7 +28,7 @@ class ForecastOrigin:
     Attributes:
         issuance_hour: Hour ``H`` in UTC, truncated to the hour.
         d_max_hours: Maximum trip duration that defines the finalization lag.
-        product_horizon: Number of retained hourly steps (168).
+        product_horizon: Number of retained hourly steps (default 168).
     """
 
     issuance_hour: datetime

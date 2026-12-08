@@ -1,4 +1,4 @@
-"""Shared forecast library for the hourly 168-hour product.
+"""Shared forecast library for the hourly forecast product.
 
 The package is imported by the Fabric training and serving notebooks. It is
 built into a pure-Python wheel (``py3-none-any``) and attached to the

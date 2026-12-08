@@ -33,7 +33,7 @@ def prediction_intervals(n_windows: int, h: int) -> Any:
 
     Args:
         n_windows: Calibration windows.
-        h: Calibration horizon (``raw_steps = 171``).
+        h: Calibration horizon (``raw_steps``).
 
     Returns:
         An ``mlforecast.PredictionIntervals`` instance.
