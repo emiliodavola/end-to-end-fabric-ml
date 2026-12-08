@@ -171,6 +171,7 @@ scripts/
   status.py         # read-only workspace/items/runs/serving summary
   destroy.py        # guarded workspace teardown (exact name + --yes)
   dashboard.py      # dashboard data contract over the SQL endpoint
+  evaluate_intervals.py  # coverage/pinball report over gold_predictions + gold_demand_hourly
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
   schedule_forecast.py  # hourly Serve_Forecast schedule
   versions.py       # Fabric platform version snapshot
@@ -529,6 +530,26 @@ series as a line chart with the 85/90 bands; the table below uses one decimal an
 format. It does not show actuals; they live in `gold_demand_hourly`. If the endpoint or the table
 is missing, the app reports the error instead of crashing.
 
+## Interval evaluation
+
+`scripts/evaluate_intervals.py` measures empirical coverage and pinball loss for the 85/90
+intervals. It joins `gold_predictions` with `gold_demand_hourly` in the `lh_gold` SQL endpoint
+(the shortcut exposes the predictions) and groups by level and series.
+
+```powershell
+uv sync --group app
+$env:FABRIC_GOLD_SQL_SERVER = "<dataplatform-host>.datawarehouse.fabric.microsoft.com"
+$env:FABRIC_GOLD_SQL_DATABASE = "lh_gold"
+uv run python scripts/evaluate_intervals.py
+```
+
+Coverage should be close to 85/90; much higher means the bands are conservative, lower means they
+are too narrow. The current design pools the calibration residuals and applies the same quantile at
+every horizon (#41), so the near horizons are likely over-covered and the far ones under-covered.
+Today the live origin has no actual overlap: the August replay (D9) must produce the month first.
+Validation coverage also needs persisted validation predictions with intervals; that is a
+follow-up.
+
 ## From zero to gold
 
 The setup steps above end at a deployed workspace with the configs and reference data in place.
@@ -863,6 +884,7 @@ expressed in Git and must be enabled once:
       `overwriteSchema`/`float64` calibration fix.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Then monitoring (D10), after the replay (D9) and the August evaluation.
+- [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
 - [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.

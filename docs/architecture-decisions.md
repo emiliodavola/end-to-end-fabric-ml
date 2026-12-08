@@ -997,6 +997,7 @@ scripts/replay.py       # replay ledger + slot planner (tested); the Fabric pipe
 scripts/status.py       # read-only workspace/items/runs/serving summary
 scripts/destroy.py      # guarded workspace teardown (exact name + --yes)
 scripts/dashboard.py    # dashboard data contract over the SQL endpoint
+scripts/evaluate_intervals.py  # coverage/pinball report over the predictions and actuals
 scripts/fabric_cli.py   # shared fab wrapper
 justfile                # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
@@ -1021,6 +1022,8 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
       implemented in `app/`; not hosted in Fabric).
 - [x] Zone flow: **deferred** (2026-12-07); it stays an exploration notebook and does not ship as a
       gold artifact in phase 1.
+- [ ] Interval calibration: measure coverage/pinball (#41) and implement horizon-aware conformal
+      calibration; today the calibration residuals are pooled across the 8-week path.
 - [ ] Hosting for the external dashboard (local today; D13 keeps it outside Fabric).
 
 ## 8. Glossary
