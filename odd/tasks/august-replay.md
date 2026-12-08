@@ -25,7 +25,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
-| T4 | S3 | inline | pending | 2026-07 equivalence |
+| T4 | S3 | inline | partial: parameterized test tables/chunk root; bounded 2026-07-01 run pending | `(this commit)` |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
@@ -122,3 +122,14 @@ The cross-lakehouse four-part writes work from the `lh_bronze` default notebook 
 this path), and the naive-timestamp write path (m4) ran without error. The gold values themselves
 still need the T4 equivalence; the full accelerated pass over the remaining 11,900 rows is the next
 long run, and the serving watermark advances only once the month is complete.
+
+L11 (2026-12-08): T4 implemented. `Prepare_Replay` takes `REPLAY_ROOT` (default `Files/_replay`) so
+July can be split to `Files/_replay_july` without touching the August chunks, and writes
+`prepare_summary_<month>.json`. `Replay_August` takes `REPLAY_ROOT` and `TABLE_SUFFIX`; the silver,
+gold, ledger and watermark names are suffixed, and the gold/silver writer creates the test tables
+when they do not exist (the production tables are untouched). The new `Validate_Replay` notebook
+compares one day of the replay tables against the bulk tables with `exceptAll` in both directions
+(gold: all columns and keys; silver: per-service rows, valid rows, duration and fare sums) and
+writes `validate_summary.json`. The bounded T4 run is 2026-07-01 with all services (108 slices to
+finalize the last July 1 hour at 02:45 on July 2), followed by `Validate_Replay` for that day. The
+full-month equivalence and the 2026-07 month drill stay after the bounded run passes.

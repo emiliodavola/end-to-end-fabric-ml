@@ -60,7 +60,7 @@ def test_prepare_replay_splits_the_month_into_slot_chunks() -> None:
     assert "d37ci6vzurychx.cloudfront.net/trip-data" in source
     assert 'partitionBy("slice_label")' in source
     assert "Files/_replay" in source
-    assert "prepare_summary.json" in source
+    assert "prepare_summary_" in source
 
 
 def test_prepare_replay_declares_the_bronze_lakehouse() -> None:
@@ -94,6 +94,8 @@ def test_replay_notebook_has_slice_parameters() -> None:
     assert 'SERVICE: str = ""' in source
     assert 'SLICE_LABEL: str = ""' in source
     assert 'REPLAY_END: str = "2026-09-01T0245"' in source
+    assert 'REPLAY_ROOT: str = "Files/_replay"' in source
+    assert 'TABLE_SUFFIX: str = ""' in source
     assert "D_MAX_SECONDS" in source
     assert "slice_" in source
 
@@ -122,3 +124,21 @@ def test_replay_notebook_writes_gold_from_a_service_watermark() -> None:
     assert "is_clock_only" in source
     assert "replay_month_bounds" in source
     assert "previous_done_label" not in source
+
+
+def test_validate_replay_platform() -> None:
+    """The equivalence notebook is a Notebook with a logical id."""
+    metadata = platform("Validate_Replay")
+    assert metadata["metadata"]["type"] == "Notebook"
+    assert metadata["metadata"]["displayName"] == "Validate_Replay"
+    assert metadata["config"]["logicalId"]
+
+
+def test_validate_replay_compares_gold_and_silver() -> None:
+    """The equivalence test diffs the replay tables against the bulk ones."""
+    source: str = text("Validate_Replay")
+    assert "exceptAll" in source
+    assert "gold_demand_hourly" in source
+    assert "silver_trips" in source
+    assert "TABLE_SUFFIX" in source
+    assert "validate_summary.json" in source

@@ -174,7 +174,13 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
             "replace_value": {"DEV": "bronze-id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_August"],
+            "item_name": [
+                "Ingest_Bronze",
+                "Enable_Bronze_CDF",
+                "Prepare_Replay",
+                "Replay_August",
+                "Validate_Replay",
+            ],
         },
         {
             "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
@@ -199,6 +205,7 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
                 "Build_Gold",
                 "Validate_Gold",
                 "Replay_August",
+                "Validate_Replay",
             ],
         },
     ]

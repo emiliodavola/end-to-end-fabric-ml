@@ -28,6 +28,8 @@ RETRY_CAP: int = 3
 LEASE_MINUTES: int = 120
 STOP_ON_ERROR: bool = True
 RUN_ID: str = ""
+REPLAY_ROOT: str = "Files/_replay"
+TABLE_SUFFIX: str = ""
 
 # CELL ********************
 
@@ -52,10 +54,10 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-SILVER_TABLE: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
-GOLD_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
-LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
-WATERMARK_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark"
+SILVER_TABLE: str = f"ws_dataplatform_dev.lh_silver.dbo.silver_trips{TABLE_SUFFIX}"
+GOLD_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly{TABLE_SUFFIX}"
+LEDGER_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger{TABLE_SUFFIX}"
+WATERMARK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark{TABLE_SUFFIX}"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 TIMEZONE: str = "America/New_York"
 LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
@@ -806,12 +808,12 @@ def read_slice(service: str, label: str) -> DataFrame:
     Raises:
         FileNotFoundError: If the chunk folder does not exist.
     """
-    mount: str = f"/lakehouse/default/Files/_replay/{service}/slice_label={label}"
+    mount: str = f"/lakehouse/default/{REPLAY_ROOT}/{service}/slice_label={label}"
     if not os.path.exists(mount):
         raise FileNotFoundError(
             f"missing chunk {mount}; run Prepare_Replay for {service} first"
         )
-    return spark.read.parquet(f"Files/_replay/{service}/slice_label={label}")
+    return spark.read.parquet(f"{REPLAY_ROOT}/{service}/slice_label={label}")
 
 
 def write_silver(service: str, label: str, frame: DataFrame) -> int:
@@ -827,6 +829,11 @@ def write_silver(service: str, label: str, frame: DataFrame) -> int:
     """
     canonical: DataFrame = canonical_frame(frame, service)
     count: int = canonical.count()
+    if not spark.catalog.tableExists(SILVER_TABLE):
+        canonical.write.partitionBy("service", "year_month").format("delta").saveAsTable(
+            SILVER_TABLE
+        )
+        return count
     spark.sql(silver_delete_sql(service, label))
     canonical.write.mode("append").format("delta").saveAsTable(SILVER_TABLE)
     return count
@@ -882,6 +889,9 @@ def write_gold(service: str, hours: list[datetime]) -> int:
         .withColumn("is_dst_fold", fold_column)
         .select(*GOLD_COLUMNS)
     )
+    if not spark.catalog.tableExists(GOLD_TABLE):
+        gold.write.format("delta").saveAsTable(GOLD_TABLE)
+        return len(hours)
     gold.createOrReplaceTempView("_replay_hourly")
     spark.sql(
         f"MERGE INTO {GOLD_TABLE} AS target USING _replay_hourly AS source "
@@ -1175,6 +1185,8 @@ def run_ledger() -> dict[str, Any]:
             "end": REPLAY_END,
             "services": list(plan.services),
             "slice_minutes": SLICE_MINUTES,
+            "replay_root": REPLAY_ROOT,
+            "table_suffix": TABLE_SUFFIX,
         },
         "processed": processed,
         "failures": failures,
@@ -1219,6 +1231,8 @@ def main() -> dict[str, Any]:
             "mode": "manual",
             "run_id": run_id,
             "slice_minutes": SLICE_MINUTES,
+            "replay_root": REPLAY_ROOT,
+            "table_suffix": TABLE_SUFFIX,
             **result,
             "finished_at": datetime.now(timezone.utc).isoformat(),
         }

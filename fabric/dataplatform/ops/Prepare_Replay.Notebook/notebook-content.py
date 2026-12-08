@@ -20,6 +20,7 @@
 MONTH: str = "2026-08"
 SERVICES: str = ""
 SLICE_MINUTES: int = 15
+REPLAY_ROOT: str = "Files/_replay"
 
 # CELL ********************
 
@@ -37,7 +38,7 @@ from pyspark.sql import functions as F
 
 BASE_URL: str = "https://d37ci6vzurychx.cloudfront.net/trip-data"
 LANDING_DIR: str = "/lakehouse/default/Files/_landing"
-REPLAY_DIR: str = "/lakehouse/default/Files/_replay"
+
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 PICKUP_COLUMNS: dict[str, str] = {
@@ -49,7 +50,7 @@ PICKUP_COLUMNS: dict[str, str] = {
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(LANDING_DIR, exist_ok=True)
-os.makedirs(REPLAY_DIR, exist_ok=True)
+os.makedirs(f"/lakehouse/default/{REPLAY_ROOT}", exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 
@@ -188,7 +189,7 @@ def prepare_service(service: str) -> dict[str, Any]:
         .withColumn("_batch_id", F.lit(f"{service}-{MONTH}-{uuid.uuid4().hex[:8]}"))
         .withColumn("slice_label", slot_label(F.col(pickup), SLICE_MINUTES))
     )
-    target: str = f"Files/_replay/{service}"
+    target: str = f"{REPLAY_ROOT}/{service}"
     enriched.write.mode("overwrite").partitionBy("slice_label").parquet(target)
     rows: int = enriched.count()
     slots: int = enriched.select("slice_label").distinct().count()
@@ -222,7 +223,7 @@ def main() -> dict[str, Any]:
         "services": results,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(f"{RESULT_DIR}/prepare_summary.json", "w", encoding="utf-8") as handle:
+    with open(f"{RESULT_DIR}/prepare_summary_{MONTH}.json", "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2, default=str)
     return summary
 
@@ -237,7 +238,7 @@ except Exception as exc:
         "error": str(exc),
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(f"{RESULT_DIR}/prepare_summary.json", "w", encoding="utf-8") as handle:
+    with open(f"{RESULT_DIR}/prepare_summary_{MONTH}.json", "w", encoding="utf-8") as handle:
         json.dump(failure, handle, indent=2, default=str)
     print(json.dumps(failure, indent=2, default=str))
     raise
