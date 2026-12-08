@@ -37,15 +37,21 @@ def test_analytics_lakehouse_and_parameterization() -> None:
         "Validate_Analytics",
         "Train_Forecast",
         "Serve_Forecast",
+        "Monitor_Forecast",
     ]
     assert parameterization["environment_name"] == "Forecast_Environment"
-    assert parameterization["environment_items"] == ["Train_Forecast", "Serve_Forecast"]
+    assert parameterization["environment_items"] == [
+        "Train_Forecast",
+        "Serve_Forecast",
+        "Monitor_Forecast",
+    ]
     assert parameterization["lakehouse_items"] == {
         "lh_analytics": [
             "Analytics_Smoke",
             "Validate_Analytics",
             "Train_Forecast",
             "Serve_Forecast",
+            "Monitor_Forecast",
         ]
     }
     assert config["ml"] == {
@@ -61,6 +67,7 @@ def test_analytics_notebook_layout_exists() -> None:
         Path("ml") / "Analytics_Smoke.Notebook",
         Path("ml") / "Train_Forecast.Notebook",
         Path("ml") / "Serve_Forecast.Notebook",
+        Path("ml") / "Monitor_Forecast.Notebook",
         Path("ops") / "Validate_Analytics.Notebook",
     ):
         item: Path = ANALYTICS / relative

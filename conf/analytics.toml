@@ -26,9 +26,10 @@ workspace_name_items = [
     "Validate_Analytics",
     "Train_Forecast",
     "Serve_Forecast",
+    "Monitor_Forecast",
 ]
 environment_name = "Forecast_Environment"
-environment_items = ["Train_Forecast", "Serve_Forecast"]
+environment_items = ["Train_Forecast", "Serve_Forecast", "Monitor_Forecast"]
 
 [parameterization.lakehouse_items]
 lh_analytics = [
@@ -36,6 +37,7 @@ lh_analytics = [
     "Validate_Analytics",
     "Train_Forecast",
     "Serve_Forecast",
+    "Monitor_Forecast",
 ]
 
 # MLflow creates MLExperiment/MLModel items at the workspace root. Bootstrap
