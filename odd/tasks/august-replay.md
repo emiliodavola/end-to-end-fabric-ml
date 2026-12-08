@@ -28,7 +28,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T4 | S3 | inline | pending | 2026-07 equivalence |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
-| T7 | S4, S1, S2, S11, S12 | inline | partial: ledger + lease wired; live August and watermark pending | `cec72c4` |
+| T7 | S4, S1, S2, S11, S12 | inline | partial: ledger claim + service watermark wired; live August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
 ## Log
@@ -78,3 +78,18 @@ done/failed and quarantines at `RETRY_CAP`. Manual mode (`SERVICE` + `SLICE_LABE
 debugging a single slot. Full suite 286 passed. Known limit: an hour finalized while one of its four
 slots is quarantined is not deferred; the readiness/backfill rule stays with the live validation.
 The live August production and the serving watermark advance are still pending.
+
+L8 (2026-12-08): branch rebased onto `main` (which now includes the AGENTS agent-workflow rule,
+PR #67); the commit hashes in the task table before this entry are the pre-rebase history, and the
+branch log is the authority. The independent verifier found two blockers and two majors, fixed here:
+(B1) gold is now **watermark-driven** per service (`gold_replay_watermark`): the missing hours are
+computed from the last written hour to the hour finalized by the slot, so a leading run of
+quarantined slots cannot drop an hour; (B2) the plan ends at `2026-09-01T0245`, the September slots
+are clock-only (no source chunk, no silver) and cap the gold write at August 31 23:00, so the last
+three August hours are produced; (M1) the ledger claim is a conditional MERGE (not done, and not a
+live lease) followed by an ownership read, and done/failed updates only apply while the row still
+owns `run_id`; `MAX_SLICES` defaults to 4 so one cycle advances one slot across the four services;
+the plan validates the span alignment and slot bounds. 9 new tests (watermark backfill, clock-only
+tail, plan end); full suite 295 passed. Remaining: the cross-lakehouse four-part writes (M2) and the
+naive-timestamp/JVM-timezone assumption (m4) still need a live Fabric run, and S4 (August produced,
+serving watermark advances) stays pending that run.
