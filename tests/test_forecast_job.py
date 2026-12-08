@@ -72,7 +72,7 @@ def test_job_produces_the_schema_and_alignment() -> None:
         load_forecast_config(ROOT / "conf" / "forecast.json"),
         num_samples=200,
         issued_at=datetime(2026, 8, 1, 12, 5, tzinfo=UTC),
-        model_uri="models:/demand_168h@champion",
+        model_uri="models:/demand@champion",
         run_id="run-1",
     )
     assert len(result.predictions) == 5 * (168 + 7 + 1)

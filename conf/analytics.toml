@@ -43,5 +43,5 @@ lh_analytics = [
 # moves an existing root item automatically (idempotent).
 [ml]
 folder = "ml/registry"
-experiment = "demand_168h"
-model = "demand_168h"
+experiment = "demand"
+model = "demand"

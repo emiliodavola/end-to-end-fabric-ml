@@ -9,11 +9,11 @@ import pytest
 def test_registry_settings_reads_the_block() -> None:
     """The folder, experiment and model come from the [ml] block."""
     folder, experiment, model = ml_registry.registry_settings(
-        {"folder": "ml/registry", "experiment": "demand_168h", "model": "demand_168h"}
+        {"folder": "ml/registry", "experiment": "demand", "model": "demand"}
     )
     assert folder == "ml/registry"
-    assert experiment == "demand_168h"
-    assert model == "demand_168h"
+    assert experiment == "demand"
+    assert model == "demand"
 
 
 def test_registry_settings_requires_all_values() -> None:

@@ -55,7 +55,7 @@ def valid_frame() -> pd.DataFrame:
         frame,
         ORIGIN,
         issued_at=datetime(2026, 8, 1, 12, 5, tzinfo=UTC),
-        model_uri="models:/demand_168h@champion",
+        model_uri="models:/demand@champion",
         run_id="run-1",
         created_at=datetime(2026, 8, 1, 12, 6, tzinfo=UTC),
     )

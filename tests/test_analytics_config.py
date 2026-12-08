@@ -50,8 +50,8 @@ def test_analytics_lakehouse_and_parameterization() -> None:
     }
     assert config["ml"] == {
         "folder": "ml/registry",
-        "experiment": "demand_168h",
-        "model": "demand_168h",
+        "experiment": "demand",
+        "model": "demand",
     }
 
 

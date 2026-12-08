@@ -185,8 +185,8 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
   ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
   lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
 - **Deployment**: `fabric-cicd` from `fabric/<profile>/` (`dataplatform`, `analytics`); workspace Git integration is optional.
-- **Model**: 4-week (672-hour) forecast (#27, D40; the registered model keeps the historical name `demand_168h`): `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; predictions in `lh_analytics`, exposed in `lh_gold` via a shortcut.
-- **Registry**: Fabric MLflow creates the experiment/model at the root; bootstrap keeps them in `ml/registry`. Aliases are unavailable (404), so the physical reference is the `Production` stage (`models:/demand_168h/Production`); `@champion` is the logical name.
+- **Model**: 4-week (672-hour) forecast (#27, D40; the registered model is `demand`): `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; predictions in `lh_analytics`, exposed in `lh_gold` via a shortcut.
+- **Registry**: Fabric MLflow creates the experiment/model at the root; bootstrap keeps them in `ml/registry`. Aliases are unavailable (404), so the physical reference is the `Production` stage (`models:/demand/Production`); `@champion` is the logical name.
 - **Platform versions**: `scripts/versions.py` snapshots capacity, workspace runtimes and the Runtime 2.0 component matrix into `conf/fabric-versions.json` and `docs/fabric-versions.md`.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
 

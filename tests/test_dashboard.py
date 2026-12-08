@@ -97,7 +97,7 @@ def _engine(tmp_path: Path) -> Engine:
                 "base_y_hat": row["y_hat"],
                 "variant": row.get("variant", "reconciled"),
                 "reconciliation": "bottom_up",
-                "model_uri": "models:/demand_168h/Production",
+                "model_uri": "models:/demand/Production",
                 "run_id": "run-1",
                 "created_at": "2026-08-01T02:00:00",
             }

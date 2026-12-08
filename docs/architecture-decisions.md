@@ -523,7 +523,7 @@ Registry aliases:
 **Implementation note (#31)**: the live smoke on 2026-12-06 showed that Fabric's managed MLflow
 returns **404** on the registered-model alias endpoint. The training notebook still attempts
 `set_registered_model_alias`; on failure it assigns the `Production` stage and records the physical
-`model_uri` (`models:/demand_168h/Production`). `@champion` remains the logical contract; the
+`model_uri` (`models:/demand/Production`). `@champion` remains the logical contract; the
 serving job resolves the physical URI from the training summary until Fabric exposes aliases.
 
 The registered artifact is the winning `MLForecast` produced by the `AutoMLForecast` tuning; its
@@ -569,7 +569,7 @@ retired as a misread of the product cadence.
 - **Origin-relative by construction**: the recursive `MLForecast` uses its own past values up to
   the origin; no target-relative `y[t−k]` is used for `h > 1`.
 - **Inference**: load the registered champion (the physical URI recorded by training;
-  `models:/demand_168h/Production` when aliases are unavailable, D22), call
+  `models:/demand/Production` when aliases are unavailable, D22), call
   `update(new observations since the model's train end)`, `predict(171, level=[85, 90])` and
   keep the last 168 steps (`H+1 … H+168`, #28). The conformal calibration is saved with the model;
   no retraining per hour.
@@ -931,8 +931,7 @@ Consequences:
   August (31 days) yields one; interval coverage must be measured with rolling origins
   (`scripts/evaluate_intervals.py`). The current conformal sampler pools the 8-week residuals and
   applies the same quantile at every horizon; #41 is the follow-up.
-- **Model name.** The registered model keeps the historical name `demand_168h`; the name is a
-  label, not the horizon.
+- **Model name.** The registered model is `demand`; the name is a label, not the horizon.
 - **Gold features.** `gold_features` stays a 168-hour evaluation/serving contract (D23/D36); it is
   not the model input.
 
