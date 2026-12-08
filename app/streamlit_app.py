@@ -41,6 +41,11 @@ import dashboard  # noqa: E402
 SCHEMA: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
 LEVELS: tuple[str, ...] = ("hour", "day", "week")
 NUMERIC_COLUMNS: tuple[str, ...] = ("y_hat", "lo_85", "hi_85", "lo_90", "hi_90")
+# d3-format gives 1,234.5; swap the separators to 1.234,5 for the axis labels.
+EURO_LABEL_EXPR: str = (
+    "replace(replace(replace(format(datum.value, ',.1f'), "
+    "regexp(',', 'g'), 'X'), regexp('[.]', 'g'), ','), regexp('X', 'g'), '.')"
+)
 
 
 def fabric_engine() -> Engine:
@@ -117,21 +122,31 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
         alt.Chart(rows)
         .mark_area(opacity=0.15)
         .encode(
-            x=alt.X("h:Q", title=x_title),
-            y=alt.Y("lo_90:Q", title="Trips (forecast)"),
+            x=alt.X("h:Q", title=x_title, axis=alt.Axis(format="d")),
+            y=alt.Y(
+                "lo_90:Q",
+                title="Trips (forecast)",
+                axis=alt.Axis(format=",.1f", labelExpr=EURO_LABEL_EXPR),
+            ),
             y2="hi_90:Q",
         )
     )
     band_85 = (
         alt.Chart(rows)
         .mark_area(opacity=0.15, color="gray")
-        .encode(x="h:Q", y="lo_85:Q", y2="hi_85:Q")
+        .encode(x="h:Q", y=alt.Y("lo_85:Q", axis=None), y2="hi_85:Q")
     )
-    line = alt.Chart(rows).mark_line(point=True).encode(x="h:Q", y="y_hat:Q")
+    line = alt.Chart(rows).mark_line(point=True).encode(x="h:Q", y=alt.Y("y_hat:Q", axis=None))
     chart = band_90 + band_85 + line
     if len(rows) == 1:
         chart = chart + (
-            alt.Chart(rows).mark_rule(color="black").encode(x="h:Q", y="lo_90:Q", y2="hi_90:Q")
+            alt.Chart(rows)
+            .mark_rule(color="black")
+            .encode(
+                x=alt.X("h:Q", axis=None),
+                y=alt.Y("lo_90:Q", axis=None),
+                y2="hi_90:Q",
+            )
         )
     st.altair_chart(chart, use_container_width=True)
     st.caption(f"{series}: line is the point forecast; bands are the 85% (gray) and 90% intervals.")
