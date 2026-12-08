@@ -174,7 +174,7 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
             "replace_value": {"DEV": "bronze-id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Ingest_Bronze", "Enable_Bronze_CDF"],
+            "item_name": ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_August"],
         },
         {
             "find_value": bootstrap.DEFAULT_LAKEHOUSE_PATTERN,
@@ -193,7 +193,13 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
             "find_value": "ws_dataplatform_dev",
             "replace_value": {"DEV": "ws_dataplatform_dev"},
             "item_type": "Notebook",
-            "item_name": ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold"],
+            "item_name": [
+                "Build_Silver",
+                "Validate_Silver",
+                "Build_Gold",
+                "Validate_Gold",
+                "Replay_August",
+            ],
         },
     ]
     assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(

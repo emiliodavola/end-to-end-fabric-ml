@@ -1,0 +1,251 @@
+# Fabric notebook source
+
+# METADATA ********************
+
+# META {
+# META   "kernel_info": {
+# META     "name": "synapse_pyspark"
+# META   },
+# META   "dependencies": {
+# META     "lakehouse": {
+# META       "default_lakehouse": "00000000-0000-0000-0000-000000000000",
+# META       "default_lakehouse_name": "lh_bronze",
+# META       "default_lakehouse_workspace_id": "00000000-0000-0000-0000-000000000000"
+# META     }
+# META   }
+# META }
+
+# PARAMETERS CELL ********************
+
+MONTH: str = "2026-08"
+SERVICES: str = ""
+SLICE_MINUTES: int = 15
+
+# CELL ********************
+
+# Pre-split the August monthly files into one parquet folder per 15-minute slot (D9).
+import json
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+from urllib.request import Request, urlopen
+
+from pyspark.sql import Column, DataFrame
+from pyspark.sql import functions as F
+
+BASE_URL: str = "https://d37ci6vzurychx.cloudfront.net/trip-data"
+LANDING_DIR: str = "/lakehouse/default/Files/_landing"
+REPLAY_DIR: str = "/lakehouse/default/Files/_replay"
+RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
+DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
+PICKUP_COLUMNS: dict[str, str] = {
+    "yellow": "tpep_pickup_datetime",
+    "green": "lpep_pickup_datetime",
+    "fhv": "pickup_datetime",
+    "fhvhv": "pickup_datetime",
+}
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+os.makedirs(LANDING_DIR, exist_ok=True)
+os.makedirs(REPLAY_DIR, exist_ok=True)
+os.makedirs(RESULT_DIR, exist_ok=True)
+
+
+def service_list(raw: str) -> list[str]:
+    """Parse the service parameter, defaulting to the four channels.
+
+    Args:
+        raw: Comma-separated service names; empty for the default set.
+
+    Returns:
+        The validated service names.
+
+    Raises:
+        ValueError: If a name is unknown.
+    """
+    names: list[str] = [part.strip() for part in raw.split(",") if part.strip()]
+    selected: list[str] = names or list(DEFAULT_SERVICES)
+    unknown: list[str] = [name for name in selected if name not in PICKUP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown services: {unknown}")
+    return selected
+
+
+def source_url(service: str, month: str) -> str:
+    """Build the official monthly parquet URL for one service.
+
+    Args:
+        service: Channel name.
+        month: ``YYYY-MM`` month.
+
+    Returns:
+        The CloudFront URL.
+    """
+    return f"{BASE_URL}/{service}_tripdata_{month}.parquet"
+
+
+def download(url: str, destination: str) -> int:
+    """Download a monthly parquet file with retries.
+
+    Args:
+        url: Source URL.
+        destination: Local landing path.
+
+    Returns:
+        The downloaded size in bytes.
+
+    Raises:
+        RuntimeError: If the three attempts fail or the response is empty.
+    """
+    request: Request = Request(url, headers={"User-Agent": "end-to-end-fabric-ml/0.1 replay"})
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=300) as response:
+                expected: int = int(response.headers.get("Content-Length", "0") or 0)
+                written: int = 0
+                with open(destination, "wb") as handle:
+                    while True:
+                        chunk: bytes = response.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        written += len(chunk)
+            if expected and written != expected:
+                raise ValueError(f"size mismatch: {written} != {expected}")
+            if written == 0:
+                raise RuntimeError(f"empty download: {url}")
+            return written
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"download failed: {url}")
+
+
+def slot_timestamp(column: Column, slice_minutes: int) -> Column:
+    """Return the slot start of a pickup timestamp.
+
+    Args:
+        column: Naive local pickup timestamp.
+        slice_minutes: Slot width in minutes.
+
+    Returns:
+        The slot start timestamp.
+    """
+    seconds: int = slice_minutes * 60
+    epoch = F.floor(F.unix_timestamp(column) / seconds) * seconds
+    return F.to_timestamp(F.from_unixtime(epoch))
+
+
+def slot_label(column: Column, slice_minutes: int) -> Column:
+    """Return the path-safe slot label of a pickup timestamp.
+
+    Args:
+        column: Naive local pickup timestamp.
+        slice_minutes: Slot width in minutes.
+
+    Returns:
+        The label column, for example ``2026-08-01T0015``.
+    """
+    start: Column = slot_timestamp(column, slice_minutes)
+    return F.concat(
+        F.date_format(start, "yyyy-MM-dd"),
+        F.lit("T"),
+        F.date_format(start, "HHmm"),
+    )
+
+
+def prepare_service(service: str) -> dict[str, Any]:
+    """Download one month, enrich it and write its per-slot chunks.
+
+    Args:
+        service: Channel name.
+
+    Returns:
+        The per-service summary.
+    """
+    url: str = source_url(service, MONTH)
+    local_path: str = f"{LANDING_DIR}/{service}_{MONTH}.parquet"
+    relative_path: str = f"Files/_landing/{service}_{MONTH}.parquet"
+    if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+        size_bytes: int = os.path.getsize(local_path)
+        reused: bool = True
+    else:
+        size_bytes = download(url, local_path)
+        reused = False
+    pickup: str = PICKUP_COLUMNS[service]
+    raw: DataFrame = spark.read.parquet(relative_path)
+    null_pickup: int = raw.where(F.col(pickup).isNull()).count()
+    enriched: DataFrame = (
+        raw.where(F.col(pickup).isNotNull())
+        .withColumn("service", F.lit(service))
+        .withColumn("year_month", F.lit(MONTH))
+        .withColumn("_source_url", F.lit(url))
+        .withColumn("_etag", F.lit(""))
+        .withColumn("_ingested_at", F.lit(datetime.now(timezone.utc).isoformat()))
+        .withColumn("_batch_id", F.lit(f"{service}-{MONTH}-{uuid.uuid4().hex[:8]}"))
+        .withColumn("slice_label", slot_label(F.col(pickup), SLICE_MINUTES))
+    )
+    target: str = f"Files/_replay/{service}"
+    enriched.write.mode("overwrite").partitionBy("slice_label").parquet(target)
+    rows: int = enriched.count()
+    slots: int = enriched.select("slice_label").distinct().count()
+    return {
+        "service": service,
+        "source_url": url,
+        "size_bytes": size_bytes,
+        "landing_reused": reused,
+        "rows": rows,
+        "slots": slots,
+        "dropped_null_pickup": null_pickup,
+        "target": target,
+    }
+
+
+def main() -> dict[str, Any]:
+    """Pre-split every selected service and write the summary.
+
+    Returns:
+        The preparation summary.
+    """
+    services: list[str] = service_list(SERVICES)
+    results: list[dict[str, Any]] = []
+    for service in services:
+        print(f"Preparing {service} {MONTH}...")
+        results.append(prepare_service(service))
+    summary: dict[str, Any] = {
+        "status": "ok",
+        "month": MONTH,
+        "slice_minutes": SLICE_MINUTES,
+        "services": results,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(f"{RESULT_DIR}/prepare_summary.json", "w", encoding="utf-8") as handle:
+        json.dump(summary, handle, indent=2, default=str)
+    return summary
+
+
+try:
+    result = main()
+    print(json.dumps(result, indent=2, default=str))
+except Exception as exc:
+    failure: dict[str, Any] = {
+        "status": "failed",
+        "month": MONTH,
+        "error": str(exc),
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(f"{RESULT_DIR}/prepare_summary.json", "w", encoding="utf-8") as handle:
+        json.dump(failure, handle, indent=2, default=str)
+    print(json.dumps(failure, indent=2, default=str))
+    raise
+
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
