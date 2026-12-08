@@ -394,14 +394,21 @@ requires an authenticated `fab` session and is not part of CI.
 1. tunes `AutoMLForecast` per scheme (`A_full`, `B_postcovid`) with the smoke or full budget;
 2. reports per-family MASE per channel, WAPE per level and rolling-origin MASE on `val`;
 3. refits the winning scheme/family on `train + val` (never August);
-4. registers the winning `MLForecast` as `demand` and attempts the `@champion` alias;
-5. evaluates the champion once on August as a walk-forward (`update`, no refit) when August is
+4. writes `forecast_monitoring_baseline` from the **out-of-sample** `val` windows (the model fitted
+   on `train` predicting `val`), one median `R_k` per series;
+5. registers the winning `MLForecast` as `demand`, evaluates the D22 promotion guards on the
+   August holdout and promotes only on a win; otherwise the candidate stays in `Staging`;
+6. evaluates the challenger once on August as a walk-forward (`update`, no refit) when August is
    available.
 
 `SMOKE = False` at the top of the notebook selects the full budget (`num_samples=40`,
 `timeout=1200`, `n_windows=8`); set it to `True` for the smoke budget (`5`/`300`/`3`). The summary
 is written to `lh_analytics/Files/_train_log/summary.json`; the final refit also writes the
-held-out `forecast_calibration` table used by serving.
+held-out `forecast_calibration` table used by serving, but **only when the candidate is promoted**
+(or on a bootstrap run): a staged candidate must not change the intervals of the serving model.
+The summary keeps `champion` pointing at the model that serves, records the newly trained
+`candidate`, the `promotion` decision (`action`, `reason`, `challenger_r`, `champion_r`,
+`dm_pvalue`) and the previous `champion_prev`.
 
 The notebook metadata carries an `environment` block with placeholder GUIDs; the generated
 `parameter.yml` rewrites `environmentId` to `$items.Environment.Forecast_Environment.$id` and
@@ -417,8 +424,10 @@ uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebo
 MLflow uses the Fabric-managed experiment `demand`; the registered model is `demand` with
 the `@champion` alias as the logical name. Fabric returns **404** on the alias endpoint, so the
 notebook falls back to the `Production` stage and records the physical `model_uri`. The experiment
-and model items are kept in `ml/registry` by `bootstrap.py`/`scripts/ml_registry.py`; no
-`champion_prev` exists at bootstrap.
+and model items are kept in `ml/registry` by `bootstrap.py`/`scripts/ml_registry.py`. On a
+promotion the previously serving version is moved to `Archived` and recorded as `champion_prev` in
+the summary for a one-step rollback; a bootstrap run (no serving champion) promotes the first full
+run.
 
 **Live smoke and calibration (2026-12-06)**: the first job completed in ~17 min and registered
 version 3; the calibration rerun completed and registered **version 4** with
@@ -494,6 +503,54 @@ still required for the calibrated 4-week product; the force is for operations an
 Verify with `scripts/status.py --profile analytics --json` (the `serving` summary carries `rows` and
 `level_counts`) and the dashboard (`week` shows 4 points). If the CLI rejects the parameter type,
 set `FORCE_REISSUE = True` in the notebook, redeploy, run, and set it back to `False`.
+
+## Monitoring, retraining trigger and guarded promotion (#37)
+
+`Monitor_Forecast` runs in `ws_analytics_dev` with the same `Forecast_Environment`. It reads the
+hourly reconciled predictions (`gold_predictions`, latest `origin` per target hour) and the
+finalized demand (`gold_demand_hourly`), rebuilds the UTC model series, attaches the lag-7 baseline
+and computes, per series and non-overlapping 24-hour UTC window:
+
+`R_k = sum |y - y_hat| / sum |y - y_lag7|`
+
+The alert is evaluated **per series** (never summed across channels, D21): the total is
+informational because it is coherent with the channels. Only the hourly level is alerted; a
+day/week window holds one aggregate point and its `R_k` is noise. The threshold is
+`(1 + delta) * r0` with `delta = 20 %` and `N = 3` consecutive windows, where `r0` is the median
+`R_k` of the out-of-sample `val` windows stored in `forecast_monitoring_baseline` by the training
+run and filtered by the serving `registered_version`.
+
+An incomplete window (pipeline outage) is marked `complete = false`, has no `R_k`, breaks the
+consecutive streak and raises a `dq_alert` with `dq_reason = incomplete-window` instead of a model
+alert. With no baseline for the serving version, the monitor still writes the windows (status
+`baseline-missing`) and stays quiet. When the predictions and the finalized demand do not overlap
+(a stale gold table), the run reports `no-windows` with both date ranges and still creates
+`gold_monitoring` with its documented schema.
+
+`gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
+`predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,
+`complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
+`(series, level, window_start)` and the upsert preserves older windows. The run also writes
+`lh_analytics/Files/_monitor_log/summary.json` with `alerts`, `dq_alerts`, `retrain_requested` and
+the triggering series/windows. The trigger is persisted, not dispatched: the challenger pipeline
+and its point-in-time mode belong to #36, which is blocked by the August replay (#35).
+
+Schedule the monitor hourly (it is idempotent per window and cheap for a 35-day lookback):
+
+```powershell
+uv run python scripts/schedule_forecast.py --item monitor --dry-run
+uv run python scripts/schedule_forecast.py --item monitor
+```
+
+**Guarded auto-promotion (D22)**: `Train_Forecast` keeps the serving champion unless the
+challenger beats it on the unseen August holdout by `delta`, the Diebold-Mariano gain is
+significant and the last promotion is at least 7 days old. The comparison evaluates both models
+with the August walk-forward on the same windows and averages per-channel losses (never sums).
+Smoke runs and runs without a full holdout never promote; the candidate stays in `Staging` and the
+summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
+by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
+three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
+separate alert. Live validation of the August holdout stays pending the replay (#35).
 
 ## Status, destroy and the justfile
 
@@ -825,7 +882,19 @@ expressed in Git and must be enabled once:
   because August was not replayed.
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
-  The full run can take hours and registers a new `Production` version.
+  The full run can take hours and, from #37 on, promotes only through the D22 guards.
+- **`r0` is calibrated out of sample.** The baseline is the median `R_k` of the `val` windows of a
+  model fitted on `train`; computing `R_k` on `val` with the final `train + val` model would be
+  optimistic. The baseline is keyed by `registered_version`, so a staged candidate does not change
+  the threshold of the serving champion.
+- **A staged candidate never replaces the serving model.** `Serve_Forecast` resolves the champion
+  from `summary.json`; the training summary keeps `champion` at the serving version and records the
+  candidate and the decision separately. Do not point `champion` at a `Staging` version, and do not
+  rewrite `forecast_calibration` for a candidate that is not serving: the conformal intervals must
+  belong to the same model that issues the forecast.
+- **Monitoring must not alert on missing hours.** A window with fewer than 24 rows is incomplete:
+  it has no `R_k`, breaks the consecutive count and raises a completeness signal, so a pipeline
+  outage never looks like model degradation.
 
 ## Trial storage, freeze and backfill
 
@@ -872,6 +941,9 @@ expressed in Git and must be enabled once:
 - [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
 - [x] Forecast dashboard (Streamlit) reads `lh_analytics.dbo.gold_predictions` over the SQL endpoint (2026-12-08)
+- [x] Monitoring (#37) code: `Monitor_Forecast`, `gold_monitoring`, `R_k` windows, `r0` baseline,
+  retraining trigger and guarded promotion, with the D32 fault-injection tests (2026-12-08;
+  deployment and the live August holdout pending the replay)
 - [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
 - [x] Public-release hardening: MIT license, `SECURITY.md`, gitleaks (pre-commit + CI), `pip-audit` and monthly Dependabot (2026-12-07)
 
@@ -903,7 +975,11 @@ expressed in Git and must be enabled once:
       (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
       `overwriteSchema`/`float64` calibration fix.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
-- [ ] Then monitoring (D10), after the replay (D9) and the August evaluation.
+- [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
+      windows and schedule it with `--item monitor`; live alerts start once a promoted champion has
+      a baseline.
+- [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
+      monitor already persists `retrain_requested` with its context.
 - [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
 - [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only

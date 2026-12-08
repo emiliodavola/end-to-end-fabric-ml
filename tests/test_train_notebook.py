@@ -39,3 +39,14 @@ def test_train_notebook_overwrites_the_calibration_schema() -> None:
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert '"forecast_calibration"' in text
     assert "overwriteSchema" in text
+
+
+def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
+    """The run stores the val baseline and applies the D22 guards."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "forecast_monitoring_baseline" in text
+    assert "calibration_r0" in text
+    assert "promotion_decision" in text
+    assert "champion_prev" in text
+    assert '"Staging"' in text
+    assert "calibration_written" in text

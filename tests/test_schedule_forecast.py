@@ -35,3 +35,14 @@ def test_schedule_command_targets_the_serving_notebook() -> None:
     assert command[:3] == ["fab", "job", "run-sch"]
     assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook"
     assert command[4] == "--input"
+
+
+def test_schedule_command_can_target_the_monitor_notebook() -> None:
+    """The monitor is scheduled with the same payload and a different item."""
+    payload = schedule_forecast.schedule_payload(
+        "2026-12-07T00:00:00", schedule_forecast.DEFAULT_END, 60, "Eastern Standard Time"
+    )
+    command = schedule_forecast.command(
+        "ws_analytics_dev", payload, schedule_forecast.ITEM_PATHS["monitor"]
+    )
+    assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Monitor_Forecast.Notebook"

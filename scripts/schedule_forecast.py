@@ -1,10 +1,12 @@
-"""Create the hourly Fabric schedule for the serving notebook.
+"""Create the hourly Fabric schedule for a forecast notebook.
 
-The schedule runs ``Serve_Forecast`` every hour in New York local time
-(``Eastern Standard Time``) across DST, as required by D19/D31. Run with::
+The schedule runs ``Serve_Forecast`` (default) or ``Monitor_Forecast`` every hour
+in New York local time (``Eastern Standard Time``) across DST, as required by
+D19/D31. Run with::
 
     uv run python scripts/schedule_forecast.py --dry-run
-    uv run python scripts/schedule_forecast.py
+    uv run python scripts/schedule_forecast.py --item monitor --dry-run
+    uv run python scripts/schedule_forecast.py --item monitor
 
 The start defaults to today at 00:00 UTC and the end to 2027-01-19 23:00, the
 last hour before the D26 freeze on 2027-01-20. ``fab job run-rm`` /
@@ -30,7 +32,10 @@ FREEZE_AT: str = "2027-01-20T00:00:00"
 DEFAULT_END: str = "2027-01-19T23:00:00"
 DEFAULT_INTERVAL: int = 60
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
-ITEM_PATH: str = "ml.Folder/Serve_Forecast.Notebook"
+ITEM_PATHS: dict[str, str] = {
+    "serve": "ml.Folder/Serve_Forecast.Notebook",
+    "monitor": "ml.Folder/Monitor_Forecast.Notebook",
+}
 
 
 def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
@@ -70,12 +75,17 @@ def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> d
     }
 
 
-def command(workspace: str, payload: dict[str, Any]) -> list[str]:
-    """Build the ``fab`` command for the serving schedule.
+def command(
+    workspace: str,
+    payload: dict[str, Any],
+    item_path: str = ITEM_PATHS["serve"],
+) -> list[str]:
+    """Build the ``fab`` command for a forecast schedule.
 
     Args:
         workspace: Workspace display name.
         payload: Schedule payload.
+        item_path: Notebook item path to schedule.
 
     Returns:
         The command list.
@@ -84,7 +94,7 @@ def command(workspace: str, payload: dict[str, Any]) -> list[str]:
         "fab",
         "job",
         "run-sch",
-        f"{workspace}.Workspace/{ITEM_PATH}",
+        f"{workspace}.Workspace/{item_path}",
         "--input",
         json.dumps(payload),
         "--json",
@@ -101,9 +111,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         The parsed arguments.
     """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
-        description="Create the hourly Serve_Forecast schedule."
+        description="Create the hourly Serve_Forecast or Monitor_Forecast schedule."
     )
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
+    parser.add_argument("--item", choices=sorted(ITEM_PATHS), default="serve")
     parser.add_argument("--start", default=DEFAULT_START, help="UTC start datetime")
     parser.add_argument("--end", default=DEFAULT_END, help="UTC end datetime")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
@@ -129,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     payload: dict[str, Any] = schedule_payload(
         str(args.start), str(args.end), int(args.interval), str(args.timezone)
     )
-    cmd: list[str] = command(workspace, payload)
+    cmd: list[str] = command(workspace, payload, ITEM_PATHS[str(args.item)])
     if args.dry_run:
         print(" ".join(cmd))
         return 0

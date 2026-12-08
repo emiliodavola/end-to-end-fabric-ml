@@ -84,7 +84,15 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 - **MLflow items start at the workspace root.** Fabric creates `MLExperiment`/`MLModel` at the root;
   `bootstrap.py` reads the `[ml]` block and creates or moves them into `ml/registry`
   (`scripts/ml_registry.py`). Model aliases return 404 in Fabric; the training notebook falls back
-  to the `Production` stage and records the physical `model_uri`.
+  to the `Production` stage and records the physical `model_uri`. Promotion is guarded (D22): a
+  candidate stays in `Staging` unless it wins the August holdout by the margin, the
+  Diebold-Mariano gain is significant and the 7-day cooldown allows it; the previous version is
+  archived as `champion_prev`.
+- **Monitoring is per series, never a cross-channel sum.** `Monitor_Forecast` writes
+  `gold_monitoring` with `R_k` on 24-hour UTC windows and `r0` from the out-of-sample `val` windows
+  in `forecast_monitoring_baseline`; incomplete windows raise a completeness signal, not a model
+  alert. The retraining trigger is persisted with its context and dispatched by the CLI/schedule,
+  never by a portal click.
 - **`fab mklink` needs `-f` headless.** Without it the CLI looks for a Windows console and fails;
   the shortcut is created with `--type oneLake --target <relative path> -f`.
 - **A stale gold table makes the forecast lag.** The serving job computes `H = f + 3h` from the last
@@ -100,7 +108,7 @@ SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
                # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
-               #               Forecast_Environment.Environment, ml/registry
+               #               Monitor_Forecast, Forecast_Environment.Environment, ml/registry
                #               (demand.MLExperiment / demand.MLModel)
 conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, silver.json,
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
@@ -146,6 +154,7 @@ uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run python scripts/ml_registry.py            # idempotent ml/registry check
 uv run python scripts/versions.py               # Fabric platform version manifest
 uv run python scripts/schedule_forecast.py      # hourly Serve_Forecast schedule
+uv run python scripts/schedule_forecast.py --item monitor   # hourly Monitor_Forecast schedule
 uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
 uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
 uv sync --group app
@@ -189,7 +198,7 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
   ARM resource and is not supported by the `microsoft/fabric` provider; the workspace and
   lakehouse are created with `fab` / REST. Revisit on a paid F-SKU with several environments.
 - **Deployment**: `fabric-cicd` from `fabric/<profile>/` (`dataplatform`, `analytics`); workspace Git integration is optional.
-- **Model**: 4-week (672-hour) forecast (#27, D40; the registered model is `demand`): `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; predictions in `lh_analytics`, exposed in `lh_gold` via a shortcut.
+- **Model**: 4-week (672-hour) forecast (#27, D40; the registered model is `demand`): `AutoMLForecast` tuning, one `MLForecast` per family, hierarchical reconciliation (hour/day/week), conformal 85/90; predictions in `lh_analytics`, exposed in `lh_gold` via a shortcut. Monitoring (D10/D32) computes `R_k` per series on 24-hour windows and Guards promotion (D22) on the August holdout.
 - **Registry**: Fabric MLflow creates the experiment/model at the root; bootstrap keeps them in `ml/registry`. Aliases are unavailable (404), so the physical reference is the `Production` stage (`models:/demand/Production`); `@champion` is the logical name.
 - **Platform versions**: `scripts/versions.py` snapshots capacity, workspace runtimes and the Runtime 2.0 component matrix into `conf/fabric-versions.json` and `docs/fabric-versions.md`.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).

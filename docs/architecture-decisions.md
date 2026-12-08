@@ -355,6 +355,14 @@ The medallion runs every **15 minutes** during the live month, in **real time**:
   is registered to `staging` automatically, and is **auto-promoted to `champion` only through the
   guards in D22**.
 
+**Implementation note (#37)**: `fabric_forecast.monitoring` computes `R_k` per series on
+non-overlapping 24-hour UTC windows (never summed across channels, D21), with `r0` = median of the
+out-of-sample `val` windows persisted in `forecast_monitoring_baseline` and filtered by the serving
+`registered_version`. `Monitor_Forecast` writes `gold_monitoring`, excludes incomplete windows
+from the alert (pipeline outage), and persists `retrain_requested` with its context. Dispatch of
+the challenger run stays CLI/schedule-owned and waits for the challenger pipeline (#36), which is
+blocked by the August replay (#35); the pure alert and trigger rules are covered by the D32 tests.
+
 ### D11 — Anti-clickops map `[decided]`
 
 | Component | Code path | Status |
@@ -545,6 +553,16 @@ of these hold:
 Anything that fails a guard stays in `staging`. The operator can still promote or roll back
 manually via CLI/REST, recording who and when.
 
+**Implementation note (#37)**: `Train_Forecast` applies the guards before touching `Production`.
+It evaluates the challenger and the serving model on the same August walk-forward windows, compares
+the mean of the per-series median `R_k` (never a cross-channel sum), runs the Diebold-Mariano test
+on the paired per-window losses and enforces the 7-day cooldown. Smoke runs, a missing full holdout
+and an unavailable champion baseline never promote. A retained candidate moves to `Staging`; the
+summary keeps `champion` at the serving version and records `candidate`, `promotion` and
+`champion_prev`. On a promotion the previous version is archived and recorded for rollback; the
+alias-based form of `champion_prev` still waits for #42 because Fabric returns 404 on aliases. The
+live holdout validation stays pending the August replay (#35).
+
 ### D23 — Forecast product: a 168-hour path, issued hourly `[revised by D40]`
 
 > Revised 2026-12-08 by D40: the horizon is now 672 h (4 weeks). The 168-hour contract below is
@@ -710,6 +728,12 @@ injection asserts a decision:
 | Recurring calendar | inject a holiday-like weekday pattern | feature fix, no retraining |
 | Data-quality fault | force a null-zone spike for some hours | data-quality alert, not a model retrain |
 | Pipeline outage | skip a block of slices | ledger marks them missing, backfill in order, no false alarm |
+
+**Implementation note (#37)**: `tests/test_forecast_monitoring.py` encodes the decision table:
+a transient dip and a calendar one-off do not trigger, three consecutive breached windows do request
+retraining, an incomplete window produces no model alert, and a high invalid-row rate raises a
+data-quality alert instead of a retrain. The August replay is still required to validate the
+calibration and the live holdout.
 
 ### D33 — Workspace and medallion topology `[decided]`
 
