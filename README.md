@@ -26,6 +26,29 @@ Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py`
 lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
 `FABRIC_SQL_SCHEMA` defaulting to `dbo`).
 
+### Optional: `just` wrappers
+
+[`just`](https://github.com/casey/just) is a command runner; the repo ships a `justfile` for the
+implemented operations. It is optional: each recipe wraps a `uv run python scripts/...` command.
+
+```powershell
+winget install Casey.Just   # once
+just --list
+just bootstrap
+just deploy analytics Notebook
+just deploy analytics Environment
+just status analytics
+just status-all
+just destroy dataplatform ws_dataplatform_dev -- --yes
+just versions
+just test
+just lint
+```
+
+`just` uses PowerShell on Windows (`set shell := ["pwsh", ...]`). `ingest`, `replay` and `drill`
+are intentionally absent until their scripts exist; `tests/test_justfile.py` guards that every
+wrapped script exists.
+
 ## Documentation
 
 - [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decision record: target, hierarchy, medallion, ingestion, replay, monitoring, anti-clickops.
