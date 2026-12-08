@@ -39,7 +39,10 @@ Branch: `feat/37-monitoring`. Delivery: one PR for the issue (`ask-on-risk`). Te
 | T1 | S1-S5 | inline | done | be36fe9 |
 | T2 | S3, S6 | inline | done | f98bd9c |
 | T3 | S1, S4, S7 | inline | done | f98bd9c |
-| T4 | S8 | inline | done | (work unit 3) |
+| T4 | S8 | inline | done | 71ef872 |
+
+Delivery: PR #65 (`feat/37-monitoring`), refs #37 without closing it; live deployment, the August
+holdout and the challenger dispatch stay pending #35/#36.
 
 ## Log
 
