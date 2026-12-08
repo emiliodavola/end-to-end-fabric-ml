@@ -89,11 +89,11 @@ def test_replay_notebook_writes_silver_and_gold_idempotently() -> None:
 
 
 def test_replay_notebook_has_slice_parameters() -> None:
-    """A manual run selects one service and slot, with an optional previous slot."""
+    """A manual run selects one service and slot; the cycle uses the ledger."""
     source: str = text("Replay_August")
     assert 'SERVICE: str = ""' in source
     assert 'SLICE_LABEL: str = ""' in source
-    assert 'PREVIOUS_SLICE: str = ""' in source
+    assert 'REPLAY_END: str = "2026-09-01T0245"' in source
     assert "D_MAX_SECONDS" in source
     assert "slice_" in source
 
@@ -104,8 +104,21 @@ def test_replay_notebook_wires_the_ledger_and_lease() -> None:
     assert "gold_replay_ledger" in source
     assert "class ReplayStatus" in source
     assert "next_actionable" in source
-    assert "mark_running" in source
+    assert "claim_ledger" in source
+    assert "target.run_id = source.run_id" in source
     assert "quarantine" in source
-    assert "MAX_SLICES: int = 1" in source
+    assert "MAX_SLICES: int = 4" in source
     assert "LEDGER_SCHEMA" in source
     assert "MERGE INTO {LEDGER_TABLE}" in source
+
+
+def test_replay_notebook_writes_gold_from_a_service_watermark() -> None:
+    """Gold is watermark-driven so a leading quarantine cannot drop an hour."""
+    source: str = text("Replay_August")
+    assert "gold_replay_watermark" in source
+    assert "hours_from_watermark" in source
+    assert "read_watermark" in source
+    assert "write_watermark" in source
+    assert "is_clock_only" in source
+    assert "replay_month_bounds" in source
+    assert "previous_done_label" not in source

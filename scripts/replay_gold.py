@@ -122,6 +122,53 @@ def hours_to_write(
     ]
 
 
+def hours_from_watermark(
+    watermark: datetime | None,
+    finalized: datetime,
+    *,
+    not_before: datetime | None = None,
+    not_after: datetime | None = None,
+) -> list[datetime]:
+    """Return the finalized hours still missing after a gold watermark.
+
+    Gold writes are watermark-driven, not slot-driven: a leading run of
+    quarantined or skipped slots must not drop the hours that were finalized
+    meanwhile, and an accelerated pass writes every skipped hour.
+
+    Args:
+        watermark: Last finalized hour already written, or ``None``.
+        finalized: Last hour finalized by the current slot.
+        not_before: Optional lower bound (the replay month start).
+        not_after: Optional upper bound (the replay month's last hour).
+
+    Returns:
+        The missing hours, oldest first.
+
+    Raises:
+        ValueError: If a timestamp is timezone-aware, a bound is not an exact
+            hour, or ``watermark`` is after ``finalized``.
+    """
+    for value in (watermark, finalized, not_before, not_after):
+        if value is None:
+            continue
+        if value.tzinfo is not None:
+            raise ValueError("hours must be naive local wall time")
+        if value.minute or value.second or value.microsecond:
+            raise ValueError("hours must be truncated to the hour")
+    if watermark is not None and watermark > finalized:
+        return []
+    first: datetime = finalized if watermark is None else watermark + timedelta(hours=1)
+    if watermark is None and not_before is not None:
+        first = not_before
+    elif not_before is not None:
+        first = max(first, not_before)
+    last: datetime = finalized if not_after is None else min(finalized, not_after)
+    if last < first:
+        return []
+    count: int = int((last - first).total_seconds() // 3600) + 1
+    return [first + timedelta(hours=index) for index in range(count)]
+
+
 def gold_hour_row(
     service: str,
     pickup_hour: datetime,

@@ -19,12 +19,11 @@
 
 SERVICE: str = ""
 SLICE_LABEL: str = ""
-PREVIOUS_SLICE: str = ""
 SLICE_MINUTES: int = 15
 REPLAY_START: str = "2026-08-01T0000"
-REPLAY_END: str = "2026-08-31T2345"
+REPLAY_END: str = "2026-09-01T0245"
 SERVICES: str = ""
-MAX_SLICES: int = 1
+MAX_SLICES: int = 4
 RETRY_CAP: int = 3
 LEASE_MINUTES: int = 120
 STOP_ON_ERROR: bool = True
@@ -32,7 +31,8 @@ RUN_ID: str = ""
 
 # CELL ********************
 
-# Replay cycle: ledger/lease, chunk -> silver -> finalized gold hours.
+# Replay cycle: ledger/lease, chunk -> silver -> watermark-driven gold hours.
+import calendar
 import json
 import os
 import uuid
@@ -55,6 +55,7 @@ from pyspark.sql.types import (
 SILVER_TABLE: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
 GOLD_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
 LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
+WATERMARK_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 TIMEZONE: str = "America/New_York"
 LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
@@ -70,6 +71,14 @@ LEDGER_SCHEMA: StructType = StructType(
         StructField("attempts", IntegerType()),
         StructField("started_at", TimestampType()),
         StructField("ended_at", TimestampType()),
+        StructField("run_id", StringType()),
+    ]
+)
+WATERMARK_SCHEMA: StructType = StructType(
+    [
+        StructField("service", StringType()),
+        StructField("last_hour", TimestampType()),
+        StructField("updated_at", TimestampType()),
         StructField("run_id", StringType()),
     ]
 )
@@ -155,6 +164,9 @@ class ReplayPlan:
             raise ValueError("services must not be empty")
         if self.slice_minutes <= 0:
             raise ValueError("slice_minutes must be positive")
+        span: int = int((self.replay_end - self.replay_start).total_seconds() // 60)
+        if span % self.slice_minutes:
+            raise ValueError("the replay window must be a multiple of slice_minutes")
 
     def slot_count(self) -> int:
         """Return the inclusive number of slots.
@@ -173,7 +185,12 @@ class ReplayPlan:
 
         Returns:
             The slot start.
+
+        Raises:
+            ValueError: If the index is outside the window.
         """
+        if index < 0 or index >= self.slot_count():
+            raise ValueError("slot index outside the replay window")
         return self.replay_start + timedelta(minutes=index * self.slice_minutes)
 
     def ledger_keys(self) -> list[tuple[datetime, str]]:
@@ -502,35 +519,78 @@ def finalized_hour(slice_id: datetime) -> datetime:
     )
 
 
-def hours_to_write(previous_label: str | None, current_label: str) -> list[datetime]:
-    """Return the local hours a slot newly finalizes.
+def hours_from_watermark(
+    watermark: datetime | None,
+    finalized: datetime,
+    *,
+    not_before: datetime | None = None,
+    not_after: datetime | None = None,
+) -> list[datetime]:
+    """Return the finalized hours still missing after the gold watermark.
 
     Args:
-        previous_label: Last processed slot label, or ``None``.
-        current_label: Slot being processed.
+        watermark: Last finalized hour already written, or ``None``.
+        finalized: Last hour finalized by the current slot.
+        not_before: Optional lower bound (the replay month start).
+        not_after: Optional upper bound (the replay month's last hour).
 
     Returns:
-        The finalized local hours not written by the previous slot, oldest first.
+        The missing hours, oldest first.
 
     Raises:
-        ValueError: If the current label is before the previous one.
+        ValueError: If a timestamp is timezone-aware or not an exact hour.
     """
-    current: datetime = slot_aware(current_label)
-    if previous_label is None:
-        hours: list[datetime] = [finalized_hour(current)]
-    else:
-        previous: datetime = slot_aware(previous_label)
-        if current < previous:
-            raise ValueError("SLICE_LABEL must not be before PREVIOUS_SLICE")
-        first: datetime = finalized_hour(previous)
-        last: datetime = finalized_hour(current)
-        count: int = int((last - first).total_seconds() // 3600) + 1
-        hours = [
-            first + timedelta(hours=index)
-            for index in range(count)
-            if first + timedelta(hours=index) > first
-        ]
-    return [hour.astimezone(ZoneInfo(TIMEZONE)).replace(tzinfo=None) for hour in hours]
+    for value in (watermark, finalized, not_before, not_after):
+        if value is None:
+            continue
+        if value.tzinfo is not None:
+            raise ValueError("hours must be naive local wall time")
+        if value.minute or value.second or value.microsecond:
+            raise ValueError("hours must be truncated to the hour")
+    if watermark is not None and watermark > finalized:
+        return []
+    first: datetime = finalized if watermark is None else watermark + timedelta(hours=1)
+    if watermark is None and not_before is not None:
+        first = not_before
+    elif not_before is not None:
+        first = max(first, not_before)
+    last: datetime = finalized if not_after is None else min(finalized, not_after)
+    if last < first:
+        return []
+    count: int = int((last - first).total_seconds() // 3600) + 1
+    return [first + timedelta(hours=index) for index in range(count)]
+
+
+def replay_month_bounds() -> tuple[datetime, datetime]:
+    """Return the first and last local hour of the replay month.
+
+    Returns:
+        ``(first_hour, last_hour)``; the last hour is 23:00 of the month's last
+        day, so clock-only September slots cannot write September rows.
+    """
+    start: datetime = slot_from_label(REPLAY_START)
+    last_day: int = calendar.monthrange(start.year, start.month)[1]
+    return (
+        datetime(start.year, start.month, 1),
+        datetime(start.year, start.month, last_day, 23),
+    )
+
+
+def is_clock_only(label: str) -> bool:
+    """Return whether a slot only advances the clock past the source month.
+
+    The last three August hours are finalized after midnight on September 1;
+    those slots have no source chunk and must not write silver, but they still
+    write the gold hours they finalize.
+
+    Args:
+        label: Slot label.
+
+    Returns:
+        ``True`` when the slot belongs to a later month than the replay start.
+    """
+    start: datetime = slot_from_label(REPLAY_START)
+    return slot_from_label(label).strftime("%Y-%m") > start.strftime("%Y-%m")
 
 
 def is_dst_fold(hour: datetime) -> bool:
@@ -886,7 +946,7 @@ def load_ledger(plan: ReplayPlan) -> list[LedgerRow]:
 
 
 def write_ledger(row: LedgerRow) -> None:
-    """Upsert one ledger row by ``(slice_id, service)``.
+    """Upsert one ledger row, updating only when the caller still owns it.
 
     Args:
         row: Ledger row.
@@ -901,75 +961,158 @@ def write_ledger(row: LedgerRow) -> None:
         f"MERGE INTO {LEDGER_TABLE} AS target USING {view} AS source "
         "ON target.slice_id = source.slice_id "
         "AND target.service = source.service "
+        "WHEN MATCHED AND target.run_id = source.run_id THEN UPDATE SET * "
+        "WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def claim_ledger(row: LedgerRow, *, lease_minutes: int) -> bool:
+    """Claim a ledger row atomically; a live lease held by another run wins.
+
+    The MERGE only writes when the target is not done and either not running or
+    its lease expired, so two overlapping cycles cannot both claim the same row.
+    Ownership is confirmed by reading the row back.
+
+    Args:
+        row: Row to claim, already marked running.
+        lease_minutes: Lease lifetime for the running row.
+
+    Returns:
+        ``True`` when this run owns the row.
+    """
+    frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=LEDGER_SCHEMA)
+    if not spark.catalog.tableExists(LEDGER_TABLE):
+        frame.write.format("delta").saveAsTable(LEDGER_TABLE)
+        return True
+    view: str = f"_replay_claim_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(
+        f"MERGE INTO {LEDGER_TABLE} AS target USING {view} AS source "
+        "ON target.slice_id = source.slice_id "
+        "AND target.service = source.service "
+        "WHEN MATCHED AND (target.status <> 'done' "
+        "AND (target.status <> 'running' OR target.started_at IS NULL "
+        f"OR target.started_at < source.started_at - INTERVAL {lease_minutes} MINUTES)) "
+        "THEN UPDATE SET * "
+        "WHEN NOT MATCHED THEN INSERT *"
+    )
+    records = (
+        spark.read.table(LEDGER_TABLE)
+        .where(F.col("service") == row.service)
+        .where(F.col("slice_id") == F.lit(as_utc(row.slice_id)))
+        .collect()
+    )
+    if not records:
+        return False
+    record = records[0]
+    return (
+        str(record["status"]) == ReplayStatus.RUNNING.value
+        and str(record["run_id"]) == str(row.run_id)
+    )
+
+
+def read_watermark(service: str) -> datetime | None:
+    """Read the last finalized hour written for one service.
+
+    Args:
+        service: Channel name.
+
+    Returns:
+        The naive local hour, or ``None`` when the service has no watermark.
+    """
+    if not spark.catalog.tableExists(WATERMARK_TABLE):
+        return None
+    rows = (
+        spark.read.table(WATERMARK_TABLE)
+        .where(F.col("service") == service)
+        .collect()
+    )
+    if not rows:
+        return None
+    value = rows[0]["last_hour"]
+    return None if value is None else value.replace(tzinfo=None)
+
+
+def write_watermark(service: str, last_hour: datetime, run_id: str) -> None:
+    """Upsert the gold watermark of one service.
+
+    Args:
+        service: Channel name.
+        last_hour: Last finalized hour written.
+        run_id: Run that wrote it.
+    """
+    payload: dict[str, Any] = {
+        "service": service,
+        "last_hour": last_hour,
+        "updated_at": datetime.now(timezone.utc),
+        "run_id": run_id,
+    }
+    frame: DataFrame = spark.createDataFrame([payload], schema=WATERMARK_SCHEMA)
+    if not spark.catalog.tableExists(WATERMARK_TABLE):
+        frame.write.format("delta").saveAsTable(WATERMARK_TABLE)
+        return
+    view: str = f"_replay_watermark_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(
+        f"MERGE INTO {WATERMARK_TABLE} AS target USING {view} AS source "
+        "ON target.service = source.service "
         "WHEN MATCHED THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
 
 
-def previous_done_label(ledger: list[LedgerRow], row: LedgerRow) -> str | None:
-    """Return the previous done slot label for the row's service.
-
-    Args:
-        ledger: Current ledger rows.
-        row: Row about to be processed.
-
-    Returns:
-        The label of the last done slot before ``row``, or ``None``.
-    """
-    done: list[LedgerRow] = [
-        item
-        for item in ledger
-        if item.service == row.service
-        and item.status is ReplayStatus.DONE
-        and as_utc(item.slice_id) < as_utc(row.slice_id)
-    ]
-    if not done:
-        return None
-    last: LedgerRow = max(done, key=lambda item: as_utc(item.slice_id))
-    return local_label(last.slice_id)
-
-
-def run_slice(service: str, label: str, previous: str | None) -> dict[str, Any]:
+def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     """Run the data path for one service and slot.
 
     Args:
         service: Channel name.
         label: Slot label.
-        previous: Previous processed slot label, or ``None``.
+        run_id: Cycle run identifier.
 
     Returns:
         The slice result.
     """
-    frame: DataFrame = read_slice(service, label)
-    silver_rows: int = write_silver(service, label, frame)
-    current: datetime = slot_from_label(label)
-    not_before: datetime = datetime(current.year, current.month, 1)
-    hours: list[datetime] = [
-        hour for hour in hours_to_write(previous, label) if hour >= not_before
-    ]
-    gold_rows: int = write_gold(service, hours)
+    clock_only: bool = is_clock_only(label)
+    silver_rows: int = 0
+    if not clock_only:
+        frame: DataFrame = read_slice(service, label)
+        silver_rows = write_silver(service, label, frame)
+    finalized: datetime = (
+        finalized_hour(slot_aware(label))
+        .astimezone(ZoneInfo(TIMEZONE))
+        .replace(tzinfo=None)
+    )
+    not_before, not_after = replay_month_bounds()
+    watermark: datetime | None = read_watermark(service)
+    hours: list[datetime] = hours_from_watermark(
+        watermark, finalized, not_before=not_before, not_after=not_after
+    )
+    gold_rows: int = write_gold(service, hours) if hours else 0
+    if hours:
+        write_watermark(service, hours[-1], run_id)
     return {
         "service": service,
         "slice_label": label,
-        "previous_slice": previous,
+        "clock_only": clock_only,
         "silver_rows": silver_rows,
         "gold_hours": [hour.isoformat() for hour in hours],
         "gold_rows": gold_rows,
+        "watermark": hours[-1].isoformat() if hours else None,
     }
 
 
-def process_row(row: LedgerRow, ledger: list[LedgerRow]) -> dict[str, Any]:
+def process_row(row: LedgerRow, run_id: str) -> dict[str, Any]:
     """Process one claimed ledger row.
 
     Args:
-        row: Running ledger row.
-        ledger: Current ledger rows.
+        row: Running ledger row owned by ``run_id``.
+        run_id: Cycle run identifier.
 
     Returns:
         The slice result with its ledger key.
     """
     result: dict[str, Any] = run_slice(
-        row.service, local_label(row.slice_id), previous_done_label(ledger, row)
+        row.service, local_label(row.slice_id), run_id
     )
     result["slice_id"] = as_utc(row.slice_id).isoformat()
     return result
@@ -986,6 +1129,7 @@ def run_ledger() -> dict[str, Any]:
     run_id: str = RUN_ID.strip() or str(uuid.uuid4())
     processed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
+    blocked: bool = False
     for _ in range(max(1, MAX_SLICES)):
         now: datetime = datetime.now(timezone.utc)
         row: LedgerRow | None = next_actionable(
@@ -994,10 +1138,13 @@ def run_ledger() -> dict[str, Any]:
         if row is None:
             break
         running: LedgerRow = mark_running(row, run_id=run_id, now=now)
+        if not claim_ledger(running, lease_minutes=LEASE_MINUTES):
+            ledger = load_ledger(plan)
+            blocked = True
+            break
         ledger = apply_row(ledger, running)
-        write_ledger(running)
         try:
-            processed.append(process_row(running, ledger))
+            processed.append(process_row(running, run_id))
         except Exception as exc:
             failed: LedgerRow = mark_failed(running, now=datetime.now(timezone.utc))
             if failed.attempts >= RETRY_CAP:
@@ -1022,6 +1169,7 @@ def run_ledger() -> dict[str, Any]:
         "stage": "ledger-cycle",
         "mode": "ledger",
         "run_id": run_id,
+        "blocked": blocked,
         "plan": {
             "start": REPLAY_START,
             "end": REPLAY_END,
@@ -1063,13 +1211,13 @@ def main() -> dict[str, Any]:
     if bool(service) != bool(label):
         raise ValueError("set both SERVICE and SLICE_LABEL, or neither")
     if service and label:
-        result: dict[str, Any] = run_slice(
-            service, label, PREVIOUS_SLICE.strip() or None
-        )
+        run_id: str = RUN_ID.strip() or str(uuid.uuid4())
+        result: dict[str, Any] = run_slice(service, label, run_id)
         summary: dict[str, Any] = {
             "status": "ok",
             "stage": "slice-data-path",
             "mode": "manual",
+            "run_id": run_id,
             "slice_minutes": SLICE_MINUTES,
             **result,
             "finished_at": datetime.now(timezone.utc).isoformat(),

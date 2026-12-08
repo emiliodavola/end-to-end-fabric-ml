@@ -12,6 +12,7 @@ from replay_gold import (
     gold_hour_row,
     gold_rows,
     hourly_merge_sql,
+    hours_from_watermark,
     hours_to_write,
 )
 
@@ -154,3 +155,48 @@ def test_hourly_merge_sql_is_keyed_on_service_and_hour() -> None:
     assert "target.pickup_hour = source.pickup_hour" in text
     assert "WHEN MATCHED THEN UPDATE SET *" in text
     assert "WHEN NOT MATCHED THEN INSERT *" in text
+
+
+def test_watermark_none_writes_every_finalized_hour_in_the_month() -> None:
+    """A missing watermark backfills from the month start to the finalized hour."""
+    assert hours_from_watermark(
+        None,
+        datetime(2026, 8, 1, 1, 0),
+        not_before=datetime(2026, 8, 1, 0, 0),
+    ) == [datetime(2026, 8, 1, 0, 0), datetime(2026, 8, 1, 1, 0)]
+
+
+def test_watermark_advances_only_the_missing_hours() -> None:
+    """An existing watermark writes strictly after it, up to the finalized hour."""
+    assert hours_from_watermark(datetime(2026, 8, 1, 0, 0), datetime(2026, 8, 1, 3, 0)) == [
+        datetime(2026, 8, 1, 1, 0),
+        datetime(2026, 8, 1, 2, 0),
+        datetime(2026, 8, 1, 3, 0),
+    ]
+
+
+def test_watermark_caps_at_the_month_end() -> None:
+    """Clock-only September slots finalize the last August hours and nothing more."""
+    assert hours_from_watermark(
+        datetime(2026, 8, 31, 20, 0),
+        datetime(2026, 9, 1, 2, 0),
+        not_after=datetime(2026, 8, 31, 23, 0),
+    ) == [
+        datetime(2026, 8, 31, 21, 0),
+        datetime(2026, 8, 31, 22, 0),
+        datetime(2026, 8, 31, 23, 0),
+    ]
+
+
+def test_watermark_at_or_after_the_finalized_hour_is_empty() -> None:
+    """Re-processing a slot cannot rewrite an already written hour."""
+    assert hours_from_watermark(datetime(2026, 8, 1, 3, 0), datetime(2026, 8, 1, 3, 0)) == []
+    assert hours_from_watermark(datetime(2026, 8, 1, 4, 0), datetime(2026, 8, 1, 3, 0)) == []
+
+
+def test_watermark_rejects_aware_or_partial_hours() -> None:
+    """The watermark contract is naive local wall time truncated to the hour."""
+    with pytest.raises(ValueError):
+        hours_from_watermark(None, datetime(2026, 8, 1, 3, 0, tzinfo=UTC))
+    with pytest.raises(ValueError):
+        hours_from_watermark(None, datetime(2026, 8, 1, 3, 30))
