@@ -64,7 +64,7 @@ CloudFront URL, retries, size check), enriches them with the bronze metadata and
 and the half-open delete predicate; `Replay_August.Notebook` runs one `(service, slot)` data path:
 read the chunk, delete+insert the canonical silver range (canonicalization mirrored verbatim from
 `Build_Silver`), count the finalized hours from silver and MERGE them into `gold_demand_hourly`
-(finality from T2). 30 new tests; the full suite is 285 passed. Known limits: the ledger, lease,
+(finality from T2). 21 new tests; the full suite is 285 passed. Known limits: the ledger, lease,
 watermark, schedule and accelerated pass stay in T3/T5/T6/T7; the cross-lakehouse Delta writes
 (`ws_dataplatform_dev.lh_silver/lh_gold`) and the silver canonicalization parity still need a live
 run and the T4 equivalence. Null-pickup rows are dropped from the chunks and counted as
