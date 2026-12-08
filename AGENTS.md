@@ -6,7 +6,7 @@
 
 A proof of concept for an **end-to-end supervised machine learning system on Microsoft Fabric**. It must be reproducible and **anti-clickops**: every resource, item, and deployment step is driven from code and the CLI, not from the Fabric portal.
 
-**The target platform is Microsoft Fabric. There is no alternative.** The Azure subscription is used only to obtain a Fabric capacity (an F-SKU) and a tenant identity; all data, notebooks, pipelines, and ML artifacts live in Fabric.
+**The target platform is Microsoft Fabric. There is no alternative.** The Azure subscription is used only to obtain a Fabric capacity (the trial `FTL64` today; a paid F-SKU only if the PoC is migrated) and a tenant identity; all data, notebooks, pipelines, and ML artifacts live in Fabric.
 
 ## Non-negotiable rules
 
@@ -20,7 +20,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value. This applies to scripts, tests, and the Python code inside Fabric notebook definitions (`notebook-content.py` / `notebook-content.ipynb`).
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type. This applies to scripts, tests, and notebook code.
 10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
-11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`. Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
+11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`, but only when the PR actually completes the issue: GitHub parses the phrase even inside a negative sentence (a body that says "this PR does not close #35" closes #35). Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
 12. **Documentation stays aligned with state.** Any change that affects the current state, a command, a resource, a verified milestone, the item/deployment format, or a decision must update the matching document in the same pull request: `docs/runbook.md` (current state, verified commands, gotchas, next steps), `README.md` (user-facing status), `docs/architecture-decisions.md` (decisions and target layout), and `docs/fabric-item-deployment.md`
 (notebook format and publishing). A pull request whose docs contradict the code or the live Fabric workspace is not
 reviewable. The PR template repeats this check. When the Fabric runtime, capacity, a workspace runtime
@@ -29,6 +29,9 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 13. **Security checks are part of the gate.** gitleaks (pre-commit and CI) and `pip-audit` (CI) must
     pass. Never bypass them, and never `git add -f` an ignored file (`.env`,
     `fabric/*/parameter.yml`, wheels).
+14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
+    renamed, update the `justfile` and the documented commands in the same pull request;
+    `tests/test_justfile.py` guards that every wrapped script exists.
 
 ## Git workflow
 
@@ -97,7 +100,8 @@ SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
                # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
-               #               Forecast_Environment.Environment
+               #               Forecast_Environment.Environment, ml/registry
+               #               (demand.MLExperiment / demand.MLModel)
 conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, silver.json,
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
                # reference/
@@ -190,18 +194,8 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
 - **Platform versions**: `scripts/versions.py` snapshots capacity, workspace runtimes and the Runtime 2.0 component matrix into `conf/fabric-versions.json` and `docs/fabric-versions.md`.
 - **Capacity**: Fabric trial `FTL64`, region South Central US (see `docs/runbook.md`).
 
-## Open decisions
-
-- Full-budget training (`SMOKE = False`, 40 trials/1200 s/8 windows) and the August evaluation; the
-  replay (D9) must produce the live month first.
-- Gold feature expansion (D36): holiday/UNGA-week features need a committed reference calendar, and
-  a feature-only rebuild stage switch is a follow-up.
-- Trial OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB); the
-  2011–2019 backfill is descoped (D39).
-- Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
-  fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
-- Visualization: external app over the SQL endpoint (decided 2026-12-07; implementation in `app/`).
-- Zone flow graph: deferred (2026-12-07); it stays an exploration notebook.
+Open work is tracked in the issue tracker and in [`docs/runbook.md`](docs/runbook.md) (Next steps);
+do not duplicate it here.
 
 ## References
 
