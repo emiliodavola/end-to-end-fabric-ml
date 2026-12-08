@@ -32,3 +32,11 @@ def test_serve_notebook_declares_the_environment_block() -> None:
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert '"environmentId": "00000000-0000-0000-0000-000000000000"' in text
     assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text
+
+
+def test_serve_notebook_can_force_a_reissue() -> None:
+    """A manual run can override the idempotent watermark skip."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "# PARAMETERS CELL" in text
+    assert "FORCE_REISSUE: bool = False" in text
+    assert "not FORCE_REISSUE" in text

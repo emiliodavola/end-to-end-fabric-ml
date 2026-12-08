@@ -476,6 +476,23 @@ shortcut once (idempotent with `-f`):
 uv run fab mklink "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo/gold_predictions.Shortcut" --type oneLake --target "../../../../../ws_analytics_dev.Workspace/ml.Folder/lh_analytics.Lakehouse/Tables/dbo/gold_predictions" -f --json
 ```
 
+## Forcing a serving reissue
+
+The serving is idempotent per origin: once `forecast_watermark` marks an origin `issued`,
+`Serve_Forecast` skips it. After a config, model or horizon change, force one reissue of the current
+origin (run it when no scheduled run is active; the write deletes and reinserts the origin's
+reconciled rows):
+
+```powershell
+uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook" --params "FORCE_REISSUE:bool=true" --json
+```
+
+`FORCE_REISSUE` defaults to `false`, so scheduled runs keep the idempotent behaviour. The retrain is
+still required for the calibrated 4-week product; the force is for operations and visibility.
+Verify with `scripts/status.py --profile analytics --json` (the `serving` summary carries `rows` and
+`level_counts`) and the dashboard (`week` shows 4 points). If the CLI rejects the parameter type,
+set `FORCE_REISSUE = True` in the notebook, redeploy, run, and set it back to `False`.
+
 ## Status, destroy and the justfile
 
 Read-only status (human-readable by default; `--json` for machines):

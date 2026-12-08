@@ -19,6 +19,10 @@
 # META   }
 # META }
 
+# PARAMETERS CELL ********************
+
+FORCE_REISSUE: bool = False
+
 # CELL ********************
 
 # Hourly forecast serving: watermark/lease, champion load, update, reconcile and write.
@@ -214,7 +218,7 @@ def main() -> dict[str, Any]:
     run_id: str = str(uuid.uuid4())
     origin_sql: str = origin.issuance_hour.strftime("%Y-%m-%d %H:%M:%S")
     existing: Watermark | None = read_watermark(origin_sql)
-    if watermark_decision(existing, now) == "skip":
+    if not FORCE_REISSUE and watermark_decision(existing, now) == "skip":
         skipped: dict[str, Any] = {
             "status": "skipped",
             "origin": origin_sql,

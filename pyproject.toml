@@ -54,9 +54,10 @@ convention = "google"
 # - `spark` is injected by the Fabric runtime as a global (F821).
 # - The module docstring convention maps to the .platform manifest, not the
 #   serialized file (D100).
+# - The parameters cell precedes the imports in the Fabric serialization (E402).
 # - The Fabric runtime is not pinned yet, so `datetime.UTC` (py3.11+) is not
 #   assumed (UP017).
-"fabric/**/notebook-content.py" = ["D100", "F821", "UP017"]
+"fabric/**/notebook-content.py" = ["D100", "E402", "F821", "UP017"]
 
 [tool.ruff.format]
 quote-style = "double"
