@@ -510,13 +510,16 @@ outside Fabric (D13). It is not part of the ML critical path and is not hosted i
 uv sync --group app
 $env:FABRIC_SQL_SERVER = "<workspace>.datawarehouse.fabric.microsoft.com"
 $env:FABRIC_SQL_DATABASE = "lh_analytics"
+$env:FABRIC_SQL_SCHEMA = "dbo"
 uv run streamlit run app/streamlit_app.py
 ```
 
-`FABRIC_SQL_DRIVER` defaults to `ODBC Driver 18 for SQL Server`. Authentication uses
-`DefaultAzureCredential` and a `https://database.windows.net/.default` token; no secret is committed.
-The app reads `gold_predictions` (reconciled variant) and shows the hourly path with the 85/90 bands.
-If the endpoint or the table is missing, the app reports the error instead of crashing.
+`FABRIC_SQL_SCHEMA` defaults to `dbo`. `FABRIC_SQL_DRIVER` defaults to
+`ODBC Driver 18 for SQL Server`. Authentication uses `DefaultAzureCredential` and a
+`https://database.windows.net/.default` token; no secret is committed. The app reads
+`gold_predictions` (reconciled variant) and shows the forecast by level (hour, day, week) and
+series, with the 85/90 bands. It does not show actuals; they live in `gold_demand_hourly`. If the
+endpoint or the table is missing, the app reports the error instead of crashing.
 
 ## From zero to gold
 
