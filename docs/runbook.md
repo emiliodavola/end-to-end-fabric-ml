@@ -392,7 +392,7 @@ requires an authenticated `fab` session and is not part of CI.
 1. tunes `AutoMLForecast` per scheme (`A_full`, `B_postcovid`) with the smoke or full budget;
 2. reports per-family MASE per channel, WAPE per level and rolling-origin MASE on `val`;
 3. refits the winning scheme/family on `train + val` (never August);
-4. registers the winning `MLForecast` as `demand_168h` and attempts the `@champion` alias;
+4. registers the winning `MLForecast` as `demand` and attempts the `@champion` alias;
 5. evaluates the champion once on August as a walk-forward (`update`, no refit) when August is
    available.
 
@@ -412,7 +412,7 @@ uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
 ```
 
-MLflow uses the Fabric-managed experiment `demand_168h`; the registered model is `demand_168h` with
+MLflow uses the Fabric-managed experiment `demand`; the registered model is `demand` with
 the `@champion` alias as the logical name. Fabric returns **404** on the alias endpoint, so the
 notebook falls back to the `Production` stage and records the physical `model_uri`. The experiment
 and model items are kept in `ml/registry` by `bootstrap.py`/`scripts/ml_registry.py`; no
@@ -423,7 +423,7 @@ version 3; the calibration rerun completed and registered **version 4** with
 `forecast_calibration` (5,376 rows). The champion is `B_postcovid`/`xgb` (`mase_mean=0.4527`,
 `rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`). The explicit `lags=[24,168]`
 candidate was evaluated but did not beat the tuned winner, so the selected feature space omits 168.
-Load the champion with `models:/demand_168h/Production` (or read `model_uri` from the summary).
+Load the champion with `models:/demand/Production` (or read `model_uri` from the summary).
 August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
 2026-08-01 03:00, so there is no full 672-hour window until the replay (D9) runs.
 
@@ -445,7 +445,7 @@ calibration table now belong to the same champion. Evidence:
 ## Hourly serving (#32)
 
 `Serve_Forecast` runs the product job: read `gold_demand_hourly`, derive the latest finalized hour,
-compute `H = f + 3h`, acquire the lease, load `models:/demand_168h/Production`, update the champion
+compute `H = f + 3h`, acquire the lease, load `models:/demand/Production`, update the champion
 with the new hours, predict 675, keep the last 672, reconcile, validate and write
 `gold_predictions` in `lh_analytics`. A second run for the same origin is skipped.
 
@@ -786,7 +786,7 @@ expressed in Git and must be enabled once:
   move uses `POST /v1/workspaces/{wsId}/items/{itemId}/move`.
 - **Model aliases are unavailable in Fabric MLflow.** The alias endpoint returns 404. The training
   notebook attempts `@champion`, then falls back to the `Production` stage and records the physical
-  `model_uri` (`models:/demand_168h/Production`); `@champion` remains the logical name.
+  `model_uri` (`models:/demand/Production`); `@champion` remains the logical name.
 - **`fab mklink` needs `-f` headless.** Without `-f` the CLI looks for a Windows console and fails;
   the OneLake shortcut is created with `--type oneLake --target <relative path> -f`.
 - **`forecast_calibration` is a serving dependency.** The training notebook writes the held-out

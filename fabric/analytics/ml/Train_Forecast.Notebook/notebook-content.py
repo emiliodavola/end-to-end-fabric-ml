@@ -53,8 +53,8 @@ GOLD_LAKEHOUSE: str = "lh_gold"
 HOURLY_TABLE: str = f"{SOURCE_WORKSPACE}.{GOLD_LAKEHOUSE}.dbo.gold_demand_hourly"
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/forecast.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_train_log"
-EXPERIMENT: str = "demand_168h"
-REGISTERED_MODEL: str = "demand_168h"
+EXPERIMENT: str = "demand"
+REGISTERED_MODEL: str = "demand"
 MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
 SMOKE: bool = False
 

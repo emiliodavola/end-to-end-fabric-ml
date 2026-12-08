@@ -45,7 +45,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 - **S12 (#30)** — Idempotency by `(origin, variant, reconciliation)`: delete+insert preserves
   other origins.
 - **S13 (#31)** — Training notebook in `ws_analytics_dev` registers the winner with
-  `mlforecast.flavor.log_model(...)` as `demand_168h` and attempts the `@champion` alias; Fabric
+  `mlforecast.flavor.log_model(...)` as `demand` and attempts the `@champion` alias; Fabric
   returns 404 on aliases, so it falls back to the `Production` stage and records the physical
   `model_uri`. No `champion_prev` initially; loads with `mlforecast.flavor.load_model`.
 - **S14 (#32)** — Hourly job writes `gold_predictions` to `lh_analytics`, keeps the four-part
@@ -94,7 +94,7 @@ scheme/family candidates; champion `B_postcovid`/`xgb`, version 3, `mase_mean=0.
 `rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`; load check 684 rows (4x171).
 The tuned winner omits the 168 lag and the explicit `lags=[24,168]` candidate did not beat it, so
 `weekly_lag=false` and `candidate_used=false`. Fabric MLflow returns 404 on the alias endpoint; the
-notebook falls back to the `Production` stage and records `model_uri=models:/demand_168h/Production`
+notebook falls back to the `Production` stage and records `model_uri=models:/demand/Production`
 and `alias_supported=false`. August is pending: gold has only 16 rows through 2026-08-01 03:00, so
 no full 168-hour window. Summary: `lh_analytics/Files/_train_log/summary.json`.
 
