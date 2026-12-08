@@ -90,76 +90,36 @@ def load(origin: object | None = None) -> pd.DataFrame:
     return dashboard.load_predictions(engine(), origin=origin, schema=SCHEMA)
 
 
-def render_hour(rows: pd.DataFrame, series: str) -> None:
-    """Render the hourly line and the 85/90 bands.
+def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
+    """Render the point forecast and the 85/90 bands as a line chart.
 
     Args:
-        rows: One series at the hour level.
+        rows: One series at the selected level.
         series: Series name, for the caption.
+        x_title: X-axis title.
     """
-    band = (
+    band_90 = (
         alt.Chart(rows)
-        .mark_area(opacity=0.18)
+        .mark_area(opacity=0.15)
         .encode(
-            x=alt.X("h:Q", title="Horizon (hours)"),
+            x=alt.X("h:Q", title=x_title),
             y=alt.Y("lo_90:Q", title="Trips (forecast)"),
             y2="hi_90:Q",
         )
     )
-    inner = (
+    band_85 = (
         alt.Chart(rows)
-        .mark_area(opacity=0.18, color="gray")
+        .mark_area(opacity=0.15, color="gray")
         .encode(x="h:Q", y="lo_85:Q", y2="hi_85:Q")
     )
-    line = alt.Chart(rows).mark_line().encode(x="h:Q", y="y_hat:Q")
-    st.altair_chart(band + inner + line, use_container_width=True)
-    st.caption(f"{series}: 90% band (dark) and 85% band (gray).")
-
-
-def render_day(rows: pd.DataFrame, series: str) -> None:
-    """Render the seven daily totals with the 90% interval.
-
-    Args:
-        rows: One series at the day level.
-        series: Series name, for the caption.
-    """
-    bars = (
-        alt.Chart(rows)
-        .mark_bar()
-        .encode(
-            x=alt.X("h:O", title="Day"),
-            y=alt.Y("y_hat:Q", title="Trips (forecast)"),
+    line = alt.Chart(rows).mark_line(point=True).encode(x="h:Q", y="y_hat:Q")
+    chart = band_90 + band_85 + line
+    if len(rows) == 1:
+        chart = chart + (
+            alt.Chart(rows).mark_rule(color="black").encode(x="h:Q", y="lo_90:Q", y2="hi_90:Q")
         )
-    )
-    interval = (
-        alt.Chart(rows)
-        .mark_rule()
-        .encode(
-            x=alt.X("h:O"),
-            y=alt.Y("lo_90:Q"),
-            y2="hi_90:Q",
-        )
-    )
-    st.altair_chart(bars + interval, use_container_width=True)
-    st.caption(f"{series}: daily totals with the 90% interval.")
-
-
-def render_week(rows: pd.DataFrame, series: str) -> None:
-    """Render the single weekly total as a metric.
-
-    Args:
-        rows: One series at the week level.
-        series: Series name.
-    """
-    row = rows.iloc[0]
-    st.metric(
-        label=f"Week total ({series})",
-        value=f"{float(row['y_hat']):,.0f}",
-        help=(
-            f"85%: {float(row['lo_85']):,.0f}-{float(row['hi_85']):,.0f}; "
-            f"90%: {float(row['lo_90']):,.0f}-{float(row['hi_90']):,.0f}"
-        ),
-    )
+    st.altair_chart(chart, use_container_width=True)
+    st.caption(f"{series}: line is the point forecast; bands are the 85% (gray) and 90% intervals.")
 
 
 def main() -> None:
@@ -189,12 +149,12 @@ def main() -> None:
         return
     series: str = st.selectbox("Series", sorted(level_frame["series"].unique()))
     rows: pd.DataFrame = level_frame.loc[level_frame["series"] == series].sort_values("h")
-    if level == "hour":
-        render_hour(rows, series)
-    elif level == "day":
-        render_day(rows, series)
-    else:
-        render_week(rows, series)
+    x_titles: dict[str, str] = {
+        "hour": "Horizon (hours)",
+        "day": "Day",
+        "week": "Week",
+    }
+    render_line(rows, series, x_titles[level])
     st.caption(
         f"origin {origin} · model {rows['model_uri'].iloc[0]} · level {level} · series {series}"
     )
