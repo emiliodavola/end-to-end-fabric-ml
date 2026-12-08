@@ -225,8 +225,8 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
     product_horizon: int = _positive_int(raw, "product_horizon")
     if d_max_hours != D_MAX_HOURS:
         raise ValueError(f"'d_max_hours' must be {D_MAX_HOURS}")
-    if product_horizon != PRODUCT_HORIZON_HOURS:
-        raise ValueError(f"'product_horizon' must be {PRODUCT_HORIZON_HOURS}")
+    if product_horizon <= 0 or product_horizon % 168 != 0:
+        raise ValueError("'product_horizon' must be a positive multiple of 168")
     if raw_steps != d_max_hours + 1 + product_horizon:
         raise ValueError("'raw_steps' must equal d_max_hours + 1 + product_horizon")
 

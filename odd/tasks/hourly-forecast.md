@@ -1,5 +1,8 @@
 # Hourly 168-hour forecast — ODD feature
 
+> **Revised 2026-12-08 (D40):** the product horizon is now 672 h (4 weeks). The 168-hour spec
+> below is the original contract; the retrain is pending.
+
 Objective: deliver #27 and its open children #29, #30, #31, #32 on top of the #28 contract.
 Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test runner:
 `uv run pytest`; local Python 3.12, Fabric Runtime **2.0 (Spark 4.1, Python 3.13)**.

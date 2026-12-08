@@ -51,10 +51,10 @@ def test_build_uses_the_configured_frequency_and_seasonality() -> None:
 
 
 def test_selection_fit_uses_raw_steps_and_the_budget() -> None:
-    """Selection fits 171 steps with the smoke budget and conformal intervals."""
+    """Selection fits the configured raw horizon with the smoke budget."""
     frame = pd.DataFrame({"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]})
     auto = fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
-    assert auto.fit_kwargs["h"] == 171
+    assert auto.fit_kwargs["h"] == CONFIG.raw_steps
     assert auto.fit_kwargs["n_windows"] == BUDGET.n_windows
     assert auto.fit_kwargs["num_samples"] == BUDGET.num_samples
     assert auto.fit_kwargs["optimize_kwargs"] == {"timeout": BUDGET.timeout_s}
@@ -65,7 +65,7 @@ def test_final_fit_is_the_same_contract_on_train_plus_val() -> None:
     """The final refit uses the documented retrain-on-all call."""
     frame = pd.DataFrame({"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]})
     auto = fit_final(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
-    assert auto.fit_kwargs["h"] == 171
+    assert auto.fit_kwargs["h"] == CONFIG.raw_steps
     assert auto.fit_kwargs["n_windows"] == BUDGET.n_windows
 
 

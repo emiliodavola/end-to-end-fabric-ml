@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from fabric_forecast.train import (
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG: ForecastConfig = load_forecast_config(ROOT / "conf" / "forecast.json")
+CONFIG_168: ForecastConfig = replace(CONFIG, product_horizon=168, raw_steps=171)
 SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 
 
@@ -205,7 +207,7 @@ def test_august_walk_forward_updates_without_refitting() -> None:
         forecast,
         train_val,
         august,
-        CONFIG,
+        CONFIG_168,
         model_name="family",
         max_origins=4,
     )
@@ -219,9 +221,18 @@ def test_full_product_window_requires_168_future_hours() -> None:
     train_val = channel_frame("2026-07-01", 24 * 31)
     partial = channel_frame("2026-08-01", 24 * 3)
     complete = channel_frame("2026-08-01", 24 * 12)
+    assert not has_full_product_window(train_val, partial, CONFIG_168)
+    assert has_full_product_window(train_val, complete, CONFIG_168)
+    assert not has_full_product_window(train_val, pd.DataFrame(), CONFIG_168)
+
+
+def test_full_product_window_requires_the_four_week_horizon() -> None:
+    """The configured 672-hour horizon needs 29 August days for one origin."""
+    train_val = channel_frame("2026-07-01", 24 * 31)
+    partial = channel_frame("2026-08-01", 24 * 14)
+    complete = channel_frame("2026-08-01", 24 * 29)
     assert not has_full_product_window(train_val, partial, CONFIG)
     assert has_full_product_window(train_val, complete, CONFIG)
-    assert not has_full_product_window(train_val, pd.DataFrame(), CONFIG)
 
 
 def test_build_calibration_frame_is_held_out() -> None:

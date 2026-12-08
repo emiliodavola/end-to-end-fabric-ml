@@ -208,7 +208,7 @@ def main() -> dict[str, Any]:
     series: pd.DataFrame = raw_series[["unique_id", "ds", "y"]]
     last_finalized: pd.Timestamp = pd.Timestamp(series["ds"].max())
     origin: ForecastOrigin = next_origin(
-        last_finalized.to_pydatetime(), config.d_max_hours
+        last_finalized.to_pydatetime(), config.d_max_hours, config.product_horizon
     )
     now: datetime = datetime.now(timezone.utc)
     run_id: str = str(uuid.uuid4())

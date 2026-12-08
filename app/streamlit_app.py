@@ -1,4 +1,4 @@
-"""Streamlit dashboard for the reconciled 168-hour forecast.
+"""Streamlit dashboard for the reconciled forecast.
 
 Run with::
 
@@ -178,8 +178,8 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
 
 def main() -> None:
     """Render the dashboard."""
-    st.set_page_config(page_title="Fabric 168h forecast", layout="wide")
-    st.title("168-hour forecast")
+    st.set_page_config(page_title="Fabric demand forecast", layout="wide")
+    st.title("Demand forecast")
     st.caption(
         "Reconciled forecast (`variant=reconciled`). Bands are the 85/90 conformal "
         "intervals. Actuals are not shown; they live in `gold_demand_hourly`."

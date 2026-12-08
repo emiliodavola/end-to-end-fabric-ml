@@ -102,6 +102,7 @@ def run_hourly_job(
         method=reconciliation,
         levels=levels,
         num_samples=num_samples,
+        product_horizon=origin.product_horizon,
     )
     product = attach_target_columns(product, origin)
     stamp: datetime = issued_at or datetime.now(UTC)
@@ -113,7 +114,7 @@ def run_hourly_job(
         run_id=run_id,
         created_at=stamp,
     )
-    validate_predictions(product)
+    validate_predictions(product, product_horizon=origin.product_horizon)
     return HourlyJobResult(predictions=product, origin=origin)
 
 

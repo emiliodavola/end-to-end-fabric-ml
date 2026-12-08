@@ -370,7 +370,7 @@ class WalkForwardResult:
 def has_full_product_window(
     train_val: pd.DataFrame, august: pd.DataFrame, config: ForecastConfig
 ) -> bool:
-    """Return whether August covers at least one full 168-hour window.
+    """Return whether August covers at least one full product window.
 
     Args:
         train_val: Rows used for the final fit.
@@ -426,7 +426,7 @@ def august_walk_forward(
         if max_origins is not None and len(origins) >= max_origins:
             break
     if not origins:
-        raise ValueError("August has no origin with a full 168-hour window")
+        raise ValueError("August has no origin with a full product window")
 
     frames: list[pd.DataFrame] = []
     last_seen: pd.Timestamp = train_end

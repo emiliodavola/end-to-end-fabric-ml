@@ -191,7 +191,7 @@ def reconcile_cross_temporal(
         method: ``bottom_up`` or ``mint_ols``.
         levels: Confidence levels.
         num_samples: Conformal samples for temporal interval aggregation.
-        product_horizon: Hourly product length (168).
+        product_horizon: Hourly product length (a multiple of 168).
         id_col: Series identifier column.
         time_col: Timestamp column.
         point_col: Point forecast column.

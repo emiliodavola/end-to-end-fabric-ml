@@ -3,8 +3,8 @@
   "freq": "h",
   "season_length": 24,
   "d_max_hours": 2,
-  "raw_steps": 171,
-  "product_horizon": 168,
+  "raw_steps": 675,
+  "product_horizon": 672,
   "intervals": [85, 90],
   "cv": {
     "n_windows": 8,
