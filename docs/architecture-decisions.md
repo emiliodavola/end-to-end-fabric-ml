@@ -929,8 +929,9 @@ Consequences:
   remains the 168-hour product until that run lands.
 - **Evaluation caveat.** The val window (8 weeks) yields two non-overlapping 4-week origins and
   August (31 days) yields one; interval coverage must be measured with rolling origins
-  (`scripts/evaluate_intervals.py`). The current conformal sampler pools the 8-week residuals and
-  applies the same quantile at every horizon; #41 is the follow-up.
+  (`scripts/evaluate_intervals.py`). The day/week intervals are a per-node split-conformal from the
+  calibration residuals; the hourly interval is the cross-sectional `hierarchicalforecast` conformal.
+  A horizon-specific quantile is still open (#41); the current split is per series and level.
 - **Model name.** The registered model is `demand`; the name is a label, not the horizon.
 - **Gold features.** `gold_features` stays a 168-hour evaluation/serving contract (D23/D36); it is
   not the model input.

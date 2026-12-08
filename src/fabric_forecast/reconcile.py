@@ -221,40 +221,36 @@ def reconcile_cross_temporal(
     )
     if len(hourly) != len(series_order) * product_horizon:
         raise ValueError("the reconciled hourly product has the wrong row count")
-    samples: np.ndarray = np.asarray(sampler.get_samples(num_samples=num_samples))
-    samples = _aligned_samples(
+    order: list[int] = _sampler_order(
         sampler,
-        samples,
         hourly,
         series_order,
         id_col=id_col,
         time_col=time_col,
     )
+    samples: np.ndarray = np.asarray(sampler.get_samples(num_samples=num_samples))[order]
+    residuals: np.ndarray = _calibration_residuals(
+        calibration,
+        series_order,
+        id_col=id_col,
+        time_col=time_col,
+    )
     frames: list[pd.DataFrame] = [hourly]
-    frames.append(
-        _temporal_level(
-            hourly,
-            samples,
-            series_order,
-            level_name="day",
-            block_hours=DAY_HOURS,
-            levels=levels,
-            id_col=id_col,
-            time_col=time_col,
+    for level_name, block_hours in (("day", DAY_HOURS), ("week", WEEK_HOURS)):
+        quantiles = _calibration_quantiles(residuals, block_hours, levels)
+        frames.append(
+            _temporal_level(
+                hourly,
+                samples,
+                series_order,
+                level_name=level_name,
+                block_hours=block_hours,
+                levels=levels,
+                quantiles=quantiles,
+                id_col=id_col,
+                time_col=time_col,
+            )
         )
-    )
-    frames.append(
-        _temporal_level(
-            hourly,
-            samples,
-            series_order,
-            level_name="week",
-            block_hours=WEEK_HOURS,
-            levels=levels,
-            id_col=id_col,
-            time_col=time_col,
-        )
-    )
     product: pd.DataFrame = pd.concat(frames, ignore_index=True)
     product = product.rename(columns={id_col: "series"})
     product["variant"] = "reconciled"
@@ -374,27 +370,25 @@ def _reconciled_hourly(
     ]
 
 
-def _aligned_samples(
+def _sampler_order(
     sampler: Any,
-    samples: np.ndarray,
     hourly: pd.DataFrame,
     series_order: list[str],
     *,
     id_col: str,
     time_col: str,
-) -> np.ndarray:
-    """Return conformal samples aligned to the product series order.
+) -> list[int]:
+    """Return the sampler row order that matches the product series order.
 
     Args:
         sampler: Fitted ``Conformal`` sampler.
-        samples: Samples with shape ``(n_series, horizon, n_samples)``.
         hourly: Reconciled hourly rows.
         series_order: Series order used by the sampler output.
         id_col: Series identifier column.
         time_col: Timestamp column.
 
     Returns:
-        Samples with shape ``(n_series, horizon, n_samples)`` in product order.
+        The sampler row index for each product series in ``series_order``.
 
     Raises:
         ValueError: If a reconciled mean cannot be matched to a sample row.
@@ -414,10 +408,81 @@ def _aligned_samples(
             raise ValueError("could not align the conformal samples to the series")
         used.add(candidate)
         order.append(candidate)
-    aligned: np.ndarray = samples[order]
     if not np.allclose(reconciled_mean[order], point_matrix, atol=1e-6):
         raise ValueError("the conformal sampler mean and the reconciled points disagree")
-    return aligned
+    return order
+
+
+def _calibration_residuals(
+    calibration: pd.DataFrame,
+    series_order: list[str],
+    *,
+    id_col: str,
+    time_col: str,
+) -> np.ndarray:
+    """Return ``actual - fitted`` calibration residuals per series and hour.
+
+    Args:
+        calibration: Held-out channel rows with ``y`` and ``y_hat``.
+        series_order: Product series order (the total and the channels).
+        id_col: Series identifier column.
+        time_col: Timestamp column.
+
+    Returns:
+        The residuals ordered like ``series_order``.
+
+    Raises:
+        ValueError: If a series or timestamp is missing.
+    """
+    frame: pd.DataFrame = cross_sectional_frame(
+        calibration[[id_col, time_col, "y", "y_hat"]],
+        id_col=id_col,
+        time_col=time_col,
+        value_cols=("y", "y_hat"),
+    )
+    actual: np.ndarray = (
+        frame.pivot(index=id_col, columns=time_col, values="y").loc[series_order].to_numpy()
+    )
+    fitted: np.ndarray = (
+        frame.pivot(index=id_col, columns=time_col, values="y_hat").loc[series_order].to_numpy()
+    )
+    if actual.shape != fitted.shape:
+        raise ValueError("the calibration actuals and fitted values disagree")
+    return actual - fitted
+
+
+def _calibration_quantiles(
+    residuals: np.ndarray,
+    block_hours: int,
+    levels: Sequence[int],
+) -> dict[int, np.ndarray] | None:
+    """Fit per-node split-conformal half-widths from the calibration residuals.
+
+    Args:
+        residuals: Calibration residuals with shape ``(series, hours)``.
+        block_hours: 24 (day) or 168 (week).
+        levels: Confidence levels.
+
+    Returns:
+        The per-series half-width for each level, or ``None`` when the
+        calibration window is shorter than one block and the caller must fall
+        back to the cross-sectional samples.
+
+    Raises:
+        ValueError: If the calibration window is not a multiple of the block.
+    """
+    horizon: int = int(residuals.shape[1])
+    if horizon < block_hours:
+        return None
+    if horizon % block_hours != 0:
+        raise ValueError("the calibration window is not a multiple of the temporal block")
+    blocks: int = horizon // block_hours
+    block_sums: np.ndarray = residuals.reshape(residuals.shape[0], blocks, block_hours).sum(axis=2)
+    absolute_blocks: np.ndarray = np.abs(block_sums)
+    quantiles: dict[int, np.ndarray] = {
+        level: np.quantile(absolute_blocks, level / 100.0, axis=1) for level in levels
+    }
+    return quantiles
 
 
 def _temporal_level(
@@ -428,10 +493,15 @@ def _temporal_level(
     level_name: str,
     block_hours: int,
     levels: Sequence[int],
+    quantiles: dict[int, np.ndarray] | None = None,
     id_col: str,
     time_col: str,
 ) -> pd.DataFrame:
     """Aggregate the hourly product into a temporal level.
+
+    The day/week intervals use the per-node split-conformal half-widths fitted
+    from the calibration residuals when available; otherwise they fall back to
+    the cross-sectional conformal samples, which is the historical behaviour.
 
     Args:
         hourly: Reconciled hourly rows.
@@ -440,6 +510,8 @@ def _temporal_level(
         level_name: ``day`` or ``week``.
         block_hours: 24 or 168.
         levels: Confidence levels.
+        quantiles: Per-series half-widths by level; a missing level falls back
+            to the sample-based interval.
         id_col: Series identifier column.
         time_col: Timestamp column.
 
@@ -471,6 +543,15 @@ def _temporal_level(
     offset: np.ndarray = point_blocks - sample_blocks.mean(axis=-1)
     intervals: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for level in levels:
+        if quantiles is not None and level in quantiles:
+            width: np.ndarray = np.asarray(quantiles[level])
+            low_split: np.ndarray = point_blocks - width[:, None]
+            high_split: np.ndarray = point_blocks + width[:, None]
+            intervals[level] = (
+                np.maximum(0.0, np.minimum(low_split, point_blocks)),
+                np.maximum(high_split, point_blocks),
+            )
+            continue
         alpha: float = (100 - level) / 200
         low: np.ndarray = np.quantile(sample_blocks, alpha, axis=-1) + offset
         high: np.ndarray = np.quantile(sample_blocks, 1 - alpha, axis=-1) + offset

@@ -135,3 +135,38 @@ def test_negative_forecasts_are_clamped_to_zero() -> None:
     assert (product["base_y_hat"] >= 0).all()
     assert (product["lo_85"] >= 0).all()
     assert (product["lo_90"] >= 0).all()
+
+
+def test_temporal_intervals_follow_the_calibration_per_series() -> None:
+    """The day/week half-width is one split-conformal value per series."""
+    product = reconcile_cross_temporal(
+        forecast_frame(hours=672),
+        calibration_frame(hours=168 * 8),
+        method="bottom_up",
+        product_horizon=672,
+    )
+    for level in ("day", "week"):
+        subset = product.loc[product["level"] == level]
+        for series in subset["series"].unique():
+            rows = subset.loc[subset["series"] == series]
+            widths = (rows["hi_85"] - rows["y_hat"]).to_numpy()
+            assert np.ptp(widths) == pytest.approx(0.0, abs=1e-9)
+    day = product.loc[product["level"] == "day"]
+    widths_by_series = {
+        series: float((rows["hi_85"] - rows["y_hat"]).iloc[0])
+        for series, rows in day.groupby("series")
+    }
+    assert len(set(widths_by_series.values())) > 1
+
+
+def test_short_calibration_falls_back_to_the_cross_sectional_samples() -> None:
+    """A calibration shorter than a week keeps the sample-based week interval."""
+    product = reconcile_cross_temporal(
+        forecast_frame(),
+        calibration_frame(hours=48),
+        method="bottom_up",
+        num_samples=100,
+    )
+    week = product.loc[product["level"] == "week"]
+    assert (week["lo_85"] <= week["y_hat"]).all()
+    assert (week["y_hat"] <= week["hi_85"]).all()

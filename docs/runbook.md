@@ -362,10 +362,12 @@ uv run pytest
 
 Conformal intervals: the cross-sectional step uses `hierarchicalforecast` with a **held-out
 calibration window** (actuals + fitted values), so the sampler is fitted on out-of-sample residuals.
-`hierarchicalforecast` 1.5.3 rejects `Y_df` for its temporal path (the conformal sampler cannot be
-fitted there), so temporal intervals are empirical quantiles of the **summed cross-sectionally
-reconciled conformal sample paths** over 24 h / 168 h blocks. The result stays conformal and the
-points stay coherent; `Bootstrap` remains out of scope.
+The hourly interval is that cross-sectional conformal interval. `hierarchicalforecast` 1.5.3 rejects
+`Y_df` for its temporal path, so the **day and week** intervals use a per-node split-conformal
+half-width: the calibration residuals (`actual - fitted`) are summed over each 24 h / 168 h block,
+taken absolute, and quantiled per series; the half-width is applied around the reconciled point.
+When the calibration window is shorter than one block, the day/week interval falls back to the
+summed-sample quantiles. The points stay coherent; `Bootstrap` remains out of scope.
 
 ## Version manifest
 
