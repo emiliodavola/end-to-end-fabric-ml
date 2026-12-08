@@ -28,7 +28,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T4 | S3 | inline | pending | 2026-07 equivalence |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
-| T7 | S4 | inline | pending | August + watermark |
+| T7 | S4, S1, S2, S11, S12 | inline | partial: ledger + lease wired; live August and watermark pending | `cec72c4` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
 ## Log
@@ -69,3 +69,12 @@ watermark, schedule and accelerated pass stay in T3/T5/T6/T7; the cross-lakehous
 (`ws_dataplatform_dev.lh_silver/lh_gold`) and the silver canonicalization parity still need a live
 run and the T4 equivalence. Null-pickup rows are dropped from the chunks and counted as
 `dropped_null_pickup` (they would be rejected rows anyway).
+
+L7 (2026-12-08): T7 ledger wiring delivered. `Replay_August` now mirrors the ledger helpers
+(`ReplayStatus`, `ReplayPlan`, `LedgerRow`, `next_actionable`, `mark_*`/`quarantine`),
+persists `gold_replay_ledger` with an explicit schema and a MERGE on `(slice_id, service)`,
+claims `MAX_SLICES` rows in order, writes the RUNNING row as the lease before processing, marks
+done/failed and quarantines at `RETRY_CAP`. Manual mode (`SERVICE` + `SLICE_LABEL`) stays for
+debugging a single slot. Full suite 286 passed. Known limit: an hour finalized while one of its four
+slots is quarantined is not deferred; the readiness/backfill rule stays with the live validation.
+The live August production and the serving watermark advance are still pending.
