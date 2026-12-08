@@ -64,6 +64,8 @@ L4 (2026-12-08): deployed the Environment (published) and the notebooks to `ws_a
 first `Monitor_Forecast` run (`f86f3f53-d029-4d99-aaaa-6187d5a81cd9`, Completed 2026-12-08
 19:14 UTC) reported `no-windows`: the predictions start at 2026-08-01 07:00 and the finalized gold
 ends at 2026-08-01 03:00, so only the replay (#35) can make a window overlap. An empty run now
-creates `gold_monitoring` with its schema and records both ranges. The serving summary is version 3
-(`B_postcovid`/`enet`, written 2026-12-08 15:09) and has no monitoring baseline yet because it
-predates #37; the next training run writes it.
+creates `gold_monitoring` with its schema and records both ranges; the redeployed run
+(`ed3f3fdb-e4cd-4f37-a1ff-c818e3e2e02e`, Completed 19:19 UTC) reported
+`monitoring_table: true`, `predictions_max: 2026-08-29 06:00`, `actuals_max: 2026-08-01 03:00`.
+The serving summary is version 3 (`B_postcovid`/`enet`, written 2026-12-08 15:09) and has no
+monitoring baseline yet because it predates #37; the next training run writes it.
