@@ -102,8 +102,9 @@ conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, s
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
                # reference/
 scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions,
-               # replay (ledger + slot planner), fabric_cli, status, destroy
+               # replay (ledger + slot planner), fabric_cli, status, destroy, dashboard
                # planned: ingest
+app/           # external Streamlit dashboard over the SQL endpoint
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
@@ -142,6 +143,8 @@ uv run python scripts/versions.py               # Fabric platform version manife
 uv run python scripts/schedule_forecast.py      # hourly Serve_Forecast schedule
 uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
 uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
+uv sync --group app
+uv run streamlit run app/streamlit_app.py               # dashboard (needs FABRIC_SQL_* env)
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook" --json
 ```

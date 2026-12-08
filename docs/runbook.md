@@ -65,6 +65,9 @@
   gold bulk build deliberately stops at 2026-07 (`conf/gold.json`). The ledger, slot planner and
   status/quarantine rules live in `scripts/replay.py`. If the full 31-day window cannot start by
   2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
+- **Dashboard**: a Streamlit app reads `gold_predictions` from the `lh_analytics` SQL endpoint
+  (reconciled forecast, hour/day/week, 85/90 bands). It runs outside Fabric (D13) and is not part
+  of the critical path.
 
 ## Objective
 
@@ -115,6 +118,7 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
+justfile            # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
 conf/
   dataplatform.toml # capacity (deterministic), workspace, folders, medallion lakehouses
   analytics.toml    # capacity, workspace, folders, source_workspace, analytics lakehouse
@@ -162,13 +166,16 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
-  replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; mirrored by the notebook)
+  replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; the Fabric pipeline is pending)
   fabric_cli.py     # shared fab wrapper (JSON envelope, existence, listing)
   status.py         # read-only workspace/items/runs/serving summary
   destroy.py        # guarded workspace teardown (exact name + --yes)
+  dashboard.py      # dashboard data contract over the SQL endpoint
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
   schedule_forecast.py  # hourly Serve_Forecast schedule
   versions.py       # Fabric platform version snapshot
+app/
+  streamlit_app.py  # external forecast dashboard (SQL endpoint, hour/day/week, 85/90 bands)
 odd/
   tasks/            # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
@@ -518,8 +525,9 @@ uv run streamlit run app/streamlit_app.py
 `ODBC Driver 18 for SQL Server`. Authentication uses `DefaultAzureCredential` and a
 `https://database.windows.net/.default` token; no secret is committed. The app reads
 `gold_predictions` (reconciled variant) and shows the forecast by level (hour, day, week) and
-series, with the 85/90 bands. It does not show actuals; they live in `gold_demand_hourly`. If the
-endpoint or the table is missing, the app reports the error instead of crashing.
+series as a line chart with the 85/90 bands; the table below uses one decimal and the `1.234,5`
+format. It does not show actuals; they live in `gold_demand_hourly`. If the endpoint or the table
+is missing, the app reports the error instead of crashing.
 
 ## From zero to gold
 
@@ -822,6 +830,7 @@ expressed in Git and must be enabled once:
 - [x] `Train_Forecast` smoke/calibration: `B_postcovid`/`xgb` v4, `forecast_calibration` 5,376 rows; experiment/model in `ml/registry` (2026-12-06)
 - [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
+- [x] Forecast dashboard (Streamlit) reads `lh_analytics.dbo.gold_predictions` over the SQL endpoint (2026-12-08)
 - [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
 - [x] Public-release hardening: MIT license, `SECURITY.md`, gitleaks (pre-commit + CI), `pip-audit` and monthly Dependabot (2026-12-07)
 
@@ -854,6 +863,7 @@ expressed in Git and must be enabled once:
       `overwriteSchema`/`float64` calibration fix.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Then monitoring (D10), after the replay (D9) and the August evaluation.
+- [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
 - [x] `ws_analytics_dev` for the advanced-analytics data product, consuming `lh_gold` by four-part
