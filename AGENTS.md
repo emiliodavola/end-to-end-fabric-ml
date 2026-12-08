@@ -29,6 +29,9 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 13. **Security checks are part of the gate.** gitleaks (pre-commit and CI) and `pip-audit` (CI) must
     pass. Never bypass them, and never `git add -f` an ignored file (`.env`,
     `fabric/*/parameter.yml`, wheels).
+14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
+    renamed, update the `justfile` and the documented commands in the same pull request;
+    `tests/test_justfile.py` guards that every wrapped script exists.
 
 ## Git workflow
 

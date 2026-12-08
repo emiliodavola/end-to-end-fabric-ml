@@ -38,6 +38,7 @@ Closes #
 
 - [ ] The pull request has an assignee.
 - [ ] Documentation checked for drift (AGENTS.md rule 12).
+- [ ] If a script, command or recipe changed, the `justfile` is in sync (`uv run pytest tests/test_justfile.py`).
 - [ ] Data-plane change: the Fabric validation notebook/job passed (result attached or linked).
 - [ ] `uv sync --frozen --group forecast`
 - [ ] `uv run ruff check .`
