@@ -9,6 +9,7 @@ Configuration comes from the environment, never from Git:
 
 * ``FABRIC_SQL_SERVER``: the lakehouse SQL analytics endpoint host.
 * ``FABRIC_SQL_DATABASE``: the lakehouse name (for example ``lh_analytics``).
+* ``FABRIC_SQL_SCHEMA``: schema that holds ``gold_predictions``, default ``dbo``.
 * ``FABRIC_SQL_DRIVER``: ODBC driver, default ``ODBC Driver 18 for SQL Server``.
 
 The app authenticates with ``DefaultAzureCredential`` and a
@@ -36,6 +37,15 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import dashboard  # noqa: E402
+
+SCHEMA: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
+LEVELS: tuple[str, ...] = ("hour", "day", "week")
+NUMERIC_COLUMNS: tuple[str, ...] = ("y_hat", "lo_85", "hi_85", "lo_90", "hi_90")
+# d3-format gives 1,234.5; swap the separators to 1.234,5 for the axis labels.
+EURO_LABEL_EXPR: str = (
+    "replace(replace(replace(format(datum.value, ',.1f'), "
+    "regexp(',', 'g'), 'X'), regexp('[.]', 'g'), ','), regexp('X', 'g'), '.')"
+)
 
 
 def fabric_engine() -> Engine:
@@ -83,15 +93,99 @@ def load(origin: object | None = None) -> pd.DataFrame:
     Returns:
         The predictions.
     """
-    return dashboard.load_predictions(engine(), origin=origin)
+    return dashboard.load_predictions(engine(), origin=origin, schema=SCHEMA)
+
+
+def format_number(value: float) -> str:
+    """Format one decimal with dot thousands and comma decimals.
+
+    Args:
+        value: Numeric value.
+
+    Returns:
+        The formatted string, or an empty string for a missing value.
+    """
+    if pd.isna(value):
+        return ""
+    return f"{value:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
+    """Render the point forecast and the 85/90 bands as a line chart.
+
+    Args:
+        rows: One series at the selected level.
+        series: Series name, for the caption.
+        x_title: X-axis title.
+    """
+    display: pd.DataFrame = rows.copy()
+    display["y_hat_label"] = display["y_hat"].map(format_number)
+    display["lo_85_label"] = display["lo_85"].map(format_number)
+    display["hi_85_label"] = display["hi_85"].map(format_number)
+    display["lo_90_label"] = display["lo_90"].map(format_number)
+    display["hi_90_label"] = display["hi_90"].map(format_number)
+    y_axis = alt.Axis(format=",.1f", labelExpr=EURO_LABEL_EXPR)
+    x_axis = alt.Axis(format="d")
+    tooltip: list[alt.Tooltip] = [
+        alt.Tooltip("h:Q", title="h", format="d"),
+        alt.Tooltip("y_hat_label:N", title="Forecast"),
+        alt.Tooltip("lo_85_label:N", title="85% low"),
+        alt.Tooltip("hi_85_label:N", title="85% high"),
+        alt.Tooltip("lo_90_label:N", title="90% low"),
+        alt.Tooltip("hi_90_label:N", title="90% high"),
+    ]
+    band_90 = (
+        alt.Chart(display)
+        .mark_area(opacity=0.15)
+        .encode(
+            x=alt.X("h:Q", title=x_title, axis=x_axis),
+            y=alt.Y("lo_90:Q", title="Trips (forecast)", axis=y_axis),
+            y2="hi_90:Q",
+        )
+    )
+    band_85 = (
+        alt.Chart(display)
+        .mark_area(opacity=0.15, color="gray")
+        .encode(
+            x=alt.X("h:Q", axis=x_axis),
+            y=alt.Y("lo_85:Q", axis=y_axis),
+            y2="hi_85:Q",
+        )
+    )
+    line = (
+        alt.Chart(display)
+        .mark_line()
+        .encode(
+            x=alt.X("h:Q", axis=x_axis),
+            y=alt.Y("y_hat:Q", title="Trips (forecast)", axis=y_axis),
+            tooltip=tooltip,
+        )
+    )
+    chart = band_90 + band_85 + line
+    if len(display) == 1:
+        chart = chart + (
+            alt.Chart(display)
+            .mark_rule(color="black")
+            .encode(
+                x=alt.X("h:Q", axis=x_axis),
+                y=alt.Y("lo_90:Q", axis=y_axis),
+                y2="hi_90:Q",
+            )
+        )
+    st.altair_chart(chart, use_container_width=True)
+    st.caption(f"{series}: line is the point forecast; bands are the 85% (gray) and 90% intervals.")
 
 
 def main() -> None:
     """Render the dashboard."""
     st.set_page_config(page_title="Fabric 168h forecast", layout="wide")
     st.title("168-hour forecast")
+    st.caption(
+        "Reconciled forecast (`variant=reconciled`). Bands are the 85/90 conformal "
+        "intervals. Actuals are not shown; they live in `gold_demand_hourly`."
+    )
     try:
-        origins: list[object] = dashboard.recent_origins(engine())
+        origins: list[object] = dashboard.recent_origins(engine(), schema=SCHEMA)
     except Exception as exc:
         st.error(f"Cannot read the SQL endpoint: {exc}")
         st.stop()
@@ -102,30 +196,24 @@ def main() -> None:
         return
     origin: object = st.selectbox("Origin", origins, format_func=str)
     frame: pd.DataFrame = load(origin)
-    hourly: pd.DataFrame = frame.loc[frame["level"] == "hour"]
-    if hourly.empty:
-        st.warning("No hourly rows for this origin.")
+    level: str = st.selectbox("Level", LEVELS, index=0)
+    level_frame: pd.DataFrame = frame.loc[frame["level"] == level]
+    if level_frame.empty:
+        st.warning(f"No {level} rows for this origin.")
         return
-    series: str = st.selectbox("Series", sorted(hourly["series"].unique()))
-    subset: pd.DataFrame = hourly.loc[hourly["series"] == series]
-    band: alt.Chart = (
-        alt.Chart(subset)
-        .mark_area(opacity=0.18)
-        .encode(
-            x=alt.X("h:Q", title="Horizon (hours)"),
-            y=alt.Y("lo_90:Q", title="Trips"),
-            y2="hi_90:Q",
-        )
+    series: str = st.selectbox("Series", sorted(level_frame["series"].unique()))
+    rows: pd.DataFrame = level_frame.loc[level_frame["series"] == series].sort_values("h")
+    x_titles: dict[str, str] = {
+        "hour": "Horizon (hours)",
+        "day": "Day",
+        "week": "Week",
+    }
+    render_line(rows, series, x_titles[level])
+    st.caption(
+        f"origin {origin} · model {rows['model_uri'].iloc[0]} · level {level} · series {series}"
     )
-    inner: alt.Chart = (
-        alt.Chart(subset)
-        .mark_area(opacity=0.18, color="gray")
-        .encode(x="h:Q", y="lo_85:Q", y2="hi_85:Q")
-    )
-    line: alt.Chart = alt.Chart(subset).mark_line().encode(x="h:Q", y="y_hat:Q")
-    st.altair_chart(band + inner + line, use_container_width=True)
-    st.caption(f"origin {origin} · model {subset['model_uri'].iloc[0]}")
-    st.dataframe(frame, use_container_width=True)
+    styled = rows.style.format({column: format_number for column in NUMERIC_COLUMNS})
+    st.dataframe(styled, use_container_width=True)
 
 
 if __name__ == "__main__":

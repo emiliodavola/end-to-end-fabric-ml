@@ -23,7 +23,8 @@ read-only report (or `just status analytics`), and
 for a guarded teardown (it prints the plan; add `--yes` to execute).
 
 Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (D13; it reads the
-lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`).
+lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
+`FABRIC_SQL_SCHEMA` defaulting to `dbo`).
 
 ## Documentation
 
@@ -73,6 +74,9 @@ Hourly serving is implemented and validated:
 platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-versions.json) and
 [`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
 `uv run python scripts/versions.py`.
+
+An external Streamlit dashboard reads `gold_predictions` from the `lh_analytics` SQL endpoint
+(hour/day/week, 85/90 bands); it runs outside Fabric (D13).
 
 **Dataset and target are decided**: NYC TLC trip records from the official source, critical-path
 ingestion 2019-02 → 2026-07 (the 2011–2019 backfill is descoped), predicting `completed_trips` per

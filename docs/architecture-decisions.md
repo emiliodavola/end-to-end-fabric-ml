@@ -993,12 +993,15 @@ scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
 scripts/schedule_forecast.py  # hourly Serve_Forecast schedule
 scripts/versions.py     # Fabric platform version snapshot
 scripts/ingest.py       # planned: read manifest, land files
-scripts/replay.py       # planned: trigger the Fabric replay pipeline on demand + status
-scripts/status.py       # planned: job status without the portal
-scripts/destroy.py      # planned: explicit and guarded
-justfile                # planned: bootstrap | deploy | ingest | replay | status | drill | destroy
+scripts/replay.py       # replay ledger + slot planner (tested); the Fabric pipeline is pending
+scripts/status.py       # read-only workspace/items/runs/serving summary
+scripts/destroy.py      # guarded workspace teardown (exact name + --yes)
+scripts/dashboard.py    # dashboard data contract over the SQL endpoint
+scripts/fabric_cli.py   # shared fab wrapper
+justfile                # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
+app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents
+odd/tasks/              # ODD feature documents (hourly-forecast.md, august-replay.md)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```
@@ -1018,6 +1021,7 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
       implemented in `app/`; not hosted in Fabric).
 - [x] Zone flow: **deferred** (2026-12-07); it stays an exploration notebook and does not ship as a
       gold artifact in phase 1.
+- [ ] Hosting for the external dashboard (local today; D13 keeps it outside Fabric).
 
 ## 8. Glossary
 
