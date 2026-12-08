@@ -110,23 +110,34 @@ def format_number(value: float) -> str:
     return f"{value:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
-    """Render the point forecast and the 85/90 bands as a line chart.
+def render_line(
+    rows: pd.DataFrame,
+    series: str,
+    *,
+    x_title: str,
+    x_format: str,
+    day_rules: bool = False,
+) -> None:
+    """Render the point forecast and the 85/90 bands on a local time axis.
 
     Args:
         rows: One series at the selected level.
         series: Series name, for the caption.
         x_title: X-axis title.
+        x_format: d3 time format for the x labels.
+        day_rules: Draw a dashed line and a date label at each local midnight.
     """
     display: pd.DataFrame = rows.copy()
+    display["target_start_local"] = pd.to_datetime(display["target_start_local"])
     display["y_hat_label"] = display["y_hat"].map(format_number)
     display["lo_85_label"] = display["lo_85"].map(format_number)
     display["hi_85_label"] = display["hi_85"].map(format_number)
     display["lo_90_label"] = display["lo_90"].map(format_number)
     display["hi_90_label"] = display["hi_90"].map(format_number)
     y_axis = alt.Axis(format=",.1f", labelExpr=EURO_LABEL_EXPR)
-    x_axis = alt.Axis(format="d")
+    x_axis = alt.Axis(format=x_format, labelAngle=-30, tickCount=14)
     tooltip: list[alt.Tooltip] = [
+        alt.Tooltip("target_start_local:T", title="Local time", format="%d %b %H:%M"),
         alt.Tooltip("h:Q", title="h", format="d"),
         alt.Tooltip("y_hat_label:N", title="Forecast"),
         alt.Tooltip("lo_85_label:N", title="85% low"),
@@ -134,11 +145,12 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
         alt.Tooltip("lo_90_label:N", title="90% low"),
         alt.Tooltip("hi_90_label:N", title="90% high"),
     ]
+    x = alt.X("target_start_local:T", title=x_title, axis=x_axis)
     band_90 = (
         alt.Chart(display)
         .mark_area(opacity=0.15)
         .encode(
-            x=alt.X("h:Q", title=x_title, axis=x_axis),
+            x=x,
             y=alt.Y("lo_90:Q", title="Trips (forecast)", axis=y_axis),
             y2="hi_90:Q",
         )
@@ -147,7 +159,7 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
         alt.Chart(display)
         .mark_area(opacity=0.15, color="gray")
         .encode(
-            x=alt.X("h:Q", axis=x_axis),
+            x=x,
             y=alt.Y("lo_85:Q", axis=y_axis),
             y2="hi_85:Q",
         )
@@ -156,23 +168,54 @@ def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
         alt.Chart(display)
         .mark_line()
         .encode(
-            x=alt.X("h:Q", axis=x_axis),
+            x=x,
             y=alt.Y("y_hat:Q", title="Trips (forecast)", axis=y_axis),
             tooltip=tooltip,
         )
     )
     chart = band_90 + band_85 + line
+    if day_rules:
+        times: pd.Series = display["target_start_local"]
+        boundaries: pd.DatetimeIndex = pd.date_range(
+            times.min().normalize(), times.max().normalize(), freq="D"
+        )[1:]
+        if len(boundaries) > 0:
+            guides: pd.DataFrame = pd.DataFrame(
+                {
+                    "target_start_local": boundaries,
+                    "day_label": [value.strftime("%d %b") for value in boundaries],
+                }
+            )
+            chart = (
+                chart
+                + alt.Chart(guides)
+                .mark_rule(strokeDash=[4, 4], color="#999999")
+                .encode(x=alt.X("target_start_local:T", axis=x_axis))
+                + alt.Chart(guides)
+                .mark_text(
+                    align="left",
+                    baseline="top",
+                    dx=3,
+                    color="#666666",
+                    fontSize=10,
+                )
+                .encode(
+                    x=alt.X("target_start_local:T", axis=x_axis),
+                    y=alt.value(6),
+                    text="day_label:N",
+                )
+            )
     if len(display) == 1:
         chart = chart + (
             alt.Chart(display)
             .mark_rule(color="black")
             .encode(
-                x=alt.X("h:Q", axis=x_axis),
+                x=alt.X("target_start_local:T", axis=x_axis),
                 y=alt.Y("lo_90:Q", axis=y_axis),
                 y2="hi_90:Q",
             )
         )
-    st.altair_chart(chart, use_container_width=True)
+    st.altair_chart(chart.properties(height=360), use_container_width=True)
     st.caption(f"{series}: line is the point forecast; bands are the 85% (gray) and 90% intervals.")
 
 
@@ -203,17 +246,26 @@ def main() -> None:
         return
     series: str = st.selectbox("Series", sorted(level_frame["series"].unique()))
     rows: pd.DataFrame = level_frame.loc[level_frame["series"] == series].sort_values("h")
-    x_titles: dict[str, str] = {
-        "hour": "Horizon (hours)",
-        "day": "Day",
-        "week": "Week",
-    }
-    render_line(rows, series, x_titles[level])
+    if level == "hour":
+        render_line(
+            rows,
+            series,
+            x_title="Local time",
+            x_format="%H:%M",
+            day_rules=True,
+        )
+    else:
+        render_line(
+            rows,
+            series,
+            x_title="Local date",
+            x_format="%d %b",
+        )
     st.caption(
         f"origin {origin} · model {rows['model_uri'].iloc[0]} · level {level} · series {series}"
     )
     styled = rows.style.format({column: format_number for column in NUMERIC_COLUMNS})
-    st.dataframe(styled, use_container_width=True)
+    st.dataframe(styled, use_container_width=True, height=320)
 
 
 if __name__ == "__main__":
