@@ -21,26 +21,58 @@ SERVICE: str = ""
 SLICE_LABEL: str = ""
 PREVIOUS_SLICE: str = ""
 SLICE_MINUTES: int = 15
+REPLAY_START: str = "2026-08-01T0000"
+REPLAY_END: str = "2026-08-31T2345"
+SERVICES: str = ""
+MAX_SLICES: int = 1
+RETRY_CAP: int = 3
+LEASE_MINUTES: int = 120
+STOP_ON_ERROR: bool = True
+RUN_ID: str = ""
 
 # CELL ********************
 
-# Replay data path for one (service, slot): chunk -> silver -> finalized gold hours.
+# Replay cycle: ledger/lease, chunk -> silver -> finalized gold hours.
 import json
 import os
+import uuid
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 
 SILVER_TABLE: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
 GOLD_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 TIMEZONE: str = "America/New_York"
 LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
+DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 D_MAX_HOURS: int = 2
 D_MAX_SECONDS: int = 2 * 60 * 60
+LEDGER_SCHEMA: StructType = StructType(
+    [
+        StructField("slice_id", TimestampType()),
+        StructField("service", StringType()),
+        StructField("slice_start", TimestampType()),
+        StructField("status", StringType()),
+        StructField("attempts", IntegerType()),
+        StructField("started_at", TimestampType()),
+        StructField("ended_at", TimestampType()),
+        StructField("run_id", StringType()),
+    ]
+)
 GOLD_COLUMNS: list[str] = [
     "service",
     "pickup_hour",
@@ -84,6 +116,346 @@ CANONICAL_COLUMNS: list[str] = [
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
+
+
+class ReplayStatus(StrEnum):
+    """Lifecycle states of one ``(slice_id, service)`` ledger row."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    MISSING = "missing"
+    QUARANTINED = "quarantined"
+
+
+@dataclass(frozen=True)
+class ReplayPlan:
+    """The simulated replay window.
+
+    Attributes:
+        replay_start: First simulated slot start.
+        replay_end: Last simulated slot start, inclusive.
+        services: Channel names in scope.
+        slice_minutes: Slot width in minutes.
+    """
+
+    replay_start: datetime
+    replay_end: datetime
+    services: tuple[str, ...]
+    slice_minutes: int = 15
+
+    def __post_init__(self) -> None:
+        """Validate the window and the slot width."""
+        if self.replay_start.tzinfo is None or self.replay_end.tzinfo is None:
+            raise ValueError("replay_start and replay_end must be timezone-aware")
+        if self.replay_end < self.replay_start:
+            raise ValueError("replay_end must not be before replay_start")
+        if not self.services:
+            raise ValueError("services must not be empty")
+        if self.slice_minutes <= 0:
+            raise ValueError("slice_minutes must be positive")
+
+    def slot_count(self) -> int:
+        """Return the inclusive number of slots.
+
+        Returns:
+            The slot count.
+        """
+        span: int = int((self.replay_end - self.replay_start).total_seconds() // 60)
+        return span // self.slice_minutes + 1
+
+    def slot_at(self, index: int) -> datetime:
+        """Return the simulated slot start at ``index``.
+
+        Args:
+            index: Zero-based slot index.
+
+        Returns:
+            The slot start.
+        """
+        return self.replay_start + timedelta(minutes=index * self.slice_minutes)
+
+    def ledger_keys(self) -> list[tuple[datetime, str]]:
+        """Return the ``(slice_id, service)`` keys in processing order.
+
+        Returns:
+            Every service of a slot, then the next slot.
+        """
+        return [
+            (self.slot_at(index), service)
+            for index in range(self.slot_count())
+            for service in self.services
+        ]
+
+
+@dataclass(frozen=True)
+class LedgerRow:
+    """One ``gold_replay_ledger`` row.
+
+    Attributes:
+        slice_id: Simulated slot start.
+        service: Channel name.
+        slice_start: Simulated slot start (the D20 duplicate column).
+        status: Lifecycle state.
+        attempts: Started attempts so far.
+        started_at: Last start timestamp.
+        ended_at: Last end timestamp.
+        run_id: Last run identifier.
+    """
+
+    slice_id: datetime
+    service: str
+    slice_start: datetime
+    status: ReplayStatus = ReplayStatus.PENDING
+    attempts: int = 0
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    run_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate that the duplicated slot columns agree."""
+        if self.slice_id != self.slice_start:
+            raise ValueError("slice_id and slice_start must be the same simulated slot")
+
+    @property
+    def key(self) -> tuple[datetime, str]:
+        """Return the ledger key ``(slice_id, service)``.
+
+        Returns:
+            The composite key.
+        """
+        return (self.slice_id, self.service)
+
+
+def initial_ledger(plan: ReplayPlan) -> list[LedgerRow]:
+    """Build the pending rows for a plan.
+
+    Args:
+        plan: Replay window.
+
+    Returns:
+        One pending row per key, in processing order.
+    """
+    return [
+        LedgerRow(slice_id=slot, service=service, slice_start=slot)
+        for slot in (plan.slot_at(index) for index in range(plan.slot_count()))
+        for service in plan.services
+    ]
+
+
+def merge_ledger(plan: ReplayPlan, existing: list[LedgerRow]) -> list[LedgerRow]:
+    """Overlay persisted rows on the plan keys.
+
+    Args:
+        plan: Replay window.
+        existing: Persisted rows in any order; unknown keys are ignored.
+
+    Returns:
+        One row per plan key.
+    """
+    by_key: dict[tuple[datetime, str], LedgerRow] = {row.key: row for row in existing}
+    return [
+        by_key.get(
+            (slot, service),
+            LedgerRow(slice_id=slot, service=service, slice_start=slot),
+        )
+        for slot, service in plan.ledger_keys()
+    ]
+
+
+def next_actionable(
+    rows: list[LedgerRow],
+    *,
+    now: datetime,
+    lease_minutes: int,
+    retry_cap: int,
+) -> LedgerRow | None:
+    """Return the next row to process, in ledger order.
+
+    Args:
+        rows: Ledger rows in processing order.
+        now: Current timestamp, used only for lease expiry.
+        lease_minutes: Lease lifetime in minutes.
+        retry_cap: Attempts after which a failed row is quarantined.
+
+    Returns:
+        The row to process, or ``None`` when complete or blocked by a live lease.
+    """
+    for row in rows:
+        if row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED):
+            continue
+        if row.status is ReplayStatus.FAILED and row.attempts >= retry_cap:
+            continue
+        if row.status is ReplayStatus.RUNNING:
+            if row.started_at is None or now >= row.started_at + timedelta(
+                minutes=lease_minutes
+            ):
+                return row
+            return None
+        return row
+    return None
+
+
+def mark_running(row: LedgerRow, *, run_id: str, now: datetime) -> LedgerRow:
+    """Return a copy moved to running, counting the attempt.
+
+    Args:
+        row: Current ledger row.
+        run_id: Unique run identifier.
+        now: Start timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(
+        row,
+        status=ReplayStatus.RUNNING,
+        attempts=row.attempts + 1,
+        started_at=now,
+        ended_at=None,
+        run_id=run_id,
+    )
+
+
+def mark_done(row: LedgerRow, *, now: datetime) -> LedgerRow:
+    """Return a copy marked done.
+
+    Args:
+        row: Current ledger row.
+        now: End timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.DONE, ended_at=now)
+
+
+def mark_failed(row: LedgerRow, *, now: datetime) -> LedgerRow:
+    """Return a copy marked failed.
+
+    Args:
+        row: Current ledger row.
+        now: End timestamp.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.FAILED, ended_at=now)
+
+
+def quarantine(row: LedgerRow) -> LedgerRow:
+    """Return a copy quarantined after the retry cap.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.QUARANTINED)
+
+
+def apply_row(rows: list[LedgerRow], updated: LedgerRow) -> list[LedgerRow]:
+    """Return the ledger with the row of the same key replaced.
+
+    Args:
+        rows: Ledger rows.
+        updated: Replacement row.
+
+    Returns:
+        The ledger with the replacement in place.
+    """
+    return [updated if row.key == updated.key else row for row in rows]
+
+
+def summarize(rows: list[LedgerRow]) -> dict[str, int]:
+    """Count rows per status value.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        The status counts, including zeros.
+    """
+    counts: dict[str, int] = {status.value: 0 for status in ReplayStatus}
+    for row in rows:
+        counts[row.status.value] += 1
+    return counts
+
+
+def window_complete(rows: list[LedgerRow]) -> bool:
+    """Return whether the window has no actionable work left.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        ``True`` when every row is done or quarantined.
+    """
+    return all(
+        row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED) for row in rows
+    )
+
+
+def as_utc(value: datetime) -> datetime:
+    """Normalize a timestamp to UTC.
+
+    Args:
+        value: Naive or aware timestamp.
+
+    Returns:
+        The UTC-aware timestamp.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def local_label(value: datetime) -> str:
+    """Return the local slot label of a simulated slot.
+
+    Args:
+        value: Slot start.
+
+    Returns:
+        The path-safe label.
+    """
+    return as_utc(value).astimezone(ZoneInfo(TIMEZONE)).strftime(LABEL_FORMAT)
+
+
+def service_list(raw: str) -> list[str]:
+    """Parse the services parameter.
+
+    Args:
+        raw: Comma-separated names; empty for the four channels.
+
+    Returns:
+        The validated service names.
+
+    Raises:
+        ValueError: If a name is unknown.
+    """
+    names: list[str] = [part.strip() for part in raw.split(",") if part.strip()]
+    selected: list[str] = names or list(DEFAULT_SERVICES)
+    unknown: list[str] = [name for name in selected if name not in DEFAULT_SERVICES]
+    if unknown:
+        raise ValueError(f"unknown services: {unknown}")
+    return selected
+
+
+def build_plan() -> ReplayPlan:
+    """Build the replay plan from the notebook parameters.
+
+    Returns:
+        The replay window.
+    """
+    return ReplayPlan(
+        replay_start=slot_aware(REPLAY_START),
+        replay_end=slot_aware(REPLAY_END),
+        services=tuple(service_list(SERVICES)),
+        slice_minutes=SLICE_MINUTES,
+    )
 
 
 def slot_from_label(label: str) -> datetime:
@@ -461,46 +833,251 @@ def write_gold(service: str, hours: list[datetime]) -> int:
     return len(hours)
 
 
-def main() -> dict[str, Any]:
-    """Run the data path for one service and slot.
+def ledger_payload(row: LedgerRow) -> dict[str, Any]:
+    """Build one persisted ledger row.
+
+    Args:
+        row: Ledger row.
 
     Returns:
-        The slice summary.
-
-    Raises:
-        ValueError: If the parameters are missing or invalid.
+        The payload with normalized timestamps.
     """
-    service: str = SERVICE.strip().lower()
-    label: str = SLICE_LABEL.strip()
-    if not service or not label:
-        raise ValueError("set SERVICE and SLICE_LABEL")
-    current: datetime = slot_from_label(label)
-    not_before: datetime = datetime(current.year, current.month, 1)
-    previous: str | None = PREVIOUS_SLICE.strip() or None
+    return {
+        "slice_id": as_utc(row.slice_id),
+        "service": row.service,
+        "slice_start": as_utc(row.slice_start),
+        "status": row.status.value,
+        "attempts": row.attempts,
+        "started_at": None if row.started_at is None else as_utc(row.started_at),
+        "ended_at": None if row.ended_at is None else as_utc(row.ended_at),
+        "run_id": row.run_id,
+    }
+
+
+def load_ledger(plan: ReplayPlan) -> list[LedgerRow]:
+    """Load the persisted ledger and overlay it on the plan.
+
+    Args:
+        plan: Replay window.
+
+    Returns:
+        One row per plan key.
+    """
+    if not spark.catalog.tableExists(LEDGER_TABLE):
+        return initial_ledger(plan)
+    existing: list[LedgerRow] = []
+    for record in spark.read.table(LEDGER_TABLE).collect():
+        started = record["started_at"]
+        ended = record["ended_at"]
+        row = LedgerRow(
+            slice_id=as_utc(record["slice_id"]),
+            service=str(record["service"]),
+            slice_start=as_utc(record["slice_start"]),
+            status=ReplayStatus(str(record["status"])),
+            attempts=int(record["attempts"] or 0),
+            started_at=None if started is None else as_utc(started),
+            ended_at=None if ended is None else as_utc(ended),
+            run_id=None if record["run_id"] is None else str(record["run_id"]),
+        )
+        if row.status is ReplayStatus.FAILED and row.attempts >= RETRY_CAP:
+            row = quarantine(row)
+        existing.append(row)
+    return merge_ledger(plan, existing)
+
+
+def write_ledger(row: LedgerRow) -> None:
+    """Upsert one ledger row by ``(slice_id, service)``.
+
+    Args:
+        row: Ledger row.
+    """
+    frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=LEDGER_SCHEMA)
+    if not spark.catalog.tableExists(LEDGER_TABLE):
+        frame.write.format("delta").saveAsTable(LEDGER_TABLE)
+        return
+    view: str = f"_replay_ledger_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(
+        f"MERGE INTO {LEDGER_TABLE} AS target USING {view} AS source "
+        "ON target.slice_id = source.slice_id "
+        "AND target.service = source.service "
+        "WHEN MATCHED THEN UPDATE SET * "
+        "WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def previous_done_label(ledger: list[LedgerRow], row: LedgerRow) -> str | None:
+    """Return the previous done slot label for the row's service.
+
+    Args:
+        ledger: Current ledger rows.
+        row: Row about to be processed.
+
+    Returns:
+        The label of the last done slot before ``row``, or ``None``.
+    """
+    done: list[LedgerRow] = [
+        item
+        for item in ledger
+        if item.service == row.service
+        and item.status is ReplayStatus.DONE
+        and as_utc(item.slice_id) < as_utc(row.slice_id)
+    ]
+    if not done:
+        return None
+    last: LedgerRow = max(done, key=lambda item: as_utc(item.slice_id))
+    return local_label(last.slice_id)
+
+
+def run_slice(service: str, label: str, previous: str | None) -> dict[str, Any]:
+    """Run the data path for one service and slot.
+
+    Args:
+        service: Channel name.
+        label: Slot label.
+        previous: Previous processed slot label, or ``None``.
+
+    Returns:
+        The slice result.
+    """
     frame: DataFrame = read_slice(service, label)
     silver_rows: int = write_silver(service, label, frame)
+    current: datetime = slot_from_label(label)
+    not_before: datetime = datetime(current.year, current.month, 1)
     hours: list[datetime] = [
-        hour
-        for hour in hours_to_write(previous, label)
-        if hour >= not_before
+        hour for hour in hours_to_write(previous, label) if hour >= not_before
     ]
     gold_rows: int = write_gold(service, hours)
-    summary: dict[str, Any] = {
-        "status": "ok",
-        "stage": "slice-data-path",
+    return {
         "service": service,
         "slice_label": label,
         "previous_slice": previous,
-        "slice_minutes": SLICE_MINUTES,
         "silver_rows": silver_rows,
         "gold_hours": [hour.isoformat() for hour in hours],
         "gold_rows": gold_rows,
-        "finished_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(f"{RESULT_DIR}/slice_{service}_{label}.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+
+
+def process_row(row: LedgerRow, ledger: list[LedgerRow]) -> dict[str, Any]:
+    """Process one claimed ledger row.
+
+    Args:
+        row: Running ledger row.
+        ledger: Current ledger rows.
+
+    Returns:
+        The slice result with its ledger key.
+    """
+    result: dict[str, Any] = run_slice(
+        row.service, local_label(row.slice_id), previous_done_label(ledger, row)
+    )
+    result["slice_id"] = as_utc(row.slice_id).isoformat()
+    return result
+
+
+def run_ledger() -> dict[str, Any]:
+    """Process up to ``MAX_SLICES`` actionable slices in ledger order.
+
+    Returns:
+        The cycle summary with the per-status ledger counts.
+    """
+    plan: ReplayPlan = build_plan()
+    ledger: list[LedgerRow] = load_ledger(plan)
+    run_id: str = RUN_ID.strip() or str(uuid.uuid4())
+    processed: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    for _ in range(max(1, MAX_SLICES)):
+        now: datetime = datetime.now(timezone.utc)
+        row: LedgerRow | None = next_actionable(
+            ledger, now=now, lease_minutes=LEASE_MINUTES, retry_cap=RETRY_CAP
+        )
+        if row is None:
+            break
+        running: LedgerRow = mark_running(row, run_id=run_id, now=now)
+        ledger = apply_row(ledger, running)
+        write_ledger(running)
+        try:
+            processed.append(process_row(running, ledger))
+        except Exception as exc:
+            failed: LedgerRow = mark_failed(running, now=datetime.now(timezone.utc))
+            if failed.attempts >= RETRY_CAP:
+                failed = quarantine(failed)
+            ledger = apply_row(ledger, failed)
+            write_ledger(failed)
+            failures.append(
+                {
+                    "slice_id": as_utc(running.slice_id).isoformat(),
+                    "service": running.service,
+                    "error": str(exc),
+                }
+            )
+            if STOP_ON_ERROR:
+                break
+            continue
+        done: LedgerRow = mark_done(running, now=datetime.now(timezone.utc))
+        ledger = apply_row(ledger, done)
+        write_ledger(done)
+    return {
+        "status": "ok" if not failures else "partial",
+        "stage": "ledger-cycle",
+        "mode": "ledger",
+        "run_id": run_id,
+        "plan": {
+            "start": REPLAY_START,
+            "end": REPLAY_END,
+            "services": list(plan.services),
+            "slice_minutes": SLICE_MINUTES,
+        },
+        "processed": processed,
+        "failures": failures,
+        "ledger": summarize(ledger),
+        "complete": window_complete(ledger),
+    }
+
+
+def write_summary(summary: dict[str, Any]) -> None:
+    """Persist the run summary and the per-slice file in manual mode.
+
+    Args:
+        summary: Run summary.
+    """
     with open(f"{RESULT_DIR}/summary.json", "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2, default=str)
+    if summary.get("mode") == "manual":
+        name: str = f"{summary['service']}_{summary['slice_label']}"
+        with open(f"{RESULT_DIR}/slice_{name}.json", "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, default=str)
+
+
+def main() -> dict[str, Any]:
+    """Run a manual single slice or the ledger-driven cycle.
+
+    Returns:
+        The run summary.
+
+    Raises:
+        ValueError: If only one of ``SERVICE``/``SLICE_LABEL`` is set.
+    """
+    service: str = SERVICE.strip().lower()
+    label: str = SLICE_LABEL.strip()
+    if bool(service) != bool(label):
+        raise ValueError("set both SERVICE and SLICE_LABEL, or neither")
+    if service and label:
+        result: dict[str, Any] = run_slice(
+            service, label, PREVIOUS_SLICE.strip() or None
+        )
+        summary: dict[str, Any] = {
+            "status": "ok",
+            "stage": "slice-data-path",
+            "mode": "manual",
+            "slice_minutes": SLICE_MINUTES,
+            **result,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+        }
+    else:
+        summary = run_ledger()
+        summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+    write_summary(summary)
     return summary
 
 

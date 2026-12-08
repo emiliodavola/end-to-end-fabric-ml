@@ -96,3 +96,16 @@ def test_replay_notebook_has_slice_parameters() -> None:
     assert 'PREVIOUS_SLICE: str = ""' in source
     assert "D_MAX_SECONDS" in source
     assert "slice_" in source
+
+
+def test_replay_notebook_wires_the_ledger_and_lease() -> None:
+    """The cycle claims ordered slices, leases them and quarantines after the cap."""
+    source: str = text("Replay_August")
+    assert "gold_replay_ledger" in source
+    assert "class ReplayStatus" in source
+    assert "next_actionable" in source
+    assert "mark_running" in source
+    assert "quarantine" in source
+    assert "MAX_SLICES: int = 1" in source
+    assert "LEDGER_SCHEMA" in source
+    assert "MERGE INTO {LEDGER_TABLE}" in source
