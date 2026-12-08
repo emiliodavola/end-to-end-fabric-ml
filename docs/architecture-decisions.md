@@ -418,13 +418,16 @@ slices) is larger than the raw files: plan the OneLake limit against **~2× the 
 **47.75 GB decimal (44.5 GiB)** raw, of which `fhvhv` is 40.86 GB. All 360 files were present
 (no missing month in the critical-path range).
 
-### D16 — Zone flow graph `[open]`
+### D16 — Zone flow graph `[deferred]`
 
 Measured on yellow June 2025: 260 nodes, 40,315 directed edges, density 59.64 %, 1 weak component,
 reciprocity 0.84, 4.41 % self-loops, top-100 edges carry 15.6 % of trips; five communities that
 are regional rather than borough-aligned. It is **not a per-trip predictor**: it is a feature
 source and a baseline. May ship as `gold_zone_edges` or stay as an exploration notebook. Features
 must use a trailing window to avoid leakage.
+
+**Deferred (2026-12-07)**: it stays an exploration notebook; no `gold_zone_edges` table is built in
+phase 1.
 
 ### D17 — ETA target `[deferred]`
 
@@ -1011,8 +1014,10 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 - [ ] Whether the trial supports Reflex (event triggers) and capacity suspend.
 - [ ] Gold feature expansion (D36): the phase-1 list is decided; holiday/UNGA-week features need a
       committed reference calendar.
-- [ ] Visualization: notebooks only, or an external Streamlit/marimo/Shiny app.
-- [ ] Whether the zone flow graph ships as a gold artifact.
+- [x] Visualization: an **external app** over the SQL analytics endpoint (decided 2026-12-07;
+      implemented in `app/`; not hosted in Fabric).
+- [x] Zone flow: **deferred** (2026-12-07); it stays an exploration notebook and does not ship as a
+      gold artifact in phase 1.
 
 ## 8. Glossary
 

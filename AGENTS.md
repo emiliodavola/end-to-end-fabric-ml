@@ -195,7 +195,8 @@ dataset evidence is in [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-no
   2011–2019 backfill is descoped (D39).
 - Scheduler minimum interval and overlap behavior (verify in Phase 0; primary 15 min, adaptive
   fallback — D9/D31); Reflex event triggers; capacity suspend on `FTL`.
-- Visualization and whether the zone flow graph ships as a gold artifact.
+- Visualization: external app over the SQL endpoint (decided 2026-12-07; implementation in `app/`).
+- Zone flow graph: deferred (2026-12-07); it stays an exploration notebook.
 
 ## References
 
