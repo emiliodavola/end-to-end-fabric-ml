@@ -25,7 +25,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
-| T4 | S3 | inline | partial: parameterized test tables/chunk root; bounded 2026-07-01 run pending | `(this commit)` |
+| T4 | S3 | inline | partial: parameterized test tables/chunk root; bounded 2026-07-01 run pending | `f4fedef` |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
