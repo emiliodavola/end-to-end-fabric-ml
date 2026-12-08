@@ -40,6 +40,7 @@ import dashboard  # noqa: E402
 
 SCHEMA: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
 LEVELS: tuple[str, ...] = ("hour", "day", "week")
+NUMERIC_COLUMNS: tuple[str, ...] = ("y_hat", "lo_85", "hi_85", "lo_90", "hi_90")
 
 
 def fabric_engine() -> Engine:
@@ -88,6 +89,20 @@ def load(origin: object | None = None) -> pd.DataFrame:
         The predictions.
     """
     return dashboard.load_predictions(engine(), origin=origin, schema=SCHEMA)
+
+
+def format_number(value: float) -> str:
+    """Format one decimal with dot thousands and comma decimals.
+
+    Args:
+        value: Numeric value.
+
+    Returns:
+        The formatted string, or an empty string for a missing value.
+    """
+    if pd.isna(value):
+        return ""
+    return f"{value:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def render_line(rows: pd.DataFrame, series: str, x_title: str) -> None:
@@ -158,7 +173,8 @@ def main() -> None:
     st.caption(
         f"origin {origin} · model {rows['model_uri'].iloc[0]} · level {level} · series {series}"
     )
-    st.dataframe(rows, use_container_width=True)
+    styled = rows.style.format({column: format_number for column in NUMERIC_COLUMNS})
+    st.dataframe(styled, use_container_width=True)
 
 
 if __name__ == "__main__":
