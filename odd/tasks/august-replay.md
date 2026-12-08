@@ -28,7 +28,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T4 | S3 | inline | pending | 2026-07 equivalence |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
-| T7 | S4, S1, S2, S11, S12 | inline | partial: live yellow 13-slice run OK (gold + watermark); full August and serving watermark pending | `4de45fc` |
+| T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
 ## Log
@@ -111,3 +111,14 @@ default notebook.
 Remaining for the full month: let `Prepare_Replay` finish, run the other three services and then the
 accelerated pass; the 2026-07 equivalence (T4) is the next correctness gate. The serving watermark
 advance (S4) follows once the gold month is complete.
+
+L10 (2026-12-08): `Prepare_Replay` completed (22:54 UTC): yellow 3,336,716 rows / 2,981 slots,
+green 40,687 / 2,853, fhv 2,387,631 / 2,976, fhvhv 20,493,480 / 2,976; 27.26 M rows, ~592 MB
+downloaded, zero null pickups. The second `Replay_August` run
+(`746bda9e-d211-4e10-9b2b-53c5d6f4a805`, completed 23:08 UTC) processed the other three services for
+the same 13 slots: 39 slices, no failures; the ledger is `done=52`, `pending=11,900` (the full plan
+has 11,952 rows), and every service wrote gold `2026-08-01 00:00` with its watermark at that hour.
+The cross-lakehouse four-part writes work from the `lh_bronze` default notebook (M2 resolved for
+this path), and the naive-timestamp write path (m4) ran without error. The gold values themselves
+still need the T4 equivalence; the full accelerated pass over the remaining 11,900 rows is the next
+long run, and the serving watermark advances only once the month is complete.
