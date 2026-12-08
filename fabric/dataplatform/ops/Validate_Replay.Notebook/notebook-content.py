@@ -18,6 +18,7 @@
 # PARAMETERS CELL ********************
 
 DAY: str = "2026-07-01"
+HOURS: int = 24
 TABLE_SUFFIX: str = "_replay_test"
 SERVICES: str = ""
 
@@ -136,7 +137,7 @@ def main() -> dict[str, Any]:
         ValueError: If the day is malformed.
     """
     day: datetime = datetime.fromisoformat(DAY)
-    end: datetime = day + timedelta(days=1)
+    end: datetime = day + timedelta(hours=HOURS)
     services: list[str] = service_list(SERVICES)
     test_gold: str = f"{PROD_GOLD}{TABLE_SUFFIX}"
     test_silver: str = f"{PROD_SILVER}{TABLE_SUFFIX}"
@@ -160,6 +161,7 @@ def main() -> dict[str, Any]:
     summary: dict[str, Any] = {
         "status": status,
         "day": DAY,
+        "hours": HOURS,
         "table_suffix": TABLE_SUFFIX,
         "services": services,
         "gold": {
@@ -198,6 +200,7 @@ except Exception as exc:
     failure: dict[str, Any] = {
         "status": "failed",
         "day": DAY,
+        "hours": HOURS,
         "table_suffix": TABLE_SUFFIX,
         "error": str(exc),
         "finished_at": datetime.now(timezone.utc).isoformat(),

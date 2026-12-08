@@ -795,7 +795,7 @@ def canonical_frame(df: DataFrame, service: str) -> DataFrame:
     return mapped.select(*CANONICAL_COLUMNS)
 
 
-def read_slice(service: str, label: str) -> DataFrame:
+def read_slice(service: str, label: str) -> DataFrame | None:
     """Read one service's pre-split slot chunk.
 
     Args:
@@ -803,16 +803,12 @@ def read_slice(service: str, label: str) -> DataFrame:
         label: Slot label.
 
     Returns:
-        The raw chunk rows.
-
-    Raises:
-        FileNotFoundError: If the chunk folder does not exist.
+        The raw chunk rows, or ``None`` when the slot has no trips (an empty
+        pre-split slot has no partition folder).
     """
     mount: str = f"/lakehouse/default/{REPLAY_ROOT}/{service}/slice_label={label}"
     if not os.path.exists(mount):
-        raise FileNotFoundError(
-            f"missing chunk {mount}; run Prepare_Replay for {service} first"
-        )
+        return None
     return spark.read.parquet(f"{REPLAY_ROOT}/{service}/slice_label={label}")
 
 
@@ -1085,8 +1081,9 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     clock_only: bool = is_clock_only(label)
     silver_rows: int = 0
     if not clock_only:
-        frame: DataFrame = read_slice(service, label)
-        silver_rows = write_silver(service, label, frame)
+        frame: DataFrame | None = read_slice(service, label)
+        if frame is not None:
+            silver_rows = write_silver(service, label, frame)
     finalized: datetime = (
         finalized_hour(slot_aware(label))
         .astimezone(ZoneInfo(TIMEZONE))
