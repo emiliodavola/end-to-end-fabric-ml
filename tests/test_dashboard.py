@@ -109,25 +109,35 @@ def _engine(tmp_path: Path) -> Engine:
     return engine
 
 
+def test_table_name_qualifies_and_validates() -> None:
+    """The schema is qualified and must be a plain identifier."""
+    assert dashboard.table_name("dbo") == "dbo.gold_predictions"
+    assert dashboard.table_name("") == "gold_predictions"
+    with pytest.raises(ValueError):
+        dashboard.table_name("dbo; drop table x")
+
+
 def test_latest_origin_ignores_base_rows(tmp_path: Path) -> None:
     """The newest reconciled origin wins and base rows do not move it."""
     engine: Engine = _engine(tmp_path)
-    assert dashboard.latest_origin(engine) == ORIGIN_B
+    assert dashboard.latest_origin(engine, schema="") == ORIGIN_B
 
 
 def test_recent_origins_are_newest_first(tmp_path: Path) -> None:
     """Origins are ordered descending and capped by the limit."""
     engine: Engine = _engine(tmp_path)
-    assert dashboard.recent_origins(engine) == [ORIGIN_B, ORIGIN_A]
-    assert dashboard.recent_origins(engine, limit=1) == [ORIGIN_B]
+    assert dashboard.recent_origins(engine, schema="") == [ORIGIN_B, ORIGIN_A]
+    assert dashboard.recent_origins(engine, limit=1, schema="") == [ORIGIN_B]
     with pytest.raises(ValueError):
-        dashboard.recent_origins(engine, limit=0)
+        dashboard.recent_origins(engine, limit=0, schema="")
 
 
-def test_load_predictions_defaults_to_the_latest_reconciled_origin(tmp_path: Path) -> None:
+def test_load_predictions_defaults_to_the_latest_reconciled_origin(
+    tmp_path: Path,
+) -> None:
     """The default load uses the newest origin and drops base rows."""
     engine: Engine = _engine(tmp_path)
-    frame = dashboard.load_predictions(engine)
+    frame = dashboard.load_predictions(engine, schema="")
     assert list(frame.columns) == list(dashboard.DASHBOARD_COLUMNS)
     assert set(frame["origin"]) == {ORIGIN_B}
     assert set(frame["variant"]) == {"reconciled"}
@@ -137,10 +147,10 @@ def test_load_predictions_defaults_to_the_latest_reconciled_origin(tmp_path: Pat
 def test_load_predictions_filters_series_and_level(tmp_path: Path) -> None:
     """Series and level filters narrow the frame in memory."""
     engine: Engine = _engine(tmp_path)
-    green = dashboard.load_predictions(engine, origin=ORIGIN_A, series="green")
+    green = dashboard.load_predictions(engine, origin=ORIGIN_A, series="green", schema="")
     assert len(green) == 1
     assert green["y_hat"].iloc[0] == 2.0
-    hourly = dashboard.load_predictions(engine, origin=ORIGIN_B, level="hour")
+    hourly = dashboard.load_predictions(engine, origin=ORIGIN_B, level="hour", schema="")
     assert len(hourly) == 1
     assert hourly["h"].iloc[0] == 1
 
@@ -150,6 +160,6 @@ def test_load_predictions_on_an_empty_table(tmp_path: Path) -> None:
     engine: Engine = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
     with engine.begin() as connection:
         connection.execute(text(DDL))
-    frame = dashboard.load_predictions(engine)
+    frame = dashboard.load_predictions(engine, schema="")
     assert frame.empty
     assert list(frame.columns) == list(dashboard.DASHBOARD_COLUMNS)
