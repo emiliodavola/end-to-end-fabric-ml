@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
-from fabric_forecast.horizon import ForecastOrigin
+from fabric_forecast.horizon import DEFAULT_PRODUCT_HORIZON, ForecastOrigin
 
 UTC: timezone = UTC
 DEFAULT_LEASE_MINUTES: int = 120
@@ -66,12 +66,17 @@ class Watermark:
     lease_until: datetime | None = None
 
 
-def next_origin(last_finalized: datetime, d_max_hours: int = 2) -> ForecastOrigin:
+def next_origin(
+    last_finalized: datetime,
+    d_max_hours: int = 2,
+    product_horizon: int = DEFAULT_PRODUCT_HORIZON,
+) -> ForecastOrigin:
     """Derive the issuance origin from the last finalized hour.
 
     Args:
         last_finalized: Last finalized hour ``f`` in UTC.
         d_max_hours: Maximum trip duration.
+        product_horizon: Hourly product length.
 
     Returns:
         The forecast origin with ``H = f + (D_max + 1)``.
@@ -85,7 +90,11 @@ def next_origin(last_finalized: datetime, d_max_hours: int = 2) -> ForecastOrigi
     if value.minute or value.second or value.microsecond:
         raise ValueError("last_finalized must be truncated to the hour")
     issuance: datetime = value + timedelta(hours=d_max_hours + 1)
-    return ForecastOrigin(issuance_hour=issuance, d_max_hours=d_max_hours)
+    return ForecastOrigin(
+        issuance_hour=issuance,
+        d_max_hours=d_max_hours,
+        product_horizon=product_horizon,
+    )
 
 
 def lag_minutes(origin: ForecastOrigin, now: datetime) -> int:

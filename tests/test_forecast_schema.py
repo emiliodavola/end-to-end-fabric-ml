@@ -12,12 +12,20 @@ from fabric_forecast.schema import (
     GOLD_PREDICTIONS_COLUMNS,
     attach_origin_columns,
     attach_target_columns,
+    level_max_h,
     validate_predictions,
 )
 
 UTC = UTC
 ORIGIN: ForecastOrigin = ForecastOrigin(issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC))
 SERIES: tuple[str, ...] = ("total", "yellow", "green", "fhv", "fhvhv")
+
+
+def test_level_max_h_for_four_weeks() -> None:
+    """A 672-hour product exposes 672 hours, 28 days and 4 weeks."""
+    assert level_max_h(672) == {"hour": 671, "day": 27, "week": 3}
+    with pytest.raises(ValueError):
+        level_max_h(200)
 
 
 def valid_frame() -> pd.DataFrame:

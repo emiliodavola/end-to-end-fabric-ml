@@ -52,7 +52,30 @@ VALID_LEVELS: tuple[str, ...] = ("hour", "day", "week")
 VALID_VARIANTS: tuple[str, ...] = ("base", "reconciled")
 VALID_RECONCILIATIONS: tuple[str, ...] = ("bottom_up", "mint_ols")
 LEVEL_HOURS: dict[str, int] = {"hour": 1, "day": 24, "week": 168}
-LEVEL_MAX_H: dict[str, int] = {"hour": 167, "day": 6, "week": 0}
+DEFAULT_PRODUCT_HORIZON: int = 168
+
+
+def level_max_h(product_horizon: int = DEFAULT_PRODUCT_HORIZON) -> dict[str, int]:
+    """Return the maximum ``h`` per level for a product horizon.
+
+    Args:
+        product_horizon: Hourly product length; a positive multiple of 168.
+
+    Returns:
+        The maximum ``h`` for ``hour``, ``day`` and ``week``.
+
+    Raises:
+        ValueError: If the horizon is not a positive multiple of 168.
+    """
+    if product_horizon <= 0 or product_horizon % 168 != 0:
+        raise ValueError("product_horizon must be a positive multiple of 168")
+    return {
+        "hour": product_horizon - 1,
+        "day": product_horizon // 24 - 1,
+        "week": product_horizon // 168 - 1,
+    }
+
+
 NEW_YORK_TIMEZONE: str = "America/New_York"
 
 
@@ -127,11 +150,14 @@ def attach_origin_columns(
     return result
 
 
-def validate_predictions(frame: pd.DataFrame) -> None:
+def validate_predictions(
+    frame: pd.DataFrame, *, product_horizon: int = DEFAULT_PRODUCT_HORIZON
+) -> None:
     """Validate a ``gold_predictions`` frame.
 
     Args:
         frame: Candidate predictions.
+        product_horizon: Hourly product length; a positive multiple of 168.
 
     Raises:
         ValueError: If a column, key, level, value or coherence invariant fails.
@@ -155,16 +181,16 @@ def validate_predictions(frame: pd.DataFrame) -> None:
     if unknown_variants:
         raise ValueError(f"unknown variants: {', '.join(sorted(unknown_variants))}")
 
-    _validate_levels(frame)
+    _validate_levels(frame, product_horizon)
     _validate_variants(frame)
     _validate_intervals(frame)
     _validate_windows(frame)
     _validate_keys(frame)
 
 
-def _validate_levels(frame: pd.DataFrame) -> None:
+def _validate_levels(frame: pd.DataFrame, product_horizon: int = DEFAULT_PRODUCT_HORIZON) -> None:
     """Check each level's ``h`` range and non-negative points."""
-    for level, max_h in LEVEL_MAX_H.items():
+    for level, max_h in level_max_h(product_horizon).items():
         subset: pd.DataFrame = frame.loc[frame["level"] == level]
         if subset.empty:
             continue

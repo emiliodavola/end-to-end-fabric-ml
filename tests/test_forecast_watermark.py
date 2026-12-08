@@ -29,6 +29,13 @@ def test_origin_is_derived_from_the_last_finalized_hour() -> None:
     assert origin.last_finalized == last
 
 
+def test_origin_carries_the_configured_horizon() -> None:
+    """The origin keeps the product horizon for the downstream job."""
+    last = datetime(2026, 8, 1, 9, tzinfo=UTC)
+    origin: ForecastOrigin = next_origin(last, product_horizon=672)
+    assert origin.product_horizon == 672
+
+
 def test_lag_is_zero_when_current_and_positive_when_behind() -> None:
     """The lag measures the wall clock against the derived origin."""
     origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))

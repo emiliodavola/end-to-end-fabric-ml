@@ -29,8 +29,8 @@ def test_committed_config_matches_the_contract() -> None:
     assert config.freq == "h"
     assert config.season_length == 24
     assert config.d_max_hours == 2
-    assert config.raw_steps == 171
-    assert config.product_horizon == 168
+    assert config.raw_steps == 675
+    assert config.product_horizon == 672
     assert config.intervals == (85, 90)
     assert config.cv.n_windows == 8
     assert config.cv.step_size == 168
@@ -45,9 +45,18 @@ def test_committed_config_matches_the_contract() -> None:
 
 
 def test_raw_steps_must_match_the_formula() -> None:
-    """A raw horizon different from D_max + 1 + 168 is rejected."""
+    """A raw horizon different from D_max + 1 + product_horizon is rejected."""
     raw: dict[str, Any] = raw_config()
     raw["raw_steps"] = 168
+    with pytest.raises(ValueError):
+        parse_forecast_config(raw)
+
+
+def test_product_horizon_must_be_a_positive_multiple_of_168() -> None:
+    """The product horizon is a positive multiple of one week."""
+    raw: dict[str, Any] = raw_config()
+    raw["product_horizon"] = 200
+    raw["raw_steps"] = 2 + 1 + 200
     with pytest.raises(ValueError):
         parse_forecast_config(raw)
 
