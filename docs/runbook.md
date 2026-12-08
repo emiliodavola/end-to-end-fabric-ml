@@ -521,7 +521,9 @@ run and filtered by the serving `registered_version`.
 An incomplete window (pipeline outage) is marked `complete = false`, has no `R_k`, breaks the
 consecutive streak and raises a `dq_alert` with `dq_reason = incomplete-window` instead of a model
 alert. With no baseline for the serving version, the monitor still writes the windows (status
-`baseline-missing`) and stays quiet.
+`baseline-missing`) and stays quiet. When the predictions and the finalized demand do not overlap
+(a stale gold table), the run reports `no-windows` with both date ranges and still creates
+`gold_monitoring` with its documented schema.
 
 `gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
 `predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,

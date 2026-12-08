@@ -35,6 +35,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
+from pyspark.sql.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 
 from fabric_forecast.monitoring import (
     AlertPolicy,
@@ -57,6 +66,31 @@ RESULT_DIR: str = "/lakehouse/default/Files/_monitor_log"
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
+
+MONITORING_SCHEMA: StructType = StructType(
+    [
+        StructField("series", StringType()),
+        StructField("level", StringType()),
+        StructField("window_start", TimestampType()),
+        StructField("window_end", TimestampType()),
+        StructField("hours", IntegerType()),
+        StructField("actual", DoubleType()),
+        StructField("predicted", DoubleType()),
+        StructField("baseline", DoubleType()),
+        StructField("r_k", DoubleType()),
+        StructField("r0", DoubleType()),
+        StructField("threshold", DoubleType()),
+        StructField("breach", BooleanType()),
+        StructField("consecutive_breaches", IntegerType()),
+        StructField("alert", BooleanType()),
+        StructField("complete", BooleanType()),
+        StructField("dq_alert", BooleanType()),
+        StructField("dq_reason", StringType()),
+        StructField("model_uri", StringType()),
+        StructField("run_id", StringType()),
+        StructField("created_at", TimestampType()),
+    ]
+)
 
 
 def write_summary(payload: dict[str, Any]) -> None:
@@ -146,9 +180,18 @@ def load_baseline(version: str) -> pd.DataFrame:
 def write_monitoring(table: pd.DataFrame) -> None:
     """Upsert the monitoring windows by series, level and window start.
 
+    An empty run still creates ``gold_monitoring`` with the documented schema so
+    the table exists before the first window can be computed.
+
     Args:
         table: Rows from :func:`build_monitoring_table`.
     """
+    if table.empty:
+        if not spark.catalog.tableExists(MONITORING_TABLE):
+            spark.createDataFrame([], schema=MONITORING_SCHEMA).write.format(
+                "delta"
+            ).saveAsTable(MONITORING_TABLE)
+        return
     frame = spark.createDataFrame(table)
     if not spark.catalog.tableExists(MONITORING_TABLE):
         frame.write.format("delta").saveAsTable(MONITORING_TABLE)
@@ -211,17 +254,24 @@ def main() -> dict[str, Any]:
         run_id=run_id,
         created_at=now,
     )
+    write_monitoring(table)
+    table_exists: bool = bool(spark.catalog.tableExists(MONITORING_TABLE))
     if table.empty:
         empty: dict[str, Any] = {
             "status": "no-windows",
+            "reason": "predictions and actuals do not overlap",
             "serving_version": version,
             "model_uri": model_uri,
             "run_id": run_id,
+            "predictions_min": pd.Timestamp(predictions["ds"].min()).isoformat(),
+            "predictions_max": pd.Timestamp(predictions["ds"].max()).isoformat(),
+            "actuals_max": pd.Timestamp(actuals["ds"].max()).isoformat(),
+            "monitoring_table": table_exists,
+            "windows_written": 0,
             "finished_at": now.isoformat(),
         }
         write_summary(empty)
         return empty
-    write_monitoring(table)
     decision: dict[str, object] = retrain_decision(evaluated)
     summary = {
         "status": "ok" if not baseline.empty else "baseline-missing",
@@ -229,6 +279,8 @@ def main() -> dict[str, Any]:
         "model_uri": model_uri,
         "run_id": run_id,
         "windows": len(evaluated),
+        "windows_written": len(table),
+        "monitoring_table": table_exists,
         "alerts": int(evaluated["alert"].sum()) if not evaluated.empty else 0,
         "dq_alerts": int(evaluated["dq_alert"].sum()) if not evaluated.empty else 0,
         "retrain_requested": bool(decision["requested"]),

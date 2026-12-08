@@ -27,6 +27,7 @@ def test_monitor_notebook_uses_the_library_and_the_tables() -> None:
     assert "forecast_monitoring_baseline" in text
     assert "AlertPolicy" in text
     assert "retrain_decision" in text
+    assert "MONITORING_SCHEMA" in text
 
 
 def test_monitor_notebook_declares_the_environment_block() -> None:
