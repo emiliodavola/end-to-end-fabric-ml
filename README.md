@@ -80,8 +80,10 @@ is still the 168-hour model until the retrain runs.
   2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
   [decision record](docs/architecture-decisions.md) and the
   [dataset notes](docs/nyc-tlc-dataset-notes.md).
-- **Open**: the August replay and evaluation, interval calibration, monitoring, dashboard hosting,
-  and the 4-week retrain.
+- **Open**: the August replay and evaluation, interval calibration, the live monitoring deployment,
+  dashboard hosting, and the 4-week retrain. Monitoring (`Monitor_Forecast`, `gold_monitoring`,
+  guarded promotion) is implemented and unit-tested; its live alerts and holdout validation wait for
+  the replay.
 - **Current state, verified commands and gotchas**: [`docs/runbook.md`](docs/runbook.md).
 
 ## Security
