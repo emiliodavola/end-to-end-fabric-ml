@@ -49,3 +49,4 @@ def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
     assert "promotion_decision" in text
     assert "champion_prev" in text
     assert '"Staging"' in text
+    assert "calibration_written" in text

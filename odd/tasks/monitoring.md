@@ -69,3 +69,8 @@ creates `gold_monitoring` with its schema and records both ranges; the redeploye
 `monitoring_table: true`, `predictions_max: 2026-08-29 06:00`, `actuals_max: 2026-08-01 03:00`.
 The serving summary is version 3 (`B_postcovid`/`enet`, written 2026-12-08 15:09) and has no
 monitoring baseline yet because it predates #37; the next training run writes it.
+
+L5 (2026-12-08): found and fixed a consistency defect introduced by the promotion guard:
+`forecast_calibration` was written unconditionally inside the final run, so a **staged** candidate
+would have replaced the conformal calibration used by the serving model. The table is now written
+only when the candidate is promoted (or on bootstrap) and the summary records `calibration_written`.

@@ -404,9 +404,11 @@ requires an authenticated `fab` session and is not part of CI.
 `SMOKE = False` at the top of the notebook selects the full budget (`num_samples=40`,
 `timeout=1200`, `n_windows=8`); set it to `True` for the smoke budget (`5`/`300`/`3`). The summary
 is written to `lh_analytics/Files/_train_log/summary.json`; the final refit also writes the
-held-out `forecast_calibration` table used by serving. The summary keeps `champion` pointing at the
-model that serves, records the newly trained `candidate`, the `promotion` decision
-(`action`, `reason`, `challenger_r`, `champion_r`, `dm_pvalue`) and the previous `champion_prev`.
+held-out `forecast_calibration` table used by serving, but **only when the candidate is promoted**
+(or on a bootstrap run): a staged candidate must not change the intervals of the serving model.
+The summary keeps `champion` pointing at the model that serves, records the newly trained
+`candidate`, the `promotion` decision (`action`, `reason`, `challenger_r`, `champion_r`,
+`dm_pvalue`) and the previous `champion_prev`.
 
 The notebook metadata carries an `environment` block with placeholder GUIDs; the generated
 `parameter.yml` rewrites `environmentId` to `$items.Environment.Forecast_Environment.$id` and
@@ -887,7 +889,9 @@ expressed in Git and must be enabled once:
   the threshold of the serving champion.
 - **A staged candidate never replaces the serving model.** `Serve_Forecast` resolves the champion
   from `summary.json`; the training summary keeps `champion` at the serving version and records the
-  candidate and the decision separately. Do not point `champion` at a `Staging` version.
+  candidate and the decision separately. Do not point `champion` at a `Staging` version, and do not
+  rewrite `forecast_calibration` for a candidate that is not serving: the conformal intervals must
+  belong to the same model that issues the forecast.
 - **Monitoring must not alert on missing hours.** A window with fewer than 24 rows is incomplete:
   it has no `R_k`, breaks the consecutive count and raises a completeness signal, so a pipeline
   outage never looks like model degradation.

@@ -345,9 +345,6 @@ def main() -> dict[str, Any]:
         calibration = build_calibration_frame(
             champion, train_and_val, model_name=champion_name, weeks=8
         )
-        spark.createDataFrame(calibration).write.mode("overwrite").option(
-            "overwriteSchema", "true"
-        ).format("delta").saveAsTable("forecast_calibration")
         mlflow.log_metric("calibration_rows", float(len(calibration)))
         run_id: str = run.info.run_id
 
@@ -496,6 +493,13 @@ def main() -> dict[str, Any]:
     else:
         set_stage(client, version, "Staging")
 
+    calibration_written: bool = False
+    if decision.action == "promote":
+        spark.createDataFrame(calibration).write.mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).format("delta").saveAsTable("forecast_calibration")
+        calibration_written = True
+
     champion_block: dict[str, Any] = dict(serving_block)
     if decision.action == "promote" or not serving_block:
         champion_block = {
@@ -520,6 +524,7 @@ def main() -> dict[str, Any]:
         "august": august_metrics,
         "load_check_rows": len(load_check),
         "calibration_rows": len(calibration),
+        "calibration_written": calibration_written,
         "baseline_rows": len(baseline_rows),
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
