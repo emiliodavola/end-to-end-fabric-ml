@@ -17,22 +17,31 @@ uv run fab ls
 For the full bootstrap → deploy → bronze → silver → gold sequence, see
 [`from zero to gold`](docs/runbook.md#from-zero-to-gold).
 
-Operate without the portal: `uv run python scripts/status.py --profile analytics` for a
-read-only report (or `just status analytics`), and
-`uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev`
-for a guarded teardown (it prints the plan; add `--yes` to execute).
+## Operate
 
-Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (D13; it reads the
+Read-only status and a guarded teardown:
+
+```powershell
+uv run python scripts/status.py --profile analytics
+uv run python scripts/status.py --profile analytics --json
+uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev
+```
+
+`status` lists the workspace items, the scheduled runs and the last serving summary. `destroy`
+prints the plan by default; add `--yes` to execute it (it is separate from deploy and guarded).
+
+Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (it reads the
 lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
 `FABRIC_SQL_SCHEMA` defaulting to `dbo`).
 
 ### Optional: `just` wrappers
 
-[`just`](https://github.com/casey/just) is a command runner; the repo ships a `justfile` for the
-implemented operations. It is optional: each recipe wraps a `uv run python scripts/...` command.
+[`just`](https://github.com/casey/just) is a cross-platform command runner; the repo ships a
+`justfile` for the implemented operations. It is optional: each recipe wraps a
+`uv run python scripts/...` command.
 
 ```powershell
-winget install Casey.Just   # once
+winget install Casey.Just   # or brew install just / apt install just
 just --list
 just bootstrap
 just deploy analytics Notebook
@@ -45,7 +54,8 @@ just test
 just lint
 ```
 
-`just` uses PowerShell on Windows (`set shell := ["pwsh", ...]`). `ingest`, `replay` and `drill`
+This `justfile` uses PowerShell (`set shell := ["pwsh", ...]`), so the recipes target the Windows
+dev environment; the underlying `uv run ...` commands are portable. `ingest`, `replay` and `drill`
 are intentionally absent until their scripts exist; `tests/test_justfile.py` guards that every
 wrapped script exists.
 
@@ -61,59 +71,18 @@ wrapped script exists.
 
 ## Status
 
-Foundation, the medallion and the analytics consumer boundary are in place. The project environment is up (uv project with `fab` and
-`fabric-cicd` pinned); the trial workspace `ws_dataplatform_dev` exists with `bronze` / `silver` /
-`gold` / `ops` folders; `scripts/bootstrap.py` idempotently provisions the workspace, the folders
-and three **schema-enabled** lakehouses — `lh_bronze`, `lh_silver`, `lh_gold` (one per medallion
-layer, each in its folder); and `conf/manifest.csv` pins the 360 monthly files of the critical path
-(2019-02 → 2026-07, ~44.5 GiB). Bulk bronze ingestion completed on 2026-12-04: four tables
-(`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`), 90 monthly partitions each
-(360/360), with zero failures. Silver is built and validated on 2026-12-05:
-`lh_silver.dbo.silver_trips` holds one canonical row per trip, `Validate_Silver` passed schema,
-row-count, CDF and fhvhv-total checks. Gold is built and validated on 2026-12-05 for
-2019-02 → 2026-07: `gold_code_lookup` / `gold_taxi_zone` dimensions, `gold_demand_hourly`
-(262,816), `gold_demand_daily` (10,952) and `gold_features` (1,830,528) with the DST grid,
-origin-relative lags/rolling features and the lag-7 baseline. `Validate_Gold` passed the
-hourly↔silver reconciliation, total/daily coherence, DST and feature-leakage checks. A clean
-zero-to-gold subset drill on an isolated workspace is recorded in
-[`docs/drills/2026-12-05-gold-zero-to-gold.md`](docs/drills/2026-12-05-gold-zero-to-gold.md).
-The analytics consumer workspace `ws_analytics_dev` is also provisioned: `ml/lh_analytics` reads
-`ws_dataplatform_dev/lh_gold` by four-part reference without copying data, and `Analytics_Smoke` +
-`Validate_Analytics` passed (4 services, 1,830,528 features, 262,816 hourly rows). Evidence:
-[`docs/drills/2026-12-05-analytics-consumer.md`](docs/drills/2026-12-05-analytics-consumer.md).
-Forecast packaging and training are in place: `src/fabric_forecast` builds a pure-Python
-wheel, `Forecast_Environment` pins the Nixtla stack on Fabric Runtime 2.0 (Python 3.13), and the
-2026-12-06 smoke/calibration runs registered a `B_postcovid`/`xgb` champion (version 4; MASE
-0.4527, WAPE 0.1404/0.0886/0.0828 hour/day/week). The **full-budget run (2026-12-07)** registered
-`B_postcovid`/`lgb` (version 6; MASE 0.2268, WAPE 0.0913/0.0740/0.0733) and rewrote
-`forecast_calibration` (5,376 rows) after a calibration-schema fix. Fabric's managed MLflow does
-not expose model aliases, so the notebook falls back to the `Production` stage; August is pending
-the replay. The replay ledger and simulated slot planner are implemented in `scripts/replay.py`
-(`(slice_id, service)` keys, statuses, retry and quarantine); if the full 31-day real-time window
-cannot start by 2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
-Hourly serving is implemented and validated:
-880 rows (840 hour + 35 day + 5 week), `forecast_watermark` issued, idempotent rerun skipped,
-`lh_gold` OneLake shortcut and an hourly `Eastern Standard Time` schedule. The current Fabric
-platform versions are snapshotted in [`conf/fabric-versions.json`](conf/fabric-versions.json) and
-[`docs/fabric-versions.md`](docs/fabric-versions.md); regenerate with
-`uv run python scripts/versions.py`.
+The platform, the three-lakehouse medallion, the analytics consumer and the hourly forecast serving
+are implemented and validated; the external Streamlit dashboard reads `gold_predictions` from the
+SQL endpoint. The product horizon is configured at **4 weeks (672 h, D40)**; the live v6 champion
+is still the 168-hour model until the retrain runs.
 
-The forecast product horizon is configured at **4 weeks (672 h, D40)**; the live v6 champion is
-still the 168-hour product until the retrain runs with the new config.
-
-An external Streamlit dashboard reads `gold_predictions` from the `lh_analytics` SQL endpoint
-(hour/day/week, 85/90 bands); it runs outside Fabric (D13).
-
-**Dataset and target are decided**: NYC TLC trip records from the official source, critical-path
-ingestion 2019-02 → 2026-07 (the 2011–2019 backfill is descoped), predicting `completed_trips` per
-channel × hour through a bronze → silver → gold medallion. The decision record is in
-[`docs/architecture-decisions.md`](docs/architecture-decisions.md) and the dataset evidence in
-[`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md).
-
-Next: implement the replay pipeline (the ledger and planner are in place), produce August and
-evaluate the full-budget champion once the live month exists. Monitoring/retraining (D10) and the
-remaining Phase 0 checks (OneLake storage limit and 15-minute scheduler cadence) are the open
-follow-ups.
+- **Dataset and target**: NYC TLC `completed_trips` per channel × hour, critical-path ingestion
+  2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
+  [decision record](docs/architecture-decisions.md) and the
+  [dataset notes](docs/nyc-tlc-dataset-notes.md).
+- **Open**: the August replay and evaluation, interval calibration, monitoring, dashboard hosting,
+  and the 4-week retrain.
+- **Current state, verified commands and gotchas**: [`docs/runbook.md`](docs/runbook.md).
 
 ## Security
 
