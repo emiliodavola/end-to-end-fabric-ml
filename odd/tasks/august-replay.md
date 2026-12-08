@@ -28,7 +28,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T4 | S3 | inline | pending | 2026-07 equivalence |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
-| T7 | S4, S1, S2, S11, S12 | inline | partial: ledger claim + service watermark wired; live August and serving watermark pending | `4de45fc` |
+| T7 | S4, S1, S2, S11, S12 | inline | partial: live yellow 13-slice run OK (gold + watermark); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
 ## Log
@@ -93,3 +93,21 @@ the plan validates the span alignment and slot bounds. 9 new tests (watermark ba
 tail, plan end); full suite 295 passed. Remaining: the cross-lakehouse four-part writes (M2) and the
 naive-timestamp/JVM-timezone assumption (m4) still need a live Fabric run, and S4 (August produced,
 serving watermark advances) stays pending that run.
+
+L9 (2026-12-08): live validation on `ws_dataplatform_dev`. Bootstrap regenerated `parameter.yml` with
+`Prepare_Replay`/`Replay_August`; the dataplatform notebooks were published (19:26 UTC). The
+independent verifier M2 concern is resolved for this path: the four-part cross-lakehouse
+`saveAsTable`/`DELETE`/`MERGE` writes to `lh_silver`/`lh_gold` succeeded from the `lh_bronze`
+default notebook.
+
+- `Prepare_Replay` job `e76fc33f-a3c5-44db-b5d5-627a300724a4` (started 22:26 UTC) is still running:
+  yellow, green and fhv are downloaded to `Files/_landing` and split into `Files/_replay`; fhvhv is
+  downloaded and splitting. The per-service split takes minutes (many small partitions).
+- `Replay_August` job `c01e74e8-69d8-48cf-873e-b7638d9e0f2e` completed (22:53 UTC) for
+  `SERVICES=yellow`, `MAX_SLICES=13`: 13 slots from 00:00 to 03:00, 17,058 silver rows, no failures,
+  ledger `done=13`; the 03:00 slot wrote gold `2026-08-01 00:00` and set the service watermark to
+  00:00. `clock_only` was false and the gold MERGE ran once.
+
+Remaining for the full month: let `Prepare_Replay` finish, run the other three services and then the
+accelerated pass; the 2026-07 equivalence (T4) is the next correctness gate. The serving watermark
+advance (S4) follows once the gold month is complete.
