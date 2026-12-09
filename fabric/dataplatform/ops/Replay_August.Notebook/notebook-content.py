@@ -39,6 +39,7 @@ import calendar
 import json
 import os
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -66,6 +67,8 @@ LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
 DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 D_MAX_HOURS: int = 2
 D_MAX_SECONDS: int = 2 * 60 * 60
+CLOCK_EVERY_ROWS: int = 8
+PROGRESS_EVERY_ROWS: int = 25
 LEDGER_SCHEMA: StructType = StructType(
     [
         StructField("slice_id", TimestampType()),
@@ -1179,6 +1182,45 @@ def batch_limit(mode: str, service_count: int, max_slices: int) -> int:
     return max_slices if max_slices > 0 else 10**9
 
 
+def write_progress(
+    run_id: str,
+    batch_mode: str,
+    batch_limit: int,
+    processed: list[dict[str, Any]],
+    ledger: list[LedgerRow],
+    failures: list[dict[str, Any]],
+) -> None:
+    """Persist a best-effort progress heartbeat for the running batch.
+
+    Args:
+        run_id: Cycle run identifier.
+        batch_mode: ``slot`` or ``accelerated``.
+        batch_limit: Rows the run may process.
+        processed: Slice results finished so far.
+        ledger: Current ledger rows.
+        failures: Failures so far.
+    """
+    silver_rows: int = sum(int(item.get("silver_rows", 0)) for item in processed)
+    gold_rows: int = sum(int(item.get("gold_rows", 0)) for item in processed)
+    last_slice = max(
+        (str(item.get("slice_id")) for item in processed), default=None
+    )
+    payload: dict[str, Any] = {
+        "run_id": run_id,
+        "batch_mode": batch_mode,
+        "batch_limit": batch_limit,
+        "processed": len(processed),
+        "last_slice": last_slice,
+        "silver_rows": silver_rows,
+        "gold_rows": gold_rows,
+        "failed": len(failures),
+        "ledger": summarize(ledger),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(f"{RESULT_DIR}/progress.json", "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, default=str)
+
+
 def run_ledger() -> dict[str, Any]:
     """Process up to the batch limit in ledger order.
 
@@ -1226,11 +1268,20 @@ def run_ledger() -> dict[str, Any]:
         done: LedgerRow = mark_done(running, now=datetime.now(timezone.utc))
         ledger = apply_row(ledger, done)
         write_ledger(done)
+        count: int = len(processed)
+        if count % CLOCK_EVERY_ROWS == 0:
+            with suppress(Exception):
+                write_clock(as_utc(running.slice_id), run_id)
+        if count % PROGRESS_EVERY_ROWS == 0:
+            with suppress(Exception):
+                write_progress(run_id, MODE, limit, processed, ledger, failures)
     if processed:
         last_clock: datetime = max(
             datetime.fromisoformat(str(item["slice_id"])) for item in processed
         )
         write_clock(last_clock, run_id)
+    with suppress(Exception):
+        write_progress(run_id, MODE, limit, processed, ledger, failures)
     return {
         "status": "ok" if not failures else "partial",
         "stage": "ledger-cycle",

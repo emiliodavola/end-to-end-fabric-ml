@@ -144,3 +144,12 @@ def test_validate_replay_compares_gold_and_silver() -> None:
     assert "silver_trips" in source
     assert "TABLE_SUFFIX" in source
     assert "validate_summary.json" in source
+
+
+def test_replay_notebook_publishes_progress_and_periodic_clock() -> None:
+    """Long accelerated batches expose a heartbeat and keep the serving clock fresh."""
+    source: str = text("Replay_August")
+    assert "progress.json" in source
+    assert "write_progress" in source
+    assert "CLOCK_EVERY_ROWS" in source
+    assert "PROGRESS_EVERY_ROWS" in source
