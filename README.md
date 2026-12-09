@@ -64,6 +64,7 @@ wrapped script exists.
 - [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decision record: target, hierarchy, medallion, ingestion, replay, monitoring, anti-clickops.
 - [`docs/nyc-tlc-dataset-notes.md`](docs/nyc-tlc-dataset-notes.md) — measured dataset evidence: schemas, data quality, baselines, zone flow graph.
 - [`docs/runbook.md`](docs/runbook.md) — current state, verified commands, gotchas, next steps.
+- [`docs/process-diagram.md`](docs/process-diagram.md) — code-derived end-to-end pipeline diagrams (control plane, medallion, replay, forecast) and the remaining work to finish the PoC.
 - [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) — Fabric item format, publishing and parameterization.
 - [`docs/fabric-versions.md`](docs/fabric-versions.md) — generated snapshot of the Fabric platform versions in use.
 - [`AGENTS.md`](AGENTS.md) — conventions and hard rules for AI coding agents.
