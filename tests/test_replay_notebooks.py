@@ -109,7 +109,7 @@ def test_replay_notebook_wires_the_ledger_and_lease() -> None:
     assert "claim_ledger" in source
     assert "target.run_id = source.run_id" in source
     assert "quarantine" in source
-    assert "MAX_SLICES: int = 4" in source
+    assert 'MODE: str = "slot"' in source
     assert "LEDGER_SCHEMA" in source
     assert "MERGE INTO {LEDGER_TABLE}" in source
 

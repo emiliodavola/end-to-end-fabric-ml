@@ -111,6 +111,37 @@ def lag_minutes(origin: ForecastOrigin, now: datetime) -> int:
     return max(0, int((now - on_time).total_seconds() // 60))
 
 
+def resolve_clock(
+    wall_now: datetime,
+    mode: str | None,
+    simulated_now: datetime | None,
+) -> tuple[datetime, str]:
+    """Resolve the clock used for lag, lease and issuance.
+
+    During the replay the simulated slot is the clock (D20/S9), so a
+    time-shifted replay does not report months of lag against the wall clock.
+
+    Args:
+        wall_now: Current UTC wall clock.
+        mode: Persisted replay mode; ``replay`` activates the simulated clock.
+        simulated_now: Last processed simulated slot, naive or aware.
+
+    Returns:
+        ``(now, source)`` where source is ``replay`` or ``wall``.
+
+    Raises:
+        ValueError: If ``wall_now`` is naive.
+    """
+    if wall_now.tzinfo is None:
+        raise ValueError("wall_now must be timezone-aware")
+    if mode == "replay" and simulated_now is not None:
+        value: datetime = simulated_now
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC), "replay"
+    return wall_now.astimezone(UTC), "wall"
+
+
 def can_start(now: datetime, lease: Lease | None) -> bool:
     """Return whether a run may start under the current lease.
 

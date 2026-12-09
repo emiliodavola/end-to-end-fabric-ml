@@ -23,7 +23,8 @@ SLICE_MINUTES: int = 15
 REPLAY_START: str = "2026-08-01T0000"
 REPLAY_END: str = "2026-09-01T0245"
 SERVICES: str = ""
-MAX_SLICES: int = 4
+MODE: str = "slot"
+MAX_SLICES: int = 0
 RETRY_CAP: int = 3
 LEASE_MINUTES: int = 120
 STOP_ON_ERROR: bool = True
@@ -1125,8 +1126,34 @@ def process_row(row: LedgerRow, run_id: str) -> dict[str, Any]:
     return result
 
 
+def batch_limit(mode: str, service_count: int, max_slices: int) -> int:
+    """Return how many ledger rows one run may process.
+
+    ``slot`` processes one simulated slot (one row per service); ``accelerated``
+    runs until the window is complete, optionally capped by ``max_slices``.
+
+    Args:
+        mode: ``slot`` or ``accelerated``.
+        service_count: Number of services in the plan.
+        max_slices: Optional accelerated cap; ``0`` means no cap.
+
+    Returns:
+        The batch size.
+
+    Raises:
+        ValueError: If the mode is unknown or the service count is not positive.
+    """
+    if mode not in ("slot", "accelerated"):
+        raise ValueError("mode must be 'slot' or 'accelerated'")
+    if service_count < 1:
+        raise ValueError("service_count must be positive")
+    if mode == "slot":
+        return service_count
+    return max_slices if max_slices > 0 else 10**9
+
+
 def run_ledger() -> dict[str, Any]:
-    """Process up to ``MAX_SLICES`` actionable slices in ledger order.
+    """Process up to the batch limit in ledger order.
 
     Returns:
         The cycle summary with the per-status ledger counts.
@@ -1137,7 +1164,8 @@ def run_ledger() -> dict[str, Any]:
     processed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     blocked: bool = False
-    for _ in range(max(1, MAX_SLICES)):
+    limit: int = batch_limit(MODE, len(plan.services), MAX_SLICES)
+    for _ in range(limit):
         now: datetime = datetime.now(timezone.utc)
         row: LedgerRow | None = next_actionable(
             ledger, now=now, lease_minutes=LEASE_MINUTES, retry_cap=RETRY_CAP
@@ -1176,6 +1204,8 @@ def run_ledger() -> dict[str, Any]:
         "stage": "ledger-cycle",
         "mode": "ledger",
         "run_id": run_id,
+        "batch_mode": MODE,
+        "batch_limit": limit,
         "blocked": blocked,
         "plan": {
             "start": REPLAY_START,

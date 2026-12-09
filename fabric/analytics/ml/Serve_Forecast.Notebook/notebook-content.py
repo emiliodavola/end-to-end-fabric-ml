@@ -45,6 +45,7 @@ from fabric_forecast.watermark import (
     build_watermark,
     new_lease,
     next_origin,
+    resolve_clock,
     watermark_decision,
 )
 
@@ -55,6 +56,7 @@ CONFIG_PATH: str = "/lakehouse/default/Files/_config/forecast.json"
 TRAIN_SUMMARY_PATH: str = "/lakehouse/default/Files/_train_log/summary.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_serve_log"
 WATERMARK_TABLE: str = "forecast_watermark"
+REPLAY_CLOCK_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock"
 CALIBRATION_TABLE: str = "forecast_calibration"
 PREDICTIONS_TABLE: str = "gold_predictions"
 DEFAULT_MODEL_URI: str = "models:/demand/Production"
@@ -87,6 +89,25 @@ def read_train_summary() -> dict[str, Any]:
         return {}
     with open(TRAIN_SUMMARY_PATH, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def read_replay_clock() -> tuple[str | None, datetime | None]:
+    """Read the persisted replay clock.
+
+    Returns:
+        ``(mode, simulated_now)``; both ``None`` when the table is absent.
+    """
+    if not spark.catalog.tableExists(REPLAY_CLOCK_TABLE):
+        return None, None
+    rows = spark.read.table(REPLAY_CLOCK_TABLE).limit(1).collect()
+    if not rows:
+        return None, None
+    row = rows[0]
+    value = row["simulated_now"]
+    return (
+        None if row["mode"] is None else str(row["mode"]),
+        None if value is None else value,
+    )
 
 
 def _utc(value: Any) -> datetime:
@@ -214,7 +235,9 @@ def main() -> dict[str, Any]:
     origin: ForecastOrigin = next_origin(
         last_finalized.to_pydatetime(), config.d_max_hours, config.product_horizon
     )
-    now: datetime = datetime.now(timezone.utc)
+    wall_now: datetime = datetime.now(timezone.utc)
+    clock_mode, clock_value = read_replay_clock()
+    now, clock_source = resolve_clock(wall_now, clock_mode, clock_value)
     run_id: str = str(uuid.uuid4())
     origin_sql: str = origin.issuance_hour.strftime("%Y-%m-%d %H:%M:%S")
     existing: Watermark | None = read_watermark(origin_sql)
@@ -290,6 +313,8 @@ def main() -> dict[str, Any]:
             "origin": origin_sql,
             "data_through": last_finalized.isoformat(),
             "issued_at": now.isoformat(),
+            "clock_source": clock_source,
+            "clock_now": now.isoformat(),
             "lag_minutes": issued.lag_minutes,
             "lag_alert": issued.lag_minutes > LAG_ALERT_MINUTES,
             "run_id": run_id,

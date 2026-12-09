@@ -26,8 +26,8 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
 | T4 | S3 | inline | partial: bounded 2026-07-01 00:00-03:00 equivalence passed; full month pending | `f4fedef`, `0a95311`, `0919ce7` |
-| T5 | S6 | inline | pending | accelerated mode |
-| T6 | S9 | inline | pending | simulated clock |
+| T5 | S6 | inline | partial: slot/accelerated batch modes + unit tests; live accelerated pass = full August (T7) | `(this commit)` |
+| T6 | S9 | inline | partial: replay clock written by the cycle and consumed by Serve; live Serve run pending | `(this commit)` |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
@@ -143,3 +143,13 @@ finalized and counted from the other slots). Re-ran 2026-07-01 00:00-03:00: Repl
 `extra=0` across all columns. Silver per service exact: fhvhv 48,115 rows / 48,108 valid, yellow
 5,136 / 5,075, green 37 / 36, fhv 2,743 / 2,734; duration and fare sums identical. The full-month
 equivalence and the 2026-07 month drill remain.
+
+L13 (2026-12-09): T5 and T6 implemented. T5: `batch_limit(mode, services, max_slices)` (pure,
+tested) defines `slot` (one simulated slot per run) and `accelerated` (until the window completes,
+optional cap); the replay loop uses it and the summary records `batch_mode`/`batch_limit`. Both
+modes call the same per-row path, and T4 proved that path; the live accelerated pass is the full
+August run (T7). T6: the replay writes a one-row `gold_replay_clock` (mode=replay, simulated slot,
+run id) after each cycle; `Serve_Forecast` reads it through `resolve_clock` (pure, tested) and uses
+the simulated slot for the lease, `issued_at`, `lag_minutes` and `lag_alert`, recording
+`clock_source`/`clock_now` in the summary. This prevents a time-shifted replay from reporting months
+of lag. 6 new tests; full suite 303 passed.
