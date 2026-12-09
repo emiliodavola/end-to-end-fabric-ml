@@ -25,7 +25,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
-| T4 | S3 | inline | partial: bounded 2026-07-01 00:00-03:00 equivalence passed; full month pending | `f4fedef`, `(this commit)` |
+| T4 | S3 | inline | partial: bounded 2026-07-01 00:00-03:00 equivalence passed; full month pending | `f4fedef`, `0a95311`, `0919ce7` |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
@@ -130,9 +130,9 @@ gold, ledger and watermark names are suffixed, and the gold/silver writer create
 when they do not exist (the production tables are untouched). The new `Validate_Replay` notebook
 compares one day of the replay tables against the bulk tables with `exceptAll` in both directions
 (gold: all columns and keys; silver: per-service rows, valid rows, duration and fare sums) and
-writes `validate_summary.json`. The bounded T4 run is 2026-07-01 with all services (108 slices to
-finalize the last July 1 hour at 02:45 on July 2), followed by `Validate_Replay` for that day. The
-full-month equivalence and the 2026-07 month drill stay after the bounded run passes.
+writes `validate_summary.json`. The bounded T4 run was first planned as the full July 1 day; it was
+narrowed to the first three hours (84 ledger rows) after the empty-slot fix (L12). The full-month
+equivalence and the 2026-07 month drill stay after the bounded run passes.
 
 L12 (2026-12-09): bounded T4 passed exactly. The first July replay run exposed a real defect: an
 empty pre-split slot has no partition folder, and `read_slice` treated it as a failure (green has
