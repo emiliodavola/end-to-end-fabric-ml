@@ -26,8 +26,8 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
 | T4 | S3 | inline | partial: bounded 2026-07-01 00:00-03:00 equivalence passed; full month pending | `f4fedef`, `0a95311`, `0919ce7` |
-| T5 | S6 | inline | partial: slot/accelerated batch modes + unit tests; live accelerated pass = full August (T7) | `(this commit)` |
-| T6 | S9 | inline | partial: replay clock written by the cycle and consumed by Serve; live Serve run pending | `(this commit)` |
+| T5 | S6 | inline | partial: slot/accelerated batch modes + unit tests; live accelerated pass = full August (T7) | `f1d4f98` |
+| T6 | S9 | inline | partial: replay clock written by the cycle and consumed by Serve; live Serve run pending | `f1d4f98` |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | pending | D9 / D20 / runbook |
 
