@@ -168,3 +168,11 @@ L15 (2026-12-09): long accelerated batches now expose a heartbeat. `Replay_Augus
 rows so the serving lag stays around 0-30 min during a batch; both writes are best-effort and the
 run-end clock stays authoritative. Deployed; the batch in flight (`9885b805-...`, 500 rows) uses the
 previous code, the next batch uses the heartbeat.
+
+L16 (2026-12-09): the accelerated batches are now scheduled in Fabric. The Replay_August defaults are
+`MODE=accelerated`, `MAX_SLICES=500`; `scripts/schedule_forecast.py --profile dataplatform --item
+replay --interval 30` created schedule `7845ecad-ae35-4667-a29f-266c87dcef44` (start
+2026-12-09T19:52:46, end 2026-12-13T00:00:00, Eastern, enabled). While a batch runs, the ledger
+lease makes the fire a no-op; a blocked fire writes `blocked.json` instead of overwriting
+`summary.json`/`progress.json`. The remaining ~21 batches start within 30 min of the previous one.
+Manual runs override the defaults with `-P "MODE:string=slot"`.
