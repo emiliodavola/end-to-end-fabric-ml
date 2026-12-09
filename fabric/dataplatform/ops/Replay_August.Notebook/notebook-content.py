@@ -1275,6 +1275,8 @@ def run_ledger() -> dict[str, Any]:
         if count % PROGRESS_EVERY_ROWS == 0:
             with suppress(Exception):
                 write_progress(run_id, MODE, limit, processed, ledger, failures)
+    if not processed and not window_complete(ledger):
+        blocked = True
     if processed:
         last_clock: datetime = max(
             datetime.fromisoformat(str(item["slice_id"])) for item in processed
