@@ -1124,7 +1124,6 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     gold_rows: int = write_gold(service, hours) if hours else 0
     if hours:
         write_watermark(service, hours[-1], run_id)
-    write_clock(slot_aware(label), run_id)
     return {
         "service": service,
         "slice_label": label,
@@ -1227,6 +1226,11 @@ def run_ledger() -> dict[str, Any]:
         done: LedgerRow = mark_done(running, now=datetime.now(timezone.utc))
         ledger = apply_row(ledger, done)
         write_ledger(done)
+    if processed:
+        last_clock: datetime = max(
+            datetime.fromisoformat(str(item["slice_id"])) for item in processed
+        )
+        write_clock(last_clock, run_id)
     return {
         "status": "ok" if not failures else "partial",
         "stage": "ledger-cycle",
@@ -1280,6 +1284,7 @@ def main() -> dict[str, Any]:
     if service and label:
         run_id: str = RUN_ID.strip() or str(uuid.uuid4())
         result: dict[str, Any] = run_slice(service, label, run_id)
+        write_clock(slot_aware(label), run_id)
         summary: dict[str, Any] = {
             "status": "ok",
             "stage": "slice-data-path",
