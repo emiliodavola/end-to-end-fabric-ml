@@ -161,3 +161,10 @@ the 03:30 slot, `Serve_Forecast` (forced reissue, job `43b37a60-a8de-4223-843b-2
 issued origin `2026-08-01 07:00` with `clock_source=replay`, `clock_now=2026-08-01 04:30-03:00`,
 `lag_minutes=30`, `lag_alert=false`, 3,520 rows. T5's slot mode ran live with `batch_mode=slot` and
 `batch_limit=4`; the accelerated live pass remains the full August run (T7).
+
+L15 (2026-12-09): long accelerated batches now expose a heartbeat. `Replay_August` writes
+`Files/_replay_log/progress.json` every 25 processed rows (run, batch mode/limit, processed,
+`last_slice`, silver/gold rows, failed, ledger counts) and refreshes `gold_replay_clock` every 8
+rows so the serving lag stays around 0-30 min during a batch; both writes are best-effort and the
+run-end clock stays authoritative. Deployed; the batch in flight (`9885b805-...`, 500 rows) uses the
+previous code, the next batch uses the heartbeat.
