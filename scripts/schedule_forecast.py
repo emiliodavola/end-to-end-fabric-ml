@@ -1,12 +1,16 @@
 """Create the hourly Fabric schedule for a forecast notebook.
 
-The schedule runs ``Serve_Forecast`` (default) or ``Monitor_Forecast`` every hour
-in New York local time (``Eastern Standard Time``) across DST, as required by
-D19/D31. Run with::
+The schedule runs ``Serve_Forecast`` (default), ``Monitor_Forecast`` (analytics)
+or ``Replay_August`` (dataplatform) every hour in New York local time
+(``Eastern Standard Time``) across DST, as required by D19/D31. Run with::
 
     uv run python scripts/schedule_forecast.py --dry-run
     uv run python scripts/schedule_forecast.py --item monitor --dry-run
     uv run python scripts/schedule_forecast.py --item monitor
+    uv run python scripts/schedule_forecast.py --profile dataplatform --item replay --interval 30
+
+The replay schedule uses the notebook defaults (``MODE=accelerated``,
+``MAX_SLICES=500``); the ledger lease makes a fire a no-op while a batch runs.
 
 The start defaults to today at 00:00 UTC and the end to 2027-01-19 23:00, the
 last hour before the D26 freeze on 2027-01-20. ``fab job run-rm`` /
@@ -35,6 +39,7 @@ DEFAULT_TIMEZONE: str = "Eastern Standard Time"
 ITEM_PATHS: dict[str, str] = {
     "serve": "ml.Folder/Serve_Forecast.Notebook",
     "monitor": "ml.Folder/Monitor_Forecast.Notebook",
+    "replay": "ops.Folder/Replay_August.Notebook",
 }
 
 

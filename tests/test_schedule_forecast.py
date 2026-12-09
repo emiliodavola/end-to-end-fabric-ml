@@ -46,3 +46,15 @@ def test_schedule_command_can_target_the_monitor_notebook() -> None:
         "ws_analytics_dev", payload, schedule_forecast.ITEM_PATHS["monitor"]
     )
     assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Monitor_Forecast.Notebook"
+
+
+def test_schedule_command_can_target_the_replay_notebook() -> None:
+    """The dataplatform replay can be scheduled with the same payload."""
+    payload = schedule_forecast.schedule_payload(
+        "2026-12-09T00:00:00", "2026-12-13T00:00:00", 30, "Eastern Standard Time"
+    )
+    command = schedule_forecast.command(
+        "ws_dataplatform_dev", payload, schedule_forecast.ITEM_PATHS["replay"]
+    )
+    assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_August.Notebook"
+    assert '"interval": 30' in command[5]
