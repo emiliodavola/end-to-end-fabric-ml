@@ -25,7 +25,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
 | T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
-| T4 | S3 | inline | partial: parameterized test tables/chunk root; bounded 2026-07-01 run pending | `f4fedef` |
+| T4 | S3 | inline | partial: bounded 2026-07-01 00:00-03:00 equivalence passed; full month pending | `f4fedef`, `(this commit)` |
 | T5 | S6 | inline | pending | accelerated mode |
 | T6 | S9 | inline | pending | simulated clock |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
@@ -133,3 +133,13 @@ compares one day of the replay tables against the bulk tables with `exceptAll` i
 writes `validate_summary.json`. The bounded T4 run is 2026-07-01 with all services (108 slices to
 finalize the last July 1 hour at 02:45 on July 2), followed by `Validate_Replay` for that day. The
 full-month equivalence and the 2026-07 month drill stay after the bounded run passes.
+
+L12 (2026-12-09): bounded T4 passed exactly. The first July replay run exposed a real defect: an
+empty pre-split slot has no partition folder, and `read_slice` treated it as a failure (green has
+~113 empty slots). Fixed: a missing chunk is an empty slice (skip silver; the hour is still
+finalized and counted from the other slots). Re-ran 2026-07-01 00:00-03:00: Replay job
+`0461a0cd-eaa4-4240-b789-a4cb2e3d7081` (Completed) and Validate job
+`7c5cf1ea-bb0a-420d-b4d6-5532d102b5a0` (Completed). Gold: bulk 12 rows, replay 12, `missing=0`,
+`extra=0` across all columns. Silver per service exact: fhvhv 48,115 rows / 48,108 valid, yellow
+5,136 / 5,075, green 37 / 36, fhv 2,743 / 2,734; duration and fare sums identical. The full-month
+equivalence and the 2026-07 month drill remain.
