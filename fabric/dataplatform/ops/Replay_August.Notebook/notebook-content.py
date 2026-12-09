@@ -1280,8 +1280,8 @@ def run_ledger() -> dict[str, Any]:
             datetime.fromisoformat(str(item["slice_id"])) for item in processed
         )
         write_clock(last_clock, run_id)
-    with suppress(Exception):
-        write_progress(run_id, MODE, limit, processed, ledger, failures)
+        with suppress(Exception):
+            write_progress(run_id, MODE, limit, processed, ledger, failures)
     return {
         "status": "ok" if not failures else "partial",
         "stage": "ledger-cycle",
@@ -1305,13 +1305,17 @@ def run_ledger() -> dict[str, Any]:
     }
 
 
-def write_summary(summary: dict[str, Any]) -> None:
+def write_summary(
+    summary: dict[str, Any], filename: str = "summary.json"
+) -> None:
     """Persist the run summary and the per-slice file in manual mode.
 
     Args:
         summary: Run summary.
+        filename: Summary file name; a blocked fire writes ``blocked.json`` so it
+            does not overwrite the active batch.
     """
-    with open(f"{RESULT_DIR}/summary.json", "w", encoding="utf-8") as handle:
+    with open(f"{RESULT_DIR}/{filename}", "w", encoding="utf-8") as handle:
         json.dump(summary, handle, indent=2, default=str)
     if summary.get("mode") == "manual":
         name: str = f"{summary['service']}_{summary['slice_label']}"
@@ -1350,6 +1354,9 @@ def main() -> dict[str, Any]:
     else:
         summary = run_ledger()
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if summary.get("blocked") and not summary.get("processed"):
+            write_summary(summary, "blocked.json")
+            return summary
     write_summary(summary)
     return summary
 

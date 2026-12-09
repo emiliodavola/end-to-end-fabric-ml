@@ -153,3 +153,5 @@ def test_replay_notebook_publishes_progress_and_periodic_clock() -> None:
     assert "write_progress" in source
     assert "CLOCK_EVERY_ROWS" in source
     assert "PROGRESS_EVERY_ROWS" in source
+
+    assert "blocked.json" in source
