@@ -59,6 +59,7 @@ SILVER_TABLE: str = f"ws_dataplatform_dev.lh_silver.dbo.silver_trips{TABLE_SUFFI
 GOLD_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly{TABLE_SUFFIX}"
 LEDGER_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger{TABLE_SUFFIX}"
 WATERMARK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark{TABLE_SUFFIX}"
+CLOCK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock{TABLE_SUFFIX}"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 TIMEZONE: str = "America/New_York"
 LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
@@ -81,6 +82,14 @@ WATERMARK_SCHEMA: StructType = StructType(
     [
         StructField("service", StringType()),
         StructField("last_hour", TimestampType()),
+        StructField("updated_at", TimestampType()),
+        StructField("run_id", StringType()),
+    ]
+)
+CLOCK_SCHEMA: StructType = StructType(
+    [
+        StructField("mode", StringType()),
+        StructField("simulated_now", TimestampType()),
         StructField("updated_at", TimestampType()),
         StructField("run_id", StringType()),
     ]
@@ -1068,6 +1077,23 @@ def write_watermark(service: str, last_hour: datetime, run_id: str) -> None:
     )
 
 
+def write_clock(simulated_now: datetime, run_id: str) -> None:
+    """Persist the simulated replay clock used by serving (S9).
+
+    Args:
+        simulated_now: Slot that the replay just processed.
+        run_id: Cycle run identifier.
+    """
+    payload: dict[str, Any] = {
+        "mode": "replay",
+        "simulated_now": as_utc(simulated_now),
+        "updated_at": datetime.now(timezone.utc),
+        "run_id": run_id,
+    }
+    frame: DataFrame = spark.createDataFrame([payload], schema=CLOCK_SCHEMA)
+    frame.write.mode("overwrite").format("delta").saveAsTable(CLOCK_TABLE)
+
+
 def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     """Run the data path for one service and slot.
 
@@ -1098,6 +1124,7 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     gold_rows: int = write_gold(service, hours) if hours else 0
     if hours:
         write_watermark(service, hours[-1], run_id)
+    write_clock(slot_aware(label), run_id)
     return {
         "service": service,
         "slice_label": label,
@@ -1106,6 +1133,7 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
         "gold_hours": [hour.isoformat() for hour in hours],
         "gold_rows": gold_rows,
         "watermark": hours[-1].isoformat() if hours else None,
+        "clock": slot_aware(label).isoformat(),
     }
 
 

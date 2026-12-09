@@ -123,6 +123,8 @@ def test_replay_notebook_writes_gold_from_a_service_watermark() -> None:
     assert "write_watermark" in source
     assert "is_clock_only" in source
     assert "replay_month_bounds" in source
+    assert "gold_replay_clock" in source
+    assert "write_clock" in source
     assert "previous_done_label" not in source
 
 
