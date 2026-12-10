@@ -176,3 +176,10 @@ replay --interval 30` created schedule `7845ecad-ae35-4667-a29f-266c87dcef44` (s
 lease makes the fire a no-op; a blocked fire writes `blocked.json` instead of overwriting
 `summary.json`/`progress.json`. The remaining ~21 batches start within 30 min of the previous one.
 Manual runs override the defaults with `-P "MODE:string=slot"`.
+
+L17 (2026-12-10): batch 5 (scheduled 09:06) failed after 75 rows with a transient Azure Storage
+`503 ServerBusy` on `spark.catalog.tableExists` (the job error is
+`System_Cancelled_Session_Statements_Failed`; no data error, ledger `failed=0`). It left the current
+row `RUNNING`; with the 120-minute lease the schedule would wait ~2 h. The lease default is now 15
+minutes, so the next scheduled fire after the row is 15 min old reclaims it and resumes; the stale
+row is retried, not lost. The pass was at 3,635 done / 8,317 pending (~30 %).
