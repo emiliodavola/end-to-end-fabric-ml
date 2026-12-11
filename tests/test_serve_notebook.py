@@ -24,6 +24,7 @@ def test_serve_notebook_wires_the_pipeline() -> None:
     assert "run_hourly_job" in text
     assert "forecast_watermark" in text
     assert "forecast_calibration" in text
+    assert "common_last_finalized" in text
     assert "gold_predictions" in text
 
 

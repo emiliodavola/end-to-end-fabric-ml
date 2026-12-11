@@ -38,7 +38,7 @@ from mlforecast import flavor as mlforecast_flavor
 from fabric_forecast.config import ForecastConfig, load_forecast_config
 from fabric_forecast.horizon import ForecastOrigin
 from fabric_forecast.job import run_hourly_job
-from fabric_forecast.series import build_model_series
+from fabric_forecast.series import build_model_series, common_last_finalized
 from fabric_forecast.watermark import (
     Lease,
     Watermark,
@@ -231,7 +231,8 @@ def main() -> dict[str, Any]:
     )
     raw_series: pd.DataFrame = build_model_series(gold)
     series: pd.DataFrame = raw_series[["unique_id", "ds", "y"]]
-    last_finalized: pd.Timestamp = pd.Timestamp(series["ds"].max())
+    last_finalized: pd.Timestamp = common_last_finalized(series)
+    series = series.loc[series["ds"] <= last_finalized].copy()
     origin: ForecastOrigin = next_origin(
         last_finalized.to_pydatetime(), config.d_max_hours, config.product_horizon
     )
