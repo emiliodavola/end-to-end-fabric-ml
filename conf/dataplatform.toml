@@ -25,9 +25,9 @@ lh_gold = "gold"
 # workspace-name literal in notebooks that reference the workspace by name.
 [parameterization]
 workspace_name_source = "ws_dataplatform_dev"
-workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold"]
+workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold", "Replay_August", "Validate_Replay"]
 
 [parameterization.lakehouse_items]
-lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF"]
+lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_August", "Validate_Replay"]
 lh_silver = ["Build_Silver", "Validate_Silver"]
 lh_gold = ["Build_Gold", "Validate_Gold"]

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
-from fabric_forecast.series import build_model_series, filter_for_metrics
+from fabric_forecast.series import (
+    build_model_series,
+    common_last_finalized,
+    filter_for_metrics,
+)
 
 
 def frame_from_local_hours(local_hours: list[str], service: str = "yellow") -> pd.DataFrame:
@@ -73,3 +78,29 @@ def test_missing_column_is_rejected() -> None:
         assert "trips" in str(exc)
     else:  # pragma: no cover - defensive
         raise AssertionError("a missing column must raise")
+
+
+def test_common_last_finalized_uses_the_minimum_of_per_series_maxima() -> None:
+    """A lagging channel sets the common frontier so every path aligns."""
+    frame = pd.DataFrame(
+        {
+            "unique_id": ["yellow"] * 3 + ["fhvhv"] * 2,
+            "ds": pd.to_datetime(
+                [
+                    "2026-08-01T10:00:00Z",
+                    "2026-08-01T11:00:00Z",
+                    "2026-08-01T12:00:00Z",
+                    "2026-08-01T10:00:00Z",
+                    "2026-08-01T11:00:00Z",
+                ],
+                utc=True,
+            ),
+        }
+    )
+    assert common_last_finalized(frame) == pd.Timestamp("2026-08-01T11:00:00Z")
+
+
+def test_common_last_finalized_rejects_an_empty_frame() -> None:
+    """An empty series frame has no frontier."""
+    with pytest.raises(ValueError):
+        common_last_finalized(pd.DataFrame({"unique_id": [], "ds": []}))

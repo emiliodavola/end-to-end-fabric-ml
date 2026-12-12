@@ -880,6 +880,12 @@ expressed in Git and must be enabled once:
   finalized gold hour, records `lag_minutes` in `forecast_watermark` and reports `lag_alert` in the
   serving summary; it never blocks on the replay. The 2026-12-06 live run had `lag_minutes=183896`
   because August was not replayed.
+- **Serving uses the common channel frontier.** The origin is the **minimum of the per-series last
+  finalized hours**, not the global maximum: a channel lagging one hour behind (a replay retry or a
+  transient failure) would otherwise build a path before the origin and fail
+  `_validate_product_window` (`series '...' starts at ..., expected ...`). The notebook truncates the
+  series to the common hour and the next runs catch up. The 2026-12-11 audit found 14 failed Serve
+  runs (of 128) from the global-max version; the fix is `series.common_last_finalized`.
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.

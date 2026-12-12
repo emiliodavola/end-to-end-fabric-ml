@@ -1,0 +1,11 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Notebook",
+        "displayName": "Replay_August"
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "d94a6c2e-1b75-4f83-9c60-8e2a5d7f4b31"
+    }
+}
