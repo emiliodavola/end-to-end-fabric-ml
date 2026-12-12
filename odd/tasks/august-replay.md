@@ -183,3 +183,17 @@ L17 (2026-12-10): batch 5 (scheduled 09:06) failed after 75 rows with a transien
 row `RUNNING`; with the 120-minute lease the schedule would wait ~2 h. The lease default is now 15
 minutes, so the next scheduled fire after the row is 15 min old reclaims it and resumes; the stale
 row is retried, not lost. The pass was at 3,635 done / 8,317 pending (~30 %).
+
+L18 (2026-12-11): audit of the scheduled runs. Serve_Forecast had 14 failures out of 128 runs, all
+with `series 'fhvhv' starts at ... expected ...` from `_validate_product_window`. Root cause: the
+notebook used the **global maximum** of `gold_demand_hourly` as the origin; when one channel lagged
+one hour behind (a replay retry), its model path started before the common origin and failed. Fixed
+with `series.common_last_finalized` (the minimum of the per-series maxima) plus truncating the series
+to that common hour; the loader still updates from the base model. 307 tests; Environment and Serve
+redeployed. A forced run (`8a8ce3b6`) issued origin `2026-08-23 00:00`, `data_through
+2026-08-22 21:00`, `clock_source=replay`, `lag_minutes=0`, 3,520 rows. The 14 failed origins are not
+backfilled; the latest origin covers their target hours, so the current product is complete but the
+issuance history has gaps. Monitor_Forecast has only two manual runs and **no schedule**; live
+monitoring is blocked by the missing `forecast_monitoring_baseline` (needs a Train run after the
+August holdout). The replay had one transient Azure 503 (recovered with the 15-minute lease) and
+continues at ~70 %.
