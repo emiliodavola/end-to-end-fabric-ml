@@ -197,3 +197,10 @@ issuance history has gaps. Monitor_Forecast has only two manual runs and **no sc
 monitoring is blocked by the missing `forecast_monitoring_baseline` (needs a Train run after the
 August holdout). The replay had one transient Azure 503 (recovered with the 15-minute lease) and
 continues at ~70 %.
+
+L19 (2026-12-13): the accelerated pass completed at 11,952/11,952 (failed=0) at 08:24 UTC; the
+last batch processed the final 419 rows. The final serving watermark is origin `2026-09-01 02:00`
+local (`2026-09-01 06:00Z`) / `data_through 2026-08-31 23:00` local (`2026-09-01 03:00Z`), and the
+last Serve summary is `skipped` because that origin was already issued. The replay schedule
+`7845ecad` was disabled after completion. Serve post-frontier-fix is green; the full-month T4
+equivalence, the Train baseline for `Monitor_Forecast`, and the PR final review remain.

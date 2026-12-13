@@ -104,7 +104,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 | 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
-| 2026-12-13 | August replay live (#35) | `Prepare_Replay`/`Replay_August` deployed with `gold_replay_ledger`/`watermark`/`clock`; 30-minute schedule `7845ecad`; accelerated pass in progress (~92.5 % at 2026-12-13 00:33 UTC); the serving watermark advanced to origin `2026-08-29 21:00`. |
+| 2026-12-13 | August replay complete (#35) | `Prepare_Replay`/`Replay_August` deployed with `gold_replay_ledger`/`watermark`/`clock`; accelerated pass **complete** 11,952/11,952 (2026-12-13); final serving watermark origin `2026-09-01 02:00` / `data_through 2026-08-31 23:00`; the schedule was disabled after completion. |
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 
@@ -539,13 +539,14 @@ gold hour written) and `gold_replay_clock` is the simulated slot used by serving
 30 min, end `2026-12-14`). While a batch runs, the lease makes the fire a no-op
 (`_replay_log/blocked.json`); `progress.json` updates every 25 rows and `summary.json` on completion.
 
-**Live status (2026-12-13 00:33 UTC)**: the accelerated pass is at **11,058/11,952 (~92.5 %)** with
-`failed=0`; the active batch is `739d922e`; the serving watermark advanced to origin
-`2026-08-29 21:00` / `data_through 2026-08-29 18:00` (`clock_source=replay`, `lag=30`). Two replay
-jobs failed on transient Fabric/Storage session errors (a 503 `ServerBusy` and a cancelled Spark
-session); the ledger kept every row and the 15-minute lease resumed. Serve had 15 failed runs before
-the common-channel-frontier fix (the origin is the minimum of the per-series last finalized hours);
-all post-fix runs are green.
+**Live status (2026-12-13 08:24 UTC)**: the accelerated pass **completed** at **11,952/11,952** with
+`failed=0`; the final serving watermark is origin `2026-09-01 02:00` local (`2026-09-01 06:00Z`) /
+`data_through 2026-08-31 23:00` local (`2026-09-01 03:00Z`), `clock_source=replay`. The 30-minute
+schedule `7845ecad` was disabled after completion to stop no-op sessions. Two replay jobs failed on
+transient Fabric/Storage session errors (a 503 `ServerBusy` and a cancelled Spark session); the
+ledger kept every row and the 15-minute lease resumed. Serve had 15 failed runs before the
+common-channel-frontier fix; all post-fix runs are green. `Monitor_Forecast` still needs the Train
+baseline before it is scheduled.
 
 **Next**: finish the pass and verify the final serving watermark; run the full-month T4 (July)
 equivalence; run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`,
@@ -1027,8 +1028,8 @@ expressed in Git and must be enabled once:
 - [x] Run the **full-budget** training (`SMOKE = False`) — completed 2026-12-07
       (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
       `overwriteSchema`/`float64` calibration fix.
-- [ ] Finish the August replay accelerated pass and verify the serving watermark reaches origin
-      `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (in progress at ~92.5 % on 2026-12-13).
+- [x] Finish the August replay accelerated pass and verify the serving watermark reaches origin
+      `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (completed 2026-12-13).
 - [ ] Run the full-month T4 equivalence (July) and drop the `*_replay_test` tables.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
