@@ -63,9 +63,10 @@
   is pending the replay (D9). The configured product horizon is **672 h (4 weeks, D40)**; the live
   v6 is the 168-hour product until the retrain runs.
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
-  gold bulk build deliberately stops at 2026-07 (`conf/gold.json`). The ledger, slot planner and
-  status/quarantine rules live in `scripts/replay.py`. If the full 31-day window cannot start by
-  2026-12-20, the remaining August slots run in one accelerated pass (D9 fallback).
+  `Prepare_Replay`/`Replay_August` notebooks, the `gold_replay_ledger`/`gold_replay_watermark`/
+  `gold_replay_clock` tables and the 30-minute schedule are live; the accelerated pass is in progress
+  (see **August replay (#35)** below). The ledger, slot planner and status/quarantine rules live in
+  `scripts/replay.py`.
 - **Dashboard**: a Streamlit app reads `gold_predictions` from the `lh_analytics` SQL endpoint
   (reconciled forecast, hour/day/week, 85/90 bands). It runs outside Fabric (D13) and is not part
   of the critical path.
@@ -103,6 +104,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 | 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
+| 2026-12-13 | August replay live (#35) | `Prepare_Replay`/`Replay_August` deployed with `gold_replay_ledger`/`watermark`/`clock`; 30-minute schedule `7845ecad`; accelerated pass in progress (~92.5 % at 2026-12-13 00:33 UTC); the serving watermark advanced to origin `2026-08-29 21:00`. |
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 
@@ -167,7 +169,7 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
-  replay.py         # replay ledger, slot planner and retry/quarantine rules (tested; the Fabric pipeline is pending)
+  replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # shared fab wrapper (JSON envelope, existence, listing)
   status.py         # read-only workspace/items/runs/serving summary
   destroy.py        # guarded workspace teardown (exact name + --yes)
@@ -503,6 +505,51 @@ still required for the calibrated 4-week product; the force is for operations an
 Verify with `scripts/status.py --profile analytics --json` (the `serving` summary carries `rows` and
 `level_counts`) and the dashboard (`week` shows 4 points). If the CLI rejects the parameter type,
 set `FORCE_REISSUE = True` in the notebook, redeploy, run, and set it back to `False`.
+
+## August replay (#35)
+
+August 2026 is not bulk-ingested; the 15-minute replay produces it (D9). The live dataplatform
+items are:
+
+- **`Prepare_Replay`** downloads the four official monthly files (or reuses `Files/_landing`),
+  enriches them with the bronze metadata and writes one parquet folder per 15-minute slot under
+  `Files/_replay/<service>/slice_label=YYYY-MM-DDTHHMM` (`MONTH`, `REPLAY_ROOT`; T4 uses
+  `Files/_replay_july`). It writes `_replay_log/prepare_summary_<month>.json`.
+- **`Replay_August`** claims one `(slice_id, service)` from `gold_replay_ledger`, reads its chunk,
+  canonicalizes it like `Build_Silver`, deletes+inserts the 15-minute silver range, writes the
+  finalized gold hours (D25) and advances `gold_replay_watermark` and `gold_replay_clock`. Defaults:
+  `MODE=accelerated`, `MAX_SLICES=500`; `MODE=slot` processes one slot and `TABLE_SUFFIX`/
+  `REPLAY_ROOT` isolate test runs.
+
+The ledger key is `(slice_id, service)`; statuses `pending|running|done|failed|missing|quarantined`;
+the RUNNING row is the lease (15 min), a failed slice retries up to 3 attempts and is then
+quarantined. Gold is watermark-driven (only finalized hours, no zero-fill of the future), an empty
+pre-split slot is an empty slice, and the plan ends at `2026-09-01 02:45` so clock-only September
+slots finalize the last three August hours (21:00-23:00).
+
+**Serving watermark (S4)**: `forecast_watermark` has one row per origin `H = f + 3h`; it records
+`data_through = f`, `issued_at`, `status`, `lag_minutes` and the lease. It makes serving idempotent
+per origin: the next `Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
+As the replay advances, the latest row moves; the final target is origin `2026-09-01 02:00` with
+`data_through 2026-08-31 23:00`. The replay's own `gold_replay_watermark` is per service (the last
+gold hour written) and `gold_replay_clock` is the simulated slot used by serving for lag.
+
+**Schedule**: `uv run python scripts/schedule_forecast.py --profile dataplatform --item replay
+--interval 30 --start ... --end ...` created `7845ecad-ae35-4667-a29f-266c87dcef44` (enabled, every
+30 min, end `2026-12-14`). While a batch runs, the lease makes the fire a no-op
+(`_replay_log/blocked.json`); `progress.json` updates every 25 rows and `summary.json` on completion.
+
+**Live status (2026-12-13 00:33 UTC)**: the accelerated pass is at **11,058/11,952 (~92.5 %)** with
+`failed=0`; the active batch is `739d922e`; the serving watermark advanced to origin
+`2026-08-29 21:00` / `data_through 2026-08-29 18:00` (`clock_source=replay`, `lag=30`). Two replay
+jobs failed on transient Fabric/Storage session errors (a 503 `ServerBusy` and a cancelled Spark
+session); the ledger kept every row and the 15-minute lease resumed. Serve had 15 failed runs before
+the common-channel-frontier fix (the origin is the minimum of the per-series last finalized hours);
+all post-fix runs are green.
+
+**Next**: finish the pass and verify the final serving watermark; run the full-month T4 (July)
+equivalence; run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`,
+then schedule `Monitor_Forecast`; drop the `*_replay_test` tables.
 
 ## Monitoring, retraining trigger and guarded promotion (#37)
 
@@ -980,13 +1027,18 @@ expressed in Git and must be enabled once:
 - [x] Run the **full-budget** training (`SMOKE = False`) — completed 2026-12-07
       (`B_postcovid`/`lgb` v6, `forecast_calibration` 5,376 rows) after the
       `overwriteSchema`/`float64` calibration fix.
+- [ ] Finish the August replay accelerated pass and verify the serving watermark reaches origin
+      `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (in progress at ~92.5 % on 2026-12-13).
+- [ ] Run the full-month T4 equivalence (July) and drop the `*_replay_test` tables.
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
       windows and schedule it with `--item monitor`; live alerts start once a promoted champion has
-      a baseline.
+      a baseline (the Train run writes it).
 - [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
       monitor already persists `retrain_requested` with its context.
 - [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
+- [ ] Implement #70: per-combination prediction intervals (series x level x horizon/calendar);
+      the current bands are a fixed width per series and level.
 - [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.
