@@ -225,7 +225,13 @@ rows, re-run T4) or accept a documented limitation (amend S3, open a follow-up).
 
 L21 (2026-12-14): decision on L20: **accept and document**. S3 is amended to within-file
 equivalence; the cross-month stray gap is recorded as a known limitation (runbook gotcha, D20) and
-tracked in a follow-up issue (no replay re-run). The ~43 August trips dropped by the completed
+tracked in a follow-up issue (#72; no replay re-run). The ~43 August trips dropped by the completed
 replay are recorded but not restored (green 5 confirmed; yellow 38 at risk; fhv/fhvhv 0). T4 is
 closed under the amended S3 (yellow/fhv/fhvhv exact, green -1). Push, PR body and merge remain the
 user's decisions.
+
+L22 (2026-12-14): #71 executed before closing the PR. `Replay_August` renamed to `Replay_Month` in
+Git (folder, `.platform` displayName, `conf/dataplatform.toml`, `schedule_forecast.py`, tests,
+`AGENTS.md`, runbook and this document) and deployed; the old item and its disabled schedule
+`7845ecad` were removed. `ruff check`, `ruff format --check`, `mypy` (68 files) and `pytest` (307)
+are green. No replay re-run; the code and defaults are unchanged.

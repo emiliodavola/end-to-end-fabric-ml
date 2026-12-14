@@ -528,6 +528,10 @@ quarantined. Gold is watermark-driven (only finalized hours, no zero-fill of the
 pre-split slot is an empty slice, and the plan ends at `2026-09-01 02:45` so clock-only September
 slots finalize the last three August hours (21:00-23:00).
 
+**Rename (2026-12-14, #71)**: the runner was renamed to `Replay_Month` (month-agnostic; code and
+defaults unchanged) and deployed. The previous item and its disabled schedule `7845ecad` were
+removed; recreate the schedule with `--item replay` only when the replay runs again.
+
 **Serving watermark (S4)**: `forecast_watermark` has one row per origin `H = f + 3h`; it records
 `data_through = f`, `issued_at`, `status`, `lag_minutes` and the lease. It makes serving idempotent
 per origin: the next `Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
@@ -949,7 +953,7 @@ expressed in Git and must be enabled once:
   and then appends only the replay month's chunk, so such a stray is dropped from a non-empty slot
   (it survives in an empty slot). July T4: green −1 row; August: 5 green (confirmed) and 38 yellow
   (at risk) valid trips removed. The replay is equivalent within its own source file; cross-month
-  strays are a documented gap (D20), tracked as a follow-up.
+  strays are a documented gap (D20), tracked as a follow-up (#72).
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.
