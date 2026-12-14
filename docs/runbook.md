@@ -63,9 +63,9 @@
   is pending the replay (D9). The configured product horizon is **672 h (4 weeks, D40)**; the live
   v6 is the 168-hour product until the retrain runs.
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
-  `Prepare_Replay`/`Replay_August` notebooks, the `gold_replay_ledger`/`gold_replay_watermark`/
-  `gold_replay_clock` tables and the 30-minute schedule are live; the accelerated pass is in progress
-  (see **August replay (#35)** below). The ledger, slot planner and status/quarantine rules live in
+  `Prepare_Replay`/`Replay_Month` notebooks, the `gold_replay_ledger`/`gold_replay_watermark`/
+  `gold_replay_clock` tables and the 30-minute schedule are live; the accelerated pass is complete
+  (see **Replay (#35)** below). The ledger, slot planner and status/quarantine rules live in
   `scripts/replay.py`.
 - **Dashboard**: a Streamlit app reads `gold_predictions` from the `lh_analytics` SQL endpoint
   (reconciled forecast, hour/day/week, 85/90 bands). It runs outside Fabric (D13) and is not part
@@ -104,7 +104,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-06 | Hourly serving and platform manifest | `Serve_Forecast` issued 880 rows, wrote `forecast_watermark`, exposed the `lh_gold` shortcut and the hourly schedule; `scripts/versions.py` snapshots the Fabric platform. |
 | 2026-12-07 | Full-budget champion and calibration fix | `Train_Forecast` (`SMOKE=False`) selected `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); the calibration write casts to `float64` and uses `overwriteSchema=true` so the table survives model-family changes. |
 | 2026-12-07 | Replay ledger and D9 fallback | `scripts/replay.py` defines the `(slice_id, service)` ledger, the status enum and the retry/quarantine rule; if the 31-day window cannot start by 2026-12-20, the remaining August slots run in one accelerated pass. |
-| 2026-12-13 | August replay complete (#35) | `Prepare_Replay`/`Replay_August` deployed with `gold_replay_ledger`/`watermark`/`clock`; accelerated pass **complete** 11,952/11,952 (2026-12-13); final serving watermark origin `2026-09-01 02:00` / `data_through 2026-08-31 23:00`; the schedule was disabled after completion. |
+| 2026-12-13 | August replay complete (#35) | `Prepare_Replay`/`Replay_Month` deployed with `gold_replay_ledger`/`watermark`/`clock`; accelerated pass **complete** 11,952/11,952 (2026-12-13); final serving watermark origin `2026-09-01 02:00` / `data_through 2026-08-31 23:00`; the schedule was disabled after completion. |
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 
@@ -506,16 +506,17 @@ Verify with `scripts/status.py --profile analytics --json` (the `serving` summar
 `level_counts`) and the dashboard (`week` shows 4 points). If the CLI rejects the parameter type,
 set `FORCE_REISSUE = True` in the notebook, redeploy, run, and set it back to `False`.
 
-## August replay (#35)
+## Replay (#35)
 
-August 2026 is not bulk-ingested; the 15-minute replay produces it (D9). The live dataplatform
+August 2026 is not bulk-ingested; the 15-minute replay produces it (D9). `Replay_Month` is the
+month-agnostic runner (August is the live month; July 2026 is the T4 target). The live dataplatform
 items are:
 
 - **`Prepare_Replay`** downloads the four official monthly files (or reuses `Files/_landing`),
   enriches them with the bronze metadata and writes one parquet folder per 15-minute slot under
   `Files/_replay/<service>/slice_label=YYYY-MM-DDTHHMM` (`MONTH`, `REPLAY_ROOT`; T4 uses
   `Files/_replay_july`). It writes `_replay_log/prepare_summary_<month>.json`.
-- **`Replay_August`** claims one `(slice_id, service)` from `gold_replay_ledger`, reads its chunk,
+- **`Replay_Month`** claims one `(slice_id, service)` from `gold_replay_ledger`, reads its chunk,
   canonicalizes it like `Build_Silver`, deletes+inserts the 15-minute silver range, writes the
   finalized gold hours (D25) and advances `gold_replay_watermark` and `gold_replay_clock`. Defaults:
   `MODE=accelerated`, `MAX_SLICES=500`; `MODE=slot` processes one slot and `TABLE_SUFFIX`/

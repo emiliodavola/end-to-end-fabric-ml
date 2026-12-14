@@ -72,15 +72,15 @@ def test_prepare_replay_declares_the_bronze_lakehouse() -> None:
 
 def test_replay_notebook_platform() -> None:
     """The item is a Notebook with a logical id."""
-    metadata = platform("Replay_August")
+    metadata = platform("Replay_Month")
     assert metadata["metadata"]["type"] == "Notebook"
-    assert metadata["metadata"]["displayName"] == "Replay_August"
+    assert metadata["metadata"]["displayName"] == "Replay_Month"
     assert metadata["config"]["logicalId"]
 
 
 def test_replay_notebook_writes_silver_and_gold_idempotently() -> None:
     """The slice deletes its silver range, appends canonical rows and MERGEs gold."""
-    source: str = text("Replay_August")
+    source: str = text("Replay_Month")
     assert "ws_dataplatform_dev.lh_silver.dbo.silver_trips" in source
     assert "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly" in source
     assert "canonical_frame" in source
@@ -90,7 +90,7 @@ def test_replay_notebook_writes_silver_and_gold_idempotently() -> None:
 
 def test_replay_notebook_has_slice_parameters() -> None:
     """A manual run selects one service and slot; the cycle uses the ledger."""
-    source: str = text("Replay_August")
+    source: str = text("Replay_Month")
     assert 'SERVICE: str = ""' in source
     assert 'SLICE_LABEL: str = ""' in source
     assert 'REPLAY_END: str = "2026-09-01T0245"' in source
@@ -102,7 +102,7 @@ def test_replay_notebook_has_slice_parameters() -> None:
 
 def test_replay_notebook_wires_the_ledger_and_lease() -> None:
     """The cycle claims ordered slices, leases them and quarantines after the cap."""
-    source: str = text("Replay_August")
+    source: str = text("Replay_Month")
     assert "gold_replay_ledger" in source
     assert "class ReplayStatus" in source
     assert "next_actionable" in source
@@ -116,7 +116,7 @@ def test_replay_notebook_wires_the_ledger_and_lease() -> None:
 
 def test_replay_notebook_writes_gold_from_a_service_watermark() -> None:
     """Gold is watermark-driven so a leading quarantine cannot drop an hour."""
-    source: str = text("Replay_August")
+    source: str = text("Replay_Month")
     assert "gold_replay_watermark" in source
     assert "hours_from_watermark" in source
     assert "read_watermark" in source
@@ -148,7 +148,7 @@ def test_validate_replay_compares_gold_and_silver() -> None:
 
 def test_replay_notebook_publishes_progress_and_periodic_clock() -> None:
     """Long accelerated batches expose a heartbeat and keep the serving clock fresh."""
-    source: str = text("Replay_August")
+    source: str = text("Replay_Month")
     assert "progress.json" in source
     assert "write_progress" in source
     assert "CLOCK_EVERY_ROWS" in source

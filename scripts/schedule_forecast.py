@@ -1,7 +1,7 @@
 """Create the hourly Fabric schedule for a forecast notebook.
 
 The schedule runs ``Serve_Forecast`` (default), ``Monitor_Forecast`` (analytics)
-or ``Replay_August`` (dataplatform) every hour in New York local time
+or ``Replay_Month`` (dataplatform) every hour in New York local time
 (``Eastern Standard Time``) across DST, as required by D19/D31. Run with::
 
     uv run python scripts/schedule_forecast.py --dry-run
@@ -39,7 +39,7 @@ DEFAULT_TIMEZONE: str = "Eastern Standard Time"
 ITEM_PATHS: dict[str, str] = {
     "serve": "ml.Folder/Serve_Forecast.Notebook",
     "monitor": "ml.Folder/Monitor_Forecast.Notebook",
-    "replay": "ops.Folder/Replay_August.Notebook",
+    "replay": "ops.Folder/Replay_Month.Notebook",
 }
 
 

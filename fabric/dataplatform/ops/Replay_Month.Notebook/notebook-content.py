@@ -594,9 +594,9 @@ def replay_month_bounds() -> tuple[datetime, datetime]:
 def is_clock_only(label: str) -> bool:
     """Return whether a slot only advances the clock past the source month.
 
-    The last three August hours are finalized after midnight on September 1;
-    those slots have no source chunk and must not write silver, but they still
-    write the gold hours they finalize.
+    The last hours of the replay month are finalized after midnight on the first
+    of the next month; those slots have no source chunk and must not write
+    silver, but they still write the gold hours they finalize.
 
     Args:
         label: Slot label.

@@ -56,5 +56,5 @@ def test_schedule_command_can_target_the_replay_notebook() -> None:
     command = schedule_forecast.command(
         "ws_dataplatform_dev", payload, schedule_forecast.ITEM_PATHS["replay"]
     )
-    assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_August.Notebook"
+    assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook"
     assert '"interval": 30' in command[5]

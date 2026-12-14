@@ -61,7 +61,7 @@ slot label (`2026-08-01T0015`), the chunk path, the timezone-aware finality glue
 `not_before` filtering; `Prepare_Replay.Notebook` downloads the official August files (deterministic
 CloudFront URL, retries, size check), enriches them with the bronze metadata and writes
 `Files/_replay/<service>/slice_label=...` chunks. `scripts/replay_silver.py` owns the counting rule
-and the half-open delete predicate; `Replay_August.Notebook` runs one `(service, slot)` data path:
+and the half-open delete predicate; `Replay_Month.Notebook` runs one `(service, slot)` data path:
 read the chunk, delete+insert the canonical silver range (canonicalization mirrored verbatim from
 `Build_Silver`), count the finalized hours from silver and MERGE them into `gold_demand_hourly`
 (finality from T2). 21 new tests; the full suite is 285 passed. Known limits: the ledger, lease,
@@ -70,7 +70,7 @@ watermark, schedule and accelerated pass stay in T3/T5/T6/T7; the cross-lakehous
 run and the T4 equivalence. Null-pickup rows are dropped from the chunks and counted as
 `dropped_null_pickup` (they would be rejected rows anyway).
 
-L7 (2026-12-08): T7 ledger wiring delivered. `Replay_August` now mirrors the ledger helpers
+L7 (2026-12-08): T7 ledger wiring delivered. `Replay_Month` now mirrors the ledger helpers
 (`ReplayStatus`, `ReplayPlan`, `LedgerRow`, `next_actionable`, `mark_*`/`quarantine`),
 persists `gold_replay_ledger` with an explicit schema and a MERGE on `(slice_id, service)`,
 claims `MAX_SLICES` rows in order, writes the RUNNING row as the lease before processing, marks
@@ -95,7 +95,7 @@ naive-timestamp/JVM-timezone assumption (m4) still need a live Fabric run, and S
 serving watermark advances) stays pending that run.
 
 L9 (2026-12-08): live validation on `ws_dataplatform_dev`. Bootstrap regenerated `parameter.yml` with
-`Prepare_Replay`/`Replay_August`; the dataplatform notebooks were published (19:26 UTC). The
+`Prepare_Replay`/`Replay_Month`; the dataplatform notebooks were published (19:26 UTC). The
 independent verifier M2 concern is resolved for this path: the four-part cross-lakehouse
 `saveAsTable`/`DELETE`/`MERGE` writes to `lh_silver`/`lh_gold` succeeded from the `lh_bronze`
 default notebook.
@@ -103,7 +103,7 @@ default notebook.
 - `Prepare_Replay` job `e76fc33f-a3c5-44db-b5d5-627a300724a4` (started 22:26 UTC) is still running:
   yellow, green and fhv are downloaded to `Files/_landing` and split into `Files/_replay`; fhvhv is
   downloaded and splitting. The per-service split takes minutes (many small partitions).
-- `Replay_August` job `c01e74e8-69d8-48cf-873e-b7638d9e0f2e` completed (22:53 UTC) for
+- `Replay_Month` job `c01e74e8-69d8-48cf-873e-b7638d9e0f2e` completed (22:53 UTC) for
   `SERVICES=yellow`, `MAX_SLICES=13`: 13 slots from 00:00 to 03:00, 17,058 silver rows, no failures,
   ledger `done=13`; the 03:00 slot wrote gold `2026-08-01 00:00` and set the service watermark to
   00:00. `clock_only` was false and the gold MERGE ran once.
@@ -114,7 +114,7 @@ advance (S4) follows once the gold month is complete.
 
 L10 (2026-12-08): `Prepare_Replay` completed (22:54 UTC): yellow 3,336,716 rows / 2,981 slots,
 green 40,687 / 2,853, fhv 2,387,631 / 2,976, fhvhv 20,493,480 / 2,976; 27.26 M rows, ~592 MB
-downloaded, zero null pickups. The second `Replay_August` run
+downloaded, zero null pickups. The second `Replay_Month` run
 (`746bda9e-d211-4e10-9b2b-53c5d6f4a805`, completed 23:08 UTC) processed the other three services for
 the same 13 slots: 39 slices, no failures; the ledger is `done=52`, `pending=11,900` (the full plan
 has 11,952 rows), and every service wrote gold `2026-08-01 00:00` with its watermark at that hour.
@@ -125,7 +125,7 @@ long run, and the serving watermark advances only once the month is complete.
 
 L11 (2026-12-08): T4 implemented. `Prepare_Replay` takes `REPLAY_ROOT` (default `Files/_replay`) so
 July can be split to `Files/_replay_july` without touching the August chunks, and writes
-`prepare_summary_<month>.json`. `Replay_August` takes `REPLAY_ROOT` and `TABLE_SUFFIX`; the silver,
+`prepare_summary_<month>.json`. `Replay_Month` takes `REPLAY_ROOT` and `TABLE_SUFFIX`; the silver,
 gold, ledger and watermark names are suffixed, and the gold/silver writer creates the test tables
 when they do not exist (the production tables are untouched). The new `Validate_Replay` notebook
 compares one day of the replay tables against the bulk tables with `exceptAll` in both directions
@@ -162,14 +162,14 @@ issued origin `2026-08-01 07:00` with `clock_source=replay`, `clock_now=2026-08-
 `lag_minutes=30`, `lag_alert=false`, 3,520 rows. T5's slot mode ran live with `batch_mode=slot` and
 `batch_limit=4`; the accelerated live pass remains the full August run (T7).
 
-L15 (2026-12-09): long accelerated batches now expose a heartbeat. `Replay_August` writes
+L15 (2026-12-09): long accelerated batches now expose a heartbeat. `Replay_Month` writes
 `Files/_replay_log/progress.json` every 25 processed rows (run, batch mode/limit, processed,
 `last_slice`, silver/gold rows, failed, ledger counts) and refreshes `gold_replay_clock` every 8
 rows so the serving lag stays around 0-30 min during a batch; both writes are best-effort and the
 run-end clock stays authoritative. Deployed; the batch in flight (`9885b805-...`, 500 rows) uses the
 previous code, the next batch uses the heartbeat.
 
-L16 (2026-12-09): the accelerated batches are now scheduled in Fabric. The Replay_August defaults are
+L16 (2026-12-09): the accelerated batches are now scheduled in Fabric. The Replay_Month defaults are
 `MODE=accelerated`, `MAX_SLICES=500`; `scripts/schedule_forecast.py --profile dataplatform --item
 replay --interval 30` created schedule `7845ecad-ae35-4667-a29f-266c87dcef44` (start
 2026-12-09T00:00:00, end 2026-12-13T00:00:00, Eastern, enabled). While a batch runs, the ledger

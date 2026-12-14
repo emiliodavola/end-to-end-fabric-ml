@@ -17,7 +17,7 @@ NOTEBOOK: Path = (
     / "fabric"
     / "dataplatform"
     / "ops"
-    / "Replay_August.Notebook"
+    / "Replay_Month.Notebook"
     / "notebook-content.py"
 )
 
