@@ -136,3 +136,37 @@ def filter_for_metrics(frame: pd.DataFrame) -> pd.DataFrame:
         The rows that carry a real observation.
     """
     return frame.loc[~frame["is_dst_missing"]].copy()
+
+
+def common_last_finalized(
+    frame: pd.DataFrame,
+    *,
+    id_col: str = "unique_id",
+    time_col: str = "ds",
+) -> pd.Timestamp:
+    """Return the last hour present for every series.
+
+    The serving product must start from an hour every channel has finalized. The
+    replay can leave one channel an hour behind while another advances, so the
+    global maximum would build a path for the behind channel before the origin.
+    Use the minimum of the per-series maxima (the common frontier); the caller
+    truncates the frame to it.
+
+    Args:
+        frame: Model series rows with a series id and an hourly timestamp.
+        id_col: Series identifier column.
+        time_col: Timestamp column.
+
+    Returns:
+        The common last hour.
+
+    Raises:
+        ValueError: If the frame is empty or a required column is missing.
+    """
+    missing: set[str] = {id_col, time_col} - set(frame.columns)
+    if missing:
+        raise ValueError(f"missing columns: {sorted(missing)}")
+    if frame.empty:
+        raise ValueError("the series frame is empty")
+    per_series: pd.Series = frame.groupby(id_col)[time_col].max()
+    return pd.Timestamp(per_series.min())

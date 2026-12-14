@@ -24,6 +24,7 @@ def test_serve_notebook_wires_the_pipeline() -> None:
     assert "run_hourly_job" in text
     assert "forecast_watermark" in text
     assert "forecast_calibration" in text
+    assert "common_last_finalized" in text
     assert "gold_predictions" in text
 
 
@@ -40,3 +41,11 @@ def test_serve_notebook_can_force_a_reissue() -> None:
     assert "# PARAMETERS CELL" in text
     assert "FORCE_REISSUE: bool = False" in text
     assert "not FORCE_REISSUE" in text
+
+
+def test_serve_notebook_uses_the_replay_clock() -> None:
+    """S9: lag and leasing follow the simulated slot while the replay is active."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "gold_replay_clock" in text
+    assert "resolve_clock" in text
+    assert "clock_source" in text

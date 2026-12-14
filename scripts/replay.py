@@ -136,6 +136,32 @@ class LedgerRow:
         return (self.slice_id, self.service)
 
 
+def batch_limit(mode: str, service_count: int, max_slices: int = 0) -> int:
+    """Return how many ledger rows one run may process.
+
+    ``slot`` processes one simulated slot (one row per service); ``accelerated``
+    runs until the window is complete, optionally capped by ``max_slices``.
+
+    Args:
+        mode: ``slot`` or ``accelerated``.
+        service_count: Number of services in the plan.
+        max_slices: Optional accelerated cap; ``0`` means no cap.
+
+    Returns:
+        The batch size.
+
+    Raises:
+        ValueError: If the mode is unknown or the service count is not positive.
+    """
+    if mode not in ("slot", "accelerated"):
+        raise ValueError("mode must be 'slot' or 'accelerated'")
+    if service_count < 1:
+        raise ValueError("service_count must be positive")
+    if mode == "slot":
+        return service_count
+    return max_slices if max_slices > 0 else 10**9
+
+
 def initial_ledger(plan: ReplayPlan) -> list[LedgerRow]:
     """Build the pending rows for a plan.
 

@@ -1,0 +1,11 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Notebook",
+        "displayName": "Prepare_Replay"
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "b2f5d1c7-9e34-4a61-8d02-5f7c3a9e6b18"
+    }
+}

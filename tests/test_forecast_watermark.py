@@ -15,6 +15,7 @@ from fabric_forecast.watermark import (
     lag_minutes,
     new_lease,
     next_origin,
+    resolve_clock,
     watermark_decision,
 )
 
@@ -114,3 +115,34 @@ def test_watermark_decision_skips_issued_and_active_leases() -> None:
     )
     assert watermark_decision(failed_active, now) == "run"
     assert watermark_decision(None, now) == "run"
+
+
+def test_replay_clock_wins_while_replay_is_active() -> None:
+    """S9: lag and leasing use the simulated slot during a replay."""
+    wall = datetime(2026, 12, 9, tzinfo=UTC)
+    simulated = datetime(2026, 8, 1, 3, 0, tzinfo=UTC)
+    now, source = resolve_clock(wall, "replay", simulated)
+    assert source == "replay"
+    assert now == simulated
+
+
+def test_replay_clock_attaches_utc_to_a_naive_slot() -> None:
+    """Spark returns naive timestamps; the replay clock is UTC."""
+    wall = datetime(2026, 12, 9, tzinfo=UTC)
+    now, source = resolve_clock(wall, "replay", datetime(2026, 8, 1, 3, 0))
+    assert source == "replay"
+    assert now == datetime(2026, 8, 1, 3, 0, tzinfo=UTC)
+
+
+def test_wall_clock_is_used_outside_the_replay() -> None:
+    """An idle or missing replay clock never overrides the wall clock."""
+    wall = datetime(2026, 12, 9, tzinfo=UTC)
+    assert resolve_clock(wall, None, None) == (wall, "wall")
+    assert resolve_clock(wall, "idle", datetime(2026, 8, 1)) == (wall, "wall")
+    assert resolve_clock(wall, "replay", None) == (wall, "wall")
+
+
+def test_resolve_clock_rejects_a_naive_wall_clock() -> None:
+    """The wall clock must be aware."""
+    with pytest.raises(ValueError):
+        resolve_clock(datetime(2026, 12, 9), None, None)

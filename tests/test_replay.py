@@ -169,3 +169,15 @@ def test_retried_tick_resolves_to_the_same_slot() -> None:
     first = _plan().slot_at(2)
     second = _plan().slot_at(2)
     assert first == second == START + timedelta(minutes=30)
+
+
+def test_batch_limit_matches_the_replay_mode() -> None:
+    """A slot run processes one slot; accelerated runs the rest with an optional cap."""
+    assert replay.batch_limit("slot", 4) == 4
+    assert replay.batch_limit("slot", 1, 99) == 1
+    assert replay.batch_limit("accelerated", 4, 0) == 10**9
+    assert replay.batch_limit("accelerated", 4, 108) == 108
+    with pytest.raises(ValueError):
+        replay.batch_limit("other", 4)
+    with pytest.raises(ValueError):
+        replay.batch_limit("slot", 0)
