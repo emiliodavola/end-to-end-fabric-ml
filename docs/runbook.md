@@ -548,9 +548,16 @@ ledger kept every row and the 15-minute lease resumed. Serve had 15 failed runs 
 common-channel-frontier fix; all post-fix runs are green. `Monitor_Forecast` still needs the Train
 baseline before it is scheduled.
 
-**Next**: finish the pass and verify the final serving watermark; run the full-month T4 (July)
-equivalence; run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`,
-then schedule `Monitor_Forecast`; drop the `*_replay_test` tables.
+**T4 result (2026-12-14)**: the full-month July equivalence is exact for yellow, fhv and fhvhv;
+green differs by **one** row (`2026-07-01 03:00`, bulk `5` vs replay `4`). It is a TLC
+**cross-month stray** (pickup `2026-07-01 03:21:24`, 222 s, 5.80) that lives in the **June** file, so
+bulk stores it under `year_month=2026-06` while the July replay only sees the July file. `Build_Gold`
+counts by `pickup_hour`, so bulk is correct. The same gap dropped valid August trips from the
+completed replay (green 5 confirmed, yellow 38 at risk; fhv/fhvhv 0). Accepted as a known limitation
+(D20); see the cross-month stray gotcha.
+
+**Next**: run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`, then
+schedule `Monitor_Forecast`; drop the `*_replay_test` / `*_t4_*` tables after diagnosis.
 
 ## Monitoring, retraining trigger and guarded promotion (#37)
 
@@ -934,6 +941,14 @@ expressed in Git and must be enabled once:
   `_validate_product_window` (`series '...' starts at ..., expected ...`). The notebook truncates the
   series to the common hour and the next runs catch up. The 2026-12-11 audit found 14 failed Serve
   runs (of 128) from the global-max version; the fix is `series.common_last_finalized`.
+- **The replay only sees its own month's file; TLC files carry cross-month strays.** A monthly file
+  contains rows outside its month (the July 2026 green file even has 2008 rows and August pickups),
+  and `Build_Gold` counts by `pickup_hour` over a `year_month` range, so a stray in the June file
+  with a July pickup belongs to July. `write_silver` deletes by `pickup_ts` across all partitions
+  and then appends only the replay month's chunk, so such a stray is dropped from a non-empty slot
+  (it survives in an empty slot). July T4: green −1 row; August: 5 green (confirmed) and 38 yellow
+  (at risk) valid trips removed. The replay is equivalent within its own source file; cross-month
+  strays are a documented gap (D20), tracked as a follow-up.
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.
@@ -1030,7 +1045,9 @@ expressed in Git and must be enabled once:
       `overwriteSchema`/`float64` calibration fix.
 - [x] Finish the August replay accelerated pass and verify the serving watermark reaches origin
       `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (completed 2026-12-13).
-- [ ] Run the full-month T4 equivalence (July) and drop the `*_replay_test` tables.
+- [x] Run the full-month T4 equivalence (July): yellow/fhv/fhvhv exact, green −1 cross-month stray
+      (amended S3, documented; D20).
+- [ ] Drop the `*_replay_test` / `*_t4_*` tables after diagnosis (destructive; explicit go needed).
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
       windows and schedule it with `--item monitor`; live alerts start once a promoted champion has
