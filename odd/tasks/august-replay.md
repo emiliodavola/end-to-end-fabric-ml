@@ -30,7 +30,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T6 | S9 | inline | done (live: clock_source=replay, lag 30 min, no alert) | `f1d4f98`, `48edaed` |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | done | D20 / runbook / L20-L21 |
-| T9 | S3 | inline | done: code + unit tests + targeted live restore (43 rows); T4 re-run pending | #72; `scripts/replay_silver.py`, `Prepare_Replay`, `Replay_Month`, tests; ruff/mypy (68) and pytest 318 green; L24 |
+| T9 | S3 | inline | done: code + tests + live restore (43) + targeted green T4 exact; deploy + cleanup done | #72; `scripts/replay_silver.py`, `Prepare_Replay`, `Replay_Month`, tests; ruff/mypy (68) and pytest 318 green; L24 |
 
 ## Log
 
@@ -269,3 +269,16 @@ the stray hours was **stale/inflated** (yellow 2026-08-01T00:00 stored 6,259 vs 
 August evaluation (#36), reconcile all August gold against silver, because only the stray hours were
 recomputed. Evidence in `lh_bronze` `Files/_repair_log/` (`dry_run.json`, `summary.json`, `backup/`).
 No repo commit; `main` untouched. The full-month T4 re-run remains pending.
+
+L25 (2026-12-15): post-merge live completion. PR #73 merged to `main` (`818237a`); the working tree is
+clean and the feature branch is deleted. `bootstrap.py --profile dataplatform` regenerated
+`fabric/dataplatform/parameter.yml`, and `deploy.py --profile dataplatform --types Notebook`
+republished the dataplatform notebooks (create-or-update); the live `Prepare_Replay` and
+`Replay_Month` now carry the #72 code (verified by export + grep). A full August gold/silver
+reconciliation found 0 mismatches, and a targeted green T4 (2026-07-01, hours 00-03, `_t4_target`)
+matched bulk exactly: gold missing=0/extra=0, silver 42 rows / 41 valid on both. Housekeeping: the
+temporary Fabric notebooks were removed, 33 `*_replay_test` / `*_t4_*` tables were dropped (production
+intact: `silver_trips` + the 9 production gold tables), and the test Files `_replay_july` and
+`_repair_log` were deleted. The full-month T4 across all four services remains an optional long run
+(~10-30 h at trial capacity; the first attempt was cancelled by `fab --wait --timeout`, which cancels
+the job, so drive it async or with a schedule).
