@@ -125,6 +125,86 @@ def download(url: str, destination: str) -> int:
     raise RuntimeError(f"download failed: {url}")
 
 
+def previous_month(month: str) -> str:
+    """Return the calendar month before ``month``.
+
+    Args:
+        month: ``YYYY-MM`` month.
+
+    Returns:
+        The previous ``YYYY-MM`` month, rolling the year when needed.
+    """
+    year, number = (int(part) for part in month.split("-"))
+    if number == 1:
+        return f"{year - 1:04d}-12"
+    return f"{year:04d}-{number - 1:02d}"
+
+
+def month_bounds(month: str) -> tuple[datetime, datetime]:
+    """Return the half-open local timestamp range of one month.
+
+    Args:
+        month: ``YYYY-MM`` month.
+
+    Returns:
+        ``(first_day_00:00, next_month_first_day_00:00)`` with the end exclusive.
+    """
+    year, number = (int(part) for part in month.split("-"))
+    start: datetime = datetime(year, number, 1)
+    if number == 12:
+        end: datetime = datetime(year + 1, 1, 1)
+    else:
+        end = datetime(year, number + 1, 1)
+    return start, end
+
+
+def load_month_file(service: str, month: str, url: str) -> DataFrame:
+    """Read a monthly landing file, downloading it when it is absent.
+
+    Args:
+        service: Channel name.
+        month: ``YYYY-MM`` month.
+        url: Official source URL for that month.
+
+    Returns:
+        The raw monthly frame.
+    """
+    local_path: str = f"{LANDING_DIR}/{service}_{month}.parquet"
+    relative_path: str = f"Files/_landing/{service}_{month}.parquet"
+    if not (os.path.exists(local_path) and os.path.getsize(local_path) > 0):
+        download(url, local_path)
+    return spark.read.parquet(relative_path)
+
+
+def select_month(
+    frame: DataFrame,
+    pickup: str,
+    year_month: str,
+    start: datetime,
+    end: datetime,
+    url: str,
+) -> DataFrame:
+    """Keep only the pickups inside a month and tag their source month.
+
+    Args:
+        frame: Raw monthly frame.
+        pickup: Pickup timestamp column name.
+        year_month: Source file month to tag, ``YYYY-MM``.
+        start: First local instant of the replay month, inclusive.
+        end: First local instant of the next month, exclusive.
+        url: Source URL for that file.
+
+    Returns:
+        The filtered frame with ``year_month`` and ``_source_url`` set.
+    """
+    return (
+        frame.where(F.col(pickup).isNotNull())
+        .where((F.col(pickup) >= F.lit(start)) & (F.col(pickup) < F.lit(end)))
+        .withColumn("year_month", F.lit(year_month))
+        .withColumn("_source_url", F.lit(url))
+    )
+
+
 def slot_timestamp(column: Column, slice_minutes: int) -> Column:
     """Return the slot start of a pickup timestamp.
 
@@ -159,7 +239,12 @@ def slot_label(column: Column, slice_minutes: int) -> Column:
 
 
 def prepare_service(service: str) -> dict[str, Any]:
-    """Download one month, enrich it and write its per-slot chunks.
+    """Download the replay month and its predecessor and write per-slot chunks.
+
+    Boundary strays (pickups that belong to the replay month but live in the
+    previous month's file) are included and keep their source file's
+    ``year_month`` so the silver write stays exactly equivalent to the bulk
+    pipeline: the delete is scoped by ``year_month`` (#72).
 
     Args:
         service: Channel name.
@@ -167,23 +252,35 @@ def prepare_service(service: str) -> dict[str, Any]:
     Returns:
         The per-service summary.
     """
-    url: str = source_url(service, MONTH)
+    pickup: str = PICKUP_COLUMNS[service]
+    month_start, month_end = month_bounds(MONTH)
+    current_url: str = source_url(service, MONTH)
     local_path: str = f"{LANDING_DIR}/{service}_{MONTH}.parquet"
-    relative_path: str = f"Files/_landing/{service}_{MONTH}.parquet"
     if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
         size_bytes: int = os.path.getsize(local_path)
         reused: bool = True
     else:
-        size_bytes = download(url, local_path)
+        size_bytes = download(current_url, local_path)
         reused = False
-    pickup: str = PICKUP_COLUMNS[service]
-    raw: DataFrame = spark.read.parquet(relative_path)
-    null_pickup: int = raw.where(F.col(pickup).isNull()).count()
+    raw_current: DataFrame = load_month_file(service, MONTH, current_url)
+    null_pickup: int = raw_current.where(F.col(pickup).isNull()).count()
+    frames: list[DataFrame] = [
+        select_month(raw_current, pickup, MONTH, month_start, month_end, current_url)
+    ]
+    previous: str = previous_month(MONTH)
+    previous_url: str = source_url(service, previous)
+    raw_previous: DataFrame = load_month_file(service, previous, previous_url)
+    selected_previous: DataFrame = select_month(
+        raw_previous, pickup, previous, month_start, month_end, previous_url
+    )
+    boundary_rows: int = selected_previous.count()
+    if boundary_rows:
+        frames.append(selected_previous)
+    combined: DataFrame = frames[0]
+    for frame in frames[1:]:
+        combined = combined.unionByName(frame, allowMissingColumns=True)
     enriched: DataFrame = (
-        raw.where(F.col(pickup).isNotNull())
-        .withColumn("service", F.lit(service))
-        .withColumn("year_month", F.lit(MONTH))
-        .withColumn("_source_url", F.lit(url))
+        combined.withColumn("service", F.lit(service))
         .withColumn("_etag", F.lit(""))
         .withColumn("_ingested_at", F.lit(datetime.now(timezone.utc).isoformat()))
         .withColumn("_batch_id", F.lit(f"{service}-{MONTH}-{uuid.uuid4().hex[:8]}"))
@@ -195,9 +292,12 @@ def prepare_service(service: str) -> dict[str, Any]:
     slots: int = enriched.select("slice_label").distinct().count()
     return {
         "service": service,
-        "source_url": url,
+        "source_url": current_url,
         "size_bytes": size_bytes,
         "landing_reused": reused,
+        "previous_month": previous,
+        "previous_url": previous_url,
+        "boundary_rows": boundary_rows,
         "rows": rows,
         "slots": slots,
         "dropped_null_pickup": null_pickup,

@@ -6,7 +6,7 @@ Objective: produce the August 2026 live month through the 15-minute replay (`bro
 
 S1. `gold_replay_ledger` exists with the D20 columns and a lease.
 S2. Missing slices are processed in order; a retried tick resolves to the same slice.
-S3. The 2026-07 equivalence test passes exactly in a test schema for the rows the replay's own monthly source file contains; deltas caused by TLC rows that live in an adjacent month's file (cross-month strays) are documented as a known limitation, not a replay defect (amended 2026-12-14, see L21).
+S3. The 2026-07 equivalence test passes exactly for all four services, including TLC cross-month strays: `Prepare_Replay` includes rows whose pickup falls in the replay month even when they live in the previous month's file, and `Replay_Month.write_silver` scopes the silver `DELETE` by `year_month` so a foreign-month stray is neither deleted nor lost (supersedes the 2026-12-14 within-file amendment; see L23, #72).
 S4. August 2026 is produced by the replay and the serving watermark advances.
 S5. The 15-minute schedule is created and documented.
 S6. Accelerated fallback: the remaining August slots run in one pass and produce the same gold as the real-time mode for the same slots.
@@ -30,6 +30,7 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T6 | S9 | inline | done (live: clock_source=replay, lag 30 min, no alert) | `f1d4f98`, `48edaed` |
 | T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
 | T8 | docs | inline | done | D20 / runbook / L20-L21 |
+| T9 | S3 | inline | done: code + unit tests + targeted live restore (43 rows); T4 re-run pending | #72; `scripts/replay_silver.py`, `Prepare_Replay`, `Replay_Month`, tests; ruff/mypy (68) and pytest 318 green; L24 |
 
 ## Log
 
@@ -235,3 +236,36 @@ Git (folder, `.platform` displayName, `conf/dataplatform.toml`, `schedule_foreca
 `AGENTS.md`, runbook and this document) and deployed; the old item and its disabled schedule
 `7845ecad` were removed. `ruff check`, `ruff format --check`, `mypy` (68 files) and `pytest` (307)
 are green. No replay re-run; the code and defaults are unchanged.
+
+L23 (2026-12-14): executed #72 instead of the L21 accept-and-document decision (user asked for Wave
+0). `Prepare_Replay` now reads the replay month **and the previous month's file**, keeps only the
+pickups inside the replay month and tags each row with its **source file's** `year_month` (a
+June-file July-pickup row keeps `2026-06`, matching bulk); `write_silver` derives the chunk's
+distinct `year_month` values and scopes the `DELETE` to them, so a foreign-month stray is never
+deleted and the delete still re-inserts exactly what it removes (idempotent). Because the
+previous-month strays now enter the slot chunks, the fixed replay both prevents the loss and restores
+the ~43 dropped August trips when re-run. `silver_delete_sql` gained the `year_months` argument in
+the notebook and in the tested `scripts/replay_silver.py` mirror. `previous_month`/`month_bounds`
+moved into `scripts/replay_split.py` (tested contract; the notebook mirrors them). An independent
+read-only verifier returned **PASS** on all invariants (idempotent delete key space, no-loss of
+foreign-month rows, no-duplicate, from-scratch equivalence, month/year roll, timezone, Spark schema,
+T4 safety); both advisories were applied (fail-fast when the previous file is unavailable; strict
+`YYYY-MM` validation in the notebook) and its regression probes were added. RED→GREEN: 7 failing
+tests, then **318 passed**; `ruff check` and `mypy` (68 files) green; `ruff format --check` clean.
+**Not yet run against Fabric:** re-run `Prepare_Replay` and the August replay (reset the ledger) to
+restore the trips and recompute the affected gold hours, then re-run the full-month T4. That is the
+long operational step and needs the live workspace.
+
+L24 (2026-12-14): **targeted live repair executed** against Fabric with a temporary notebook kept
+outside the repo (not committed; item deleted afterwards). Dry-run matched #72 exactly: yellow 38,
+green 5, fhv/fhvhv 0 = **43 strays**. Apply backed up the affected silver rows, deleted
+`year_month IN ('2026-07','2026-08')` only in the stray slots, re-appended the August rows + strays,
+and recomputed the affected gold hours. Net silver **+43** (yellow 61,035→61,073; green 52→57).
+Post-check: silver holds the stray (`year_month='2026-07'` present per touched hour); gold equals a
+full `silver_valid` recompute for every sampled hour, touched and untouched (e.g. yellow
+2026-08-10T12:00 4,580 = 4,580; one row per hour, no duplicates). Observation: the pre-repair gold for
+the stray hours was **stale/inflated** (yellow 2026-08-01T00:00 stored 6,259 vs true 4,571; green
+2026-08-01T03:00 stored 22 vs 15) and the recompute corrected it. **Recommendation:** before the
+August evaluation (#36), reconcile all August gold against silver, because only the stray hours were
+recomputed. Evidence in `lh_bronze` `Files/_repair_log/` (`dry_run.json`, `summary.json`, `backup/`).
+No repo commit; `main` untouched. The full-month T4 re-run remains pending.
