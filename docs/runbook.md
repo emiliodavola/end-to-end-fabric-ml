@@ -558,8 +558,9 @@ green differs by **one** row (`2026-07-01 03:00`, bulk `5` vs replay `4`). It is
 **cross-month stray** (pickup `2026-07-01 03:21:24`, 222 s, 5.80) that lives in the **June** file, so
 bulk stores it under `year_month=2026-06` while the July replay only sees the July file. `Build_Gold`
 counts by `pickup_hour`, so bulk is correct. The same gap dropped valid August trips from the
-completed replay (green 5 confirmed, yellow 38 at risk; fhv/fhvhv 0). Accepted as a known limitation
-(D20); see the cross-month stray gotcha.
+completed replay (green 5 confirmed, yellow 38 at risk; fhv/fhvhv 0). **Fixed in code by #72**
+(boundary strays in the pre-split + `year_month`-scoped silver delete); the affected August trips are
+not restored yet and the T4 re-run is pending — see the cross-month stray gotcha and D20.
 
 **Next**: run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`, then
 schedule `Monitor_Forecast`; drop the `*_replay_test` / `*_t4_*` tables after diagnosis.
@@ -946,14 +947,15 @@ expressed in Git and must be enabled once:
   `_validate_product_window` (`series '...' starts at ..., expected ...`). The notebook truncates the
   series to the common hour and the next runs catch up. The 2026-12-11 audit found 14 failed Serve
   runs (of 128) from the global-max version; the fix is `series.common_last_finalized`.
-- **The replay only sees its own month's file; TLC files carry cross-month strays.** A monthly file
-  contains rows outside its month (the July 2026 green file even has 2008 rows and August pickups),
-  and `Build_Gold` counts by `pickup_hour` over a `year_month` range, so a stray in the June file
-  with a July pickup belongs to July. `write_silver` deletes by `pickup_ts` across all partitions
-  and then appends only the replay month's chunk, so such a stray is dropped from a non-empty slot
-  (it survives in an empty slot). July T4: green −1 row; August: 5 green (confirmed) and 38 yellow
-  (at risk) valid trips removed. The replay is equivalent within its own source file; cross-month
-  strays are a documented gap (D20), tracked as a follow-up (#72).
+- **Cross-month strays are handled by the replay since #72.** A monthly file carries rows outside its
+  month (the July 2026 green file even has 2008 rows and August pickups), and `Build_Gold` counts by
+  `pickup_hour` over a `year_month` range, so a stray in the June file with a July pickup belongs to
+  July. `Prepare_Replay` now reads the replay month **and the previous month's file**, keeps the rows
+  whose pickup falls in the replay month and tags each with its **source file's** `year_month`, so the
+  pre-split is pickup-month complete; `Replay_Month.write_silver` scopes the `DELETE` to the
+  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. Code and
+  unit tests are in place; the production restore of the ~43 August trips and the T4 re-run are
+  pending (operational, D20).
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.
@@ -1051,7 +1053,10 @@ expressed in Git and must be enabled once:
 - [x] Finish the August replay accelerated pass and verify the serving watermark reaches origin
       `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (completed 2026-12-13).
 - [x] Run the full-month T4 equivalence (July): yellow/fhv/fhvhv exact, green −1 cross-month stray
-      (amended S3, documented; D20).
+      (amended S3; D20).
+- [ ] #72: re-run `Prepare_Replay` + the August replay (reset the ledger) to restore the ~43 dropped
+      trips and recompute the affected gold hours, then re-run the full-month T4 (green exact). The
+      code and unit tests are green; the operational re-run is pending.
 - [ ] Drop the `*_replay_test` / `*_t4_*` tables after diagnosis (destructive; explicit go needed).
 - [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
 - [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`

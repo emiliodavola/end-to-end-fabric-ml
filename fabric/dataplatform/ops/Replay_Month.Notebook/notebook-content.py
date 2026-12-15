@@ -38,6 +38,7 @@ TABLE_SUFFIX: str = ""
 import calendar
 import json
 import os
+import re
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -64,6 +65,7 @@ CLOCK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock{TABLE_SUF
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 TIMEZONE: str = "America/New_York"
 LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 D_MAX_HOURS: int = 2
 D_MAX_SECONDS: int = 2 * 60 * 60
@@ -623,22 +625,41 @@ def is_dst_fold(hour: datetime) -> bool:
     ).utcoffset()
 
 
-def silver_delete_sql(service: str, label: str) -> str:
+def silver_delete_sql(service: str, label: str, year_months: list[str]) -> str:
     """Return the DELETE that clears one slot's trip range.
+
+    The delete is scoped to the ``year_month`` values the slice re-inserts, so a
+    cross-file stray owned by another month is never deleted by a replay run
+    (#72).
 
     Args:
         service: Channel name.
         label: Slot label.
+        year_months: The ``YYYY-MM`` partitions the slice will append.
 
     Returns:
-        The SQL text with half-open ``pickup_ts`` bounds.
+        The SQL text with half-open ``pickup_ts`` bounds and a scoped
+        ``year_month IN (...)`` predicate.
+
+    Raises:
+        ValueError: If the service or the month list is empty.
     """
+    if not str(service).strip():
+        raise ValueError("service must not be empty")
+    months: list[str] = sorted({str(month).strip() for month in year_months})
+    if not months:
+        raise ValueError("year_months must not be empty")
+    invalid: list[str] = [month for month in months if not YEAR_MONTH_PATTERN.match(month)]
+    if invalid:
+        raise ValueError(f"invalid year_month: {invalid}")
     start: datetime = slot_from_label(label)
     end: datetime = start + timedelta(minutes=SLICE_MINUTES)
     start_sql: str = start.strftime("%Y-%m-%d %H:%M:%S")
     end_sql: str = end.strftime("%Y-%m-%d %H:%M:%S")
+    literals: str = ", ".join(f"'{month}'" for month in months)
     return (
         f"DELETE FROM {SILVER_TABLE} WHERE service = '{service}' "
+        f"AND year_month IN ({literals}) "
         f"AND pickup_ts >= TIMESTAMP '{start_sql}' "
         f"AND pickup_ts < TIMESTAMP '{end_sql}'"
     )
@@ -843,7 +864,12 @@ def write_silver(service: str, label: str, frame: DataFrame) -> int:
             SILVER_TABLE
         )
         return count
-    spark.sql(silver_delete_sql(service, label))
+    year_months: list[str] = sorted(
+        str(row["year_month"])
+        for row in canonical.select("year_month").distinct().collect()
+    )
+    if year_months:
+        spark.sql(silver_delete_sql(service, label, year_months))
     canonical.write.mode("append").format("delta").saveAsTable(SILVER_TABLE)
     return count
 

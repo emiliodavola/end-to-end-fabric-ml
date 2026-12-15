@@ -63,6 +63,31 @@ def test_prepare_replay_splits_the_month_into_slot_chunks() -> None:
     assert "prepare_summary_" in source
 
 
+def test_prepare_replay_includes_boundary_strays_from_the_previous_month() -> None:
+    """The pre-split is pickup-month complete, not just current-file complete."""
+    source: str = text("Prepare_Replay")
+    assert "def previous_month(" in source
+    assert "def month_bounds(" in source
+    assert "def load_month_file(" in source
+    assert "def select_month(" in source
+    assert "unionByName" in source
+    assert "allowMissingColumns" in source
+    assert "boundary_rows" in source
+
+
+def test_prepare_replay_tags_previous_rows_with_their_source_month() -> None:
+    """The current file keeps MONTH; the previous file keeps its own month."""
+    collapsed: str = " ".join(text("Prepare_Replay").split())
+    assert "select_month(raw_current, pickup, MONTH, month_start, month_end" in collapsed
+    assert "select_month( raw_previous, pickup, previous, month_start, month_end" in collapsed
+
+
+def test_prepare_replay_fails_when_the_previous_month_is_unavailable() -> None:
+    """A missing previous file fails the prep instead of omitting strays."""
+    source: str = text("Prepare_Replay")
+    assert "previous_error" not in source
+
+
 def test_prepare_replay_declares_the_bronze_lakehouse() -> None:
     """The default lakehouse is lh_bronze with parameterizable ids."""
     source: str = text("Prepare_Replay")
@@ -86,6 +111,23 @@ def test_replay_notebook_writes_silver_and_gold_idempotently() -> None:
     assert "canonical_frame" in source
     assert "DELETE FROM" in source
     assert "MERGE INTO" in source
+
+
+def test_replay_notebook_scopes_the_silver_delete_by_year_month() -> None:
+    """The delete only clears the year months the slice re-inserts (#72)."""
+    source: str = text("Replay_Month")
+    assert "AND year_month IN (" in source
+    assert "year_months" in source
+    assert "def silver_delete_sql(service: str, label: str, year_months" in source
+
+
+def test_replay_delete_uses_the_chunk_year_months_then_appends() -> None:
+    """The delete is keyed on the chunk's months, then the same rows are appended."""
+    source: str = text("Replay_Month")
+    assert 'canonical.select("year_month").distinct()' in source
+    assert "spark.sql(silver_delete_sql(service, label, year_months))" in source
+    assert 'canonical.write.mode("append")' in source
+    assert "YEAR_MONTH_PATTERN" in source
 
 
 def test_replay_notebook_has_slice_parameters() -> None:

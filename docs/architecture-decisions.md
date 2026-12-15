@@ -496,12 +496,12 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - A lock/lease prevents overlapping cycles; do not assume the scheduler serializes them.
 - Each slice is written with delete + insert or MERGE on the partition key.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
-  in a test schema and assert its gold equals the bulk gold for the same period. The comparison is
-  exact **within the replay's own source file**; TLC rows that live in an adjacent month's file
-  (cross-month strays) are a documented gap — the bulk builder counts them by `pickup_hour`, and the
-  replay only reads its own month's chunks, so it cannot see them (2026-07: one green stray in the
-  June file; August: 5 green + 38 yellow affected). (August is not bulk-ingested, so it cannot serve
-  as the comparison target.)
+  in a test schema and assert its gold equals the bulk gold for the same period. TLC cross-month
+  strays are reproduced since #72: `Prepare_Replay` reads the previous month's file too and keeps the
+  rows whose pickup falls in the replay month (tagged with their source file's `year_month`), and
+  `write_silver` scopes the `DELETE` to the `year_month` values it re-inserts, so a foreign-month
+  stray is neither deleted nor lost. (August is not bulk-ingested, so it cannot serve as the
+  comparison target.)
 - The replay clock is **simulated** in both modes: `lag_minutes` and `lag_alert` must compare
   against the simulated slot, not the wall clock, or every replay run alerts.
 

@@ -8,6 +8,8 @@ import pytest
 from replay_split import (
     chunk_path,
     finalized_local_hours,
+    month_bounds,
+    previous_month,
     slice_bounds,
     slot_from_label,
     slot_label,
@@ -107,3 +109,21 @@ def test_finalized_local_hours_reject_backwards_labels() -> None:
     """A slot before the previous one is invalid."""
     with pytest.raises(ValueError):
         finalized_local_hours("2026-08-01T1000", "2026-08-01T0945")
+
+
+def test_previous_month_rolls_the_year() -> None:
+    """The month before January is December of the previous year."""
+    assert previous_month("2026-01") == "2025-12"
+    assert previous_month("2026-08") == "2026-07"
+    with pytest.raises(ValueError):
+        previous_month("2026-13")
+    with pytest.raises(ValueError):
+        previous_month("2026-8")
+
+
+def test_month_bounds_are_half_open_and_roll_december() -> None:
+    """The month range is [first day, next month first day)."""
+    assert month_bounds("2026-01") == (datetime(2026, 1, 1), datetime(2026, 2, 1))
+    assert month_bounds("2026-12") == (datetime(2026, 12, 1), datetime(2027, 1, 1))
+    with pytest.raises(ValueError):
+        month_bounds("2026-00")
