@@ -952,9 +952,9 @@ week blocks.
 
 Consequences:
 
-- **Retrain is mandatory.** The v6 champion was tuned with `h=171`; the new model retunes with
-  `h=675`, refits on train + val, rewrites `forecast_calibration` and is re-evaluated. The live v6
-  remains the 168-hour product until that run lands.
+- **Retrain is mandatory.** The 2026-12-15 full-budget run retuned with `h=675` and registered
+  `demand` v4; the D22 guard retained `Production` at `demand` v3 (also tuned at `raw_steps=675`),
+  and the live serving emits the 672-hour product (verified: 672 hour + 28 day + 4 week nodes).
 - **Evaluation caveat.** The val window (8 weeks) yields two non-overlapping 4-week origins and
   August (31 days) yields one; interval coverage must be measured with rolling origins
   (`scripts/evaluate_intervals.py`). The day/week intervals are a per-node split-conformal from the

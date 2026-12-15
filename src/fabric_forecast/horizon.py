@@ -1,9 +1,11 @@
 """Horizon alignment for the hourly forecast product.
 
-The product window is fixed by the #28 contract: at issuance hour ``H`` the last
-finalized hour is ``f = H - (D_max + 1)``; the model predicts ``171`` steps and
-the last ``168`` are the product, ``H+1 .. H+168``. Predicting ``168`` directly
-would return ``H-2 .. H+165`` and is wrong.
+The product window follows the #28 contract: at issuance hour ``H`` the last
+finalized hour is ``f = H - (D_max + 1)``; the model predicts
+``product_horizon + D_max + 1`` steps and the last ``product_horizon`` are the
+product, ``H+1 .. H+product_horizon`` (675 raw steps and 672 hours for the
+configured 4-week horizon, D40). Predicting ``product_horizon`` steps directly
+would start ``D_max + 1`` hours early and is wrong.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ class ForecastOrigin:
     Attributes:
         issuance_hour: Hour ``H`` in UTC, truncated to the hour.
         d_max_hours: Maximum trip duration that defines the finalization lag.
-        product_horizon: Number of retained hourly steps (default 168).
+        product_horizon: Number of retained hourly steps (default 168 for
+            reusable callers; the forecast config sets 672).
     """
 
     issuance_hour: datetime
@@ -59,7 +62,7 @@ class ForecastOrigin:
 
     @property
     def raw_steps(self) -> int:
-        """Return the raw prediction horizon, ``D_max + 1 + 168``."""
+        """Return the raw prediction horizon, ``D_max + 1 + product_horizon``."""
         return self.d_max_hours + 1 + self.product_horizon
 
     @classmethod
@@ -91,7 +94,7 @@ def forecast_path(
     id_col: str = "unique_id",
     time_col: str = "ds",
 ) -> pd.DataFrame:
-    """Predict ``171`` steps and keep the last ``168`` per series.
+    """Predict ``product_horizon + D_max + 1`` steps and keep the last ``product_horizon``.
 
     Args:
         forecast: A fitted ``mlforecast.MLForecast``-compatible object with
@@ -103,7 +106,7 @@ def forecast_path(
         time_col: Timestamp column.
 
     Returns:
-        The product frame with one row per series and ``h = 0..167``; interval
+        The product frame with one row per series and ``h = 0..product_horizon-1``; interval
         columns from ``mlforecast`` are preserved.
 
     Raises:

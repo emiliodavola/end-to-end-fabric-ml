@@ -83,3 +83,35 @@ def test_ambiguous_model_is_rejected() -> None:
     forecast.models_ = {"first": object(), "second": object()}
     product: pd.DataFrame = forecast_path(forecast, origin, model_name="champion")
     assert "champion" in product.columns
+
+
+def test_four_week_origin_uses_675_raw_steps() -> None:
+    """The configured 672-hour product predicts 675 raw steps."""
+    origin: ForecastOrigin = ForecastOrigin(
+        issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC), product_horizon=672
+    )
+    assert origin.raw_steps == 675
+
+
+def test_forecast_path_keeps_the_four_week_product() -> None:
+    """675 raw steps are sliced to the last 672 hours, starting at H+1."""
+    origin: ForecastOrigin = ForecastOrigin(
+        issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC), product_horizon=672
+    )
+    start: datetime = origin.last_finalized + timedelta(hours=1)
+    product: pd.DataFrame = forecast_path(FakeForecast(675, start), origin)
+    assert len(product) == 2 * 672
+    assert set(product["h"]) == set(range(672))
+    for _, group in product.groupby("unique_id"):
+        assert group["ds"].iloc[0] == pd.Timestamp(origin.first_target)
+        assert group["ds"].iloc[-1] == pd.Timestamp(origin.first_target) + pd.Timedelta(hours=671)
+
+
+def test_674_raw_steps_are_rejected_for_the_four_week_product() -> None:
+    """A raw horizon shorter than 675 is rejected by the alignment check."""
+    origin: ForecastOrigin = ForecastOrigin(
+        issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC), product_horizon=672
+    )
+    start: datetime = origin.last_finalized + timedelta(hours=1)
+    with pytest.raises(ValueError):
+        forecast_path(FakeForecast(674, start), origin)

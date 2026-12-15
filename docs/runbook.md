@@ -54,14 +54,13 @@
   `ws_dataplatform_dev.lh_gold.dbo.gold_features` and `...gold_demand_hourly` and writes
   `analytics_smoke` + `summary.json`; `Validate_Analytics` passed (4 services, 1,830,528 features,
   262,816 hourly rows, totals match). No gold data is copied.
-- **Forecast (analytics workspace)**: `Forecast_Environment` published on Runtime 2.0;
-  `Train_Forecast` smoke/calibration registered `B_postcovid`/`xgb` (version 4) and
-  `forecast_calibration` (5,376 rows); the full-budget run (2026-12-07) registered
-  `B_postcovid`/`lgb` (version 6) and rewrote `forecast_calibration` (5,376 rows); `Serve_Forecast`
-  issued 880 rows for origin `2026-08-01 06:00`, wrote `forecast_watermark`, exposed
-  `gold_predictions` through the `lh_gold` shortcut and is scheduled hourly. The August evaluation
-  is pending the replay (D9). The configured product horizon is **672 h (4 weeks, D40)**; the live
-  v6 is the 168-hour product until the retrain runs.
+- **Forecast (analytics workspace)**: `Forecast_Environment` published on Runtime 2.0; the
+  registered model is `demand`. The 2026-12-15 full-budget run (`raw_steps=675`) registered
+  `demand` v4 (`B_postcovid`/`enet`); the D22 guard retained `Production` at `demand` v3
+  (`B_postcovid`/`enet`, also tuned at `raw_steps=675`). The August walk-forward is `status=ok`
+  (MASE mean 0.268; WAPE hour 0.086). `Serve_Forecast` is scheduled hourly, exposes
+  `gold_predictions` through the `lh_gold` shortcut and emits the **672 h (4 weeks, D40)** product:
+  latest origin `2026-09-01 06:00` with 672 hour + 28 day + 4 week nodes.
 - **Replay**: August 2026 is not bulk-ingested; it is produced by the 15-minute replay (D9). The
   `Prepare_Replay`/`Replay_Month` notebooks, the `gold_replay_ledger`/`gold_replay_watermark`/
   `gold_replay_clock` tables and the 30-minute schedule are live; the accelerated pass is complete
@@ -1062,11 +1061,12 @@ expressed in Git and must be enabled once:
       targeted green T4 (2026-07-01, hours 00-03) is exact. The full-month T4 is an optional long run.
 - [x] Drop the `*_replay_test` / `*_t4_*` tables after diagnosis (33 dropped 2026-12-15; production
       tables intact).
-- [ ] Evaluate the full-budget champion on August (#36): the replay produced the live month; the
-      full-budget run is in progress (2026-12-15).
-- [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
-      windows and schedule it with `--item monitor`; live alerts start once a promoted champion has
-      a baseline (the Train run writes it).
+- [x] Evaluate the full-budget champion on August (#36): full-budget run completed 2026-12-15;
+      candidate `demand` v4 retained by the D22 guard (Production stays `demand` v3); August
+      MASE mean 0.268, WAPE hour 0.086.
+- [x] Run and schedule `Monitor_Forecast`: `gold_monitoring` has 32 windows for serving version 3
+      (baseline backfilled for v3), status ok, one fhvhv alert on 2026-08-31 with
+      `retrain_requested`; hourly schedule `ae2f96e6`.
 - [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
       monitor already persists `retrain_requested` with its context.
 - [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
@@ -1080,8 +1080,8 @@ expressed in Git and must be enabled once:
 
 ## Open decisions
 
-- August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, trained 2026-12-07); the
-  replay (D9) must produce the live month first.
+- Retraining dispatch for the `retrain_requested` fhvhv alert (2026-08-31) to the challenger
+  pipeline (#36); the monitor persists the request with its context.
 - Gold feature expansion: the initial contract is D36. Holiday/UNGA-week features need a committed
   reference calendar, and a stage switch for feature-only rebuilds is a follow-up.
 - Scheduler overlap behavior (the scheduler supports 1–720 min; there is no automatic

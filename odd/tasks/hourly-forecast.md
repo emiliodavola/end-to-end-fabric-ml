@@ -1,7 +1,7 @@
 # Hourly 168-hour forecast — ODD feature
 
 > **Revised 2026-12-08 (D40):** the product horizon is now 672 h (4 weeks). The 168-hour spec
-> below is the original contract; the retrain is pending.
+> below is the original contract; the 672 h retrain ran on 2026-12-15 (see L8).
 
 Objective: deliver #27 and its open children #29, #30, #31, #32 on top of the #28 contract.
 Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test runner:
@@ -128,3 +128,11 @@ full-budget job reran to completion: `status=ok`, champion `B_postcovid`/`lgb` v
 `load_check_rows=684`, `calibration_rows=5,376`. `Production` and `forecast_calibration` now belong
 to the same champion; the xgb→lgb family change is what triggered the original dtype mismatch.
 August remains pending the replay (D9). PR #45 carries the code and docs fix.
+
+L8 (2026-12-15): #57 live completion verified. `Production` is `demand` v3 (`B_postcovid`/`enet`,
+run `24364aaf-1694-4a9a-a74d-d4cac64289a3`, tuned at `raw_steps=675` / `product_horizon=672`,
+`smoke=False`); the 2026-12-15 full-budget run registered `demand` v4 (also 675/672) and the D22
+guard retained v3 (margin). The live `gold_predictions` latest origin `2026-09-01 06:00` has 672
+hour + 28 day + 4 week nodes (5 series x 672/28/4). `Monitor_Forecast` is live with an hourly
+schedule (baseline backfilled for the serving v3) and recorded 32 windows; it flagged fhvhv on
+2026-08-31 and persisted `retrain_requested`. Horizon docstrings/tests were aligned to 672 (this PR).

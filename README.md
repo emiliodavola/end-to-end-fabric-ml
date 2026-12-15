@@ -74,18 +74,19 @@ wrapped script exists.
 
 The platform, the three-lakehouse medallion, the analytics consumer and the hourly forecast serving
 are implemented and validated; the external Streamlit dashboard reads `gold_predictions` from the
-SQL endpoint. The product horizon is configured at **4 weeks (672 h, D40)**; the live v6 champion
-is still the 168-hour model until the retrain runs.
+SQL endpoint. The product horizon is **4 weeks (672 h, D40)**; the live serving emits the 672-hour
+product (672 hour + 28 day + 4 week nodes) and the `Production` champion (`demand` v3) was
+tuned with `raw_steps=675`.
 
 - **Dataset and target**: NYC TLC `completed_trips` per channel × hour, critical-path ingestion
   2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
   [decision record](docs/architecture-decisions.md) and the
   [dataset notes](docs/nyc-tlc-dataset-notes.md).
-- **Open**: the August evaluation, interval calibration, the live monitoring deployment, dashboard
-  hosting, and the 4-week retrain. The August replay completed on 2026-12-13; the cross-month stray
-  fix (#72) restores the dropped trips and makes the replay match the bulk gold. Monitoring
-  (`Monitor_Forecast`, `gold_monitoring`, guarded promotion) is implemented and unit-tested; its live
-  alerts and holdout validation wait for the August evaluation.
+- **Open**: interval calibration (#70), the retraining dispatch to the challenger pipeline, dashboard
+  hosting, and the trial close (#39/D26). The August replay completed on 2026-12-13; the cross-month
+  stray fix (#72) restored the dropped trips and makes the replay match the bulk gold. The August
+  evaluation ran on 2026-12-15 (champion retained by the D22 guard) and `Monitor_Forecast` is live on
+  the hourly schedule.
 - **Current state, verified commands and gotchas**: [`docs/runbook.md`](docs/runbook.md).
 
 ## Security
