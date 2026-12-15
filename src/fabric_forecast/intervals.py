@@ -1,9 +1,9 @@
 """Interval evaluation: empirical coverage, width and pinball loss.
 
-The 168-hour product ships conformal 85/90 intervals. These metrics answer
-whether the intervals are calibrated: empirical coverage should be close to the
-nominal level, and the pinball loss should be low. The module is pure; the SQL
-read lives in ``scripts/evaluate_intervals.py``.
+The forecast product ships conformal 85/90 intervals for every configured horizon.
+These metrics answer whether the intervals are calibrated: empirical coverage should
+be close to the nominal level, and the pinball loss should be low. The module is pure;
+the SQL read lives in ``scripts/evaluate_intervals.py``.
 """
 
 from __future__ import annotations
