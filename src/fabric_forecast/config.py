@@ -19,6 +19,7 @@ VALID_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 VALID_LEVELS: tuple[str, ...] = ("hour", "day", "week")
 VALID_RECONCILIATIONS: tuple[str, ...] = ("bottom_up", "mint_ols")
 VALID_CV_MODES: tuple[str, ...] = ("rolling",)
+VALID_INTERVAL_METHODS: tuple[str, ...] = ("legacy", "origin_bootstrap_v1")
 REQUIRED_TUNING_BUDGETS: tuple[str, ...] = ("smoke", "full")
 PRODUCT_HORIZON_HOURS: int = 168
 D_MAX_HOURS: int = 2
@@ -47,6 +48,19 @@ class CrossValidation:
     n_windows: int
     step_size: int
     mode: str
+
+
+@dataclass(frozen=True)
+class IntervalCalibration:
+    """Origin-bootstrap interval calibration settings (#70)."""
+
+    method: str
+    origins: int
+    refit_weeks: int
+    samples: int
+    seed: int
+    min_origins: int
+    holdout_fraction: float
 
 
 @dataclass(frozen=True)
@@ -79,6 +93,7 @@ class ForecastConfig:
     raw_steps: int
     product_horizon: int
     intervals: tuple[int, ...]
+    interval_calibration: IntervalCalibration
     cv: CrossValidation
     selection: Selection
     splits: dict[str, SplitScheme]
@@ -237,6 +252,44 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
     if not set(intervals) <= {85, 90}:
         raise ValueError("'intervals' must be a subset of [85, 90]")
 
+    calibration_raw: Any = raw.get("interval_calibration")
+    if calibration_raw is None:
+        interval_calibration = IntervalCalibration(
+            method="legacy",
+            origins=104,
+            refit_weeks=13,
+            samples=2000,
+            seed=20260801,
+            min_origins=60,
+            holdout_fraction=0.2,
+        )
+    else:
+        calibration: Mapping[str, Any] = _mapping(raw, "interval_calibration")
+        method: str = str(calibration.get("method", ""))
+        if method not in VALID_INTERVAL_METHODS:
+            raise ValueError(
+                f"'interval_calibration.method' must be one of {VALID_INTERVAL_METHODS}"
+            )
+        seed_raw: Any = calibration.get("seed")
+        if not isinstance(seed_raw, int) or isinstance(seed_raw, bool) or seed_raw < 0:
+            raise ValueError("'interval_calibration.seed' must be a non-negative integer")
+        fraction_raw: Any = calibration.get("holdout_fraction")
+        if (
+            not isinstance(fraction_raw, (int, float))
+            or isinstance(fraction_raw, bool)
+            or not 0.0 < float(fraction_raw) < 1.0
+        ):
+            raise ValueError("'interval_calibration.holdout_fraction' must be between 0 and 1")
+        interval_calibration = IntervalCalibration(
+            method=method,
+            origins=_positive_int(calibration, "origins"),
+            refit_weeks=_positive_int(calibration, "refit_weeks"),
+            samples=_positive_int(calibration, "samples"),
+            seed=seed_raw,
+            min_origins=_positive_int(calibration, "min_origins"),
+            holdout_fraction=float(fraction_raw),
+        )
+
     cv_raw: Mapping[str, Any] = _mapping(raw, "cv")
     cv: CrossValidation = CrossValidation(
         n_windows=_positive_int(cv_raw, "n_windows"),
@@ -289,6 +342,7 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
         raw_steps=raw_steps,
         product_horizon=product_horizon,
         intervals=intervals,
+        interval_calibration=interval_calibration,
         cv=cv,
         selection=selection,
         splits=splits,

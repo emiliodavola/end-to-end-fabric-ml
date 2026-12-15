@@ -91,3 +91,32 @@ def test_missing_selection_split_is_rejected() -> None:
     raw["selection"]["schemes"] = ["D_unknown"]
     with pytest.raises(ValueError):
         parse_forecast_config(raw)
+
+
+def test_committed_interval_calibration_contract() -> None:
+    """The committed file encodes the #70 interval calibration defaults."""
+    config: ForecastConfig = load_forecast_config(CONFIG)
+    calibration = config.interval_calibration
+    assert calibration.method == "origin_bootstrap_v1"
+    assert calibration.origins == 104
+    assert calibration.refit_weeks == 13
+    assert calibration.samples == 2000
+    assert calibration.seed == 20260801
+    assert calibration.min_origins == 60
+    assert calibration.holdout_fraction == 0.2
+
+
+def test_invalid_interval_calibration_is_rejected() -> None:
+    """Unknown methods and out-of-range holdout fractions are rejected."""
+    raw: dict[str, Any] = raw_config()
+    raw["interval_calibration"]["method"] = "bogus"
+    with pytest.raises(ValueError):
+        parse_forecast_config(raw)
+    raw = raw_config()
+    raw["interval_calibration"]["holdout_fraction"] = 1.5
+    with pytest.raises(ValueError):
+        parse_forecast_config(raw)
+    raw = raw_config()
+    raw["interval_calibration"]["seed"] = -1
+    with pytest.raises(ValueError):
+        parse_forecast_config(raw)
