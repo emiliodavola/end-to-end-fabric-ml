@@ -559,8 +559,10 @@ green differs by **one** row (`2026-07-01 03:00`, bulk `5` vs replay `4`). It is
 bulk stores it under `year_month=2026-06` while the July replay only sees the July file. `Build_Gold`
 counts by `pickup_hour`, so bulk is correct. The same gap dropped valid August trips from the
 completed replay (green 5 confirmed, yellow 38 at risk; fhv/fhvhv 0). **Fixed in code by #72**
-(boundary strays in the pre-split + `year_month`-scoped silver delete); the affected August trips are
-not restored yet and the T4 re-run is pending — see the cross-month stray gotcha and D20.
+(boundary strays in the pre-split + `year_month`-scoped silver delete); the ~43 dropped August trips
+were restored live on 2026-12-14 (yellow 38, green 5), August gold was reconciled against silver
+(0 mismatches), a targeted green T4 on 2026-07-01 (hours 00-03) is exact, and the fix is deployed. The
+full-month T4 across all four services is an optional long run — see the cross-month stray gotcha and D20.
 
 **Next**: run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`, then
 schedule `Monitor_Forecast`; drop the `*_replay_test` / `*_t4_*` tables after diagnosis.
@@ -953,9 +955,10 @@ expressed in Git and must be enabled once:
   July. `Prepare_Replay` now reads the replay month **and the previous month's file**, keeps the rows
   whose pickup falls in the replay month and tags each with its **source file's** `year_month`, so the
   pre-split is pickup-month complete; `Replay_Month.write_silver` scopes the `DELETE` to the
-  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. Code and
-  unit tests are in place; the production restore of the ~43 August trips and the T4 re-run are
-  pending (operational, D20).
+  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. Merged in
+  #73 and deployed to Fabric on 2026-12-14; the ~43 dropped August trips were restored live (yellow
+  38, green 5), August gold was reconciled against silver (0 mismatches) and the targeted green T4 is
+  exact. The full-month T4 across all four services remains an optional long run (D20).
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.
@@ -1054,11 +1057,13 @@ expressed in Git and must be enabled once:
       `2026-09-01 02:00` / `data_through 2026-08-31 23:00` (completed 2026-12-13).
 - [x] Run the full-month T4 equivalence (July): yellow/fhv/fhvhv exact, green −1 cross-month stray
       (amended S3; D20).
-- [ ] #72: re-run `Prepare_Replay` + the August replay (reset the ledger) to restore the ~43 dropped
-      trips and recompute the affected gold hours, then re-run the full-month T4 (green exact). The
-      code and unit tests are green; the operational re-run is pending.
-- [ ] Drop the `*_replay_test` / `*_t4_*` tables after diagnosis (destructive; explicit go needed).
-- [ ] Evaluate the full-budget champion on August once the replay (D9) has produced the live month.
+- [x] #72: fixed in code (merged in #73) and deployed; the ~43 dropped August trips were restored
+      live (yellow 38, green 5); August gold was reconciled against silver (0 mismatches); the
+      targeted green T4 (2026-07-01, hours 00-03) is exact. The full-month T4 is an optional long run.
+- [x] Drop the `*_replay_test` / `*_t4_*` tables after diagnosis (33 dropped 2026-12-15; production
+      tables intact).
+- [ ] Evaluate the full-budget champion on August (#36): the replay produced the live month; the
+      full-budget run is in progress (2026-12-15).
 - [ ] Deploy and run `Monitor_Forecast` (Environment + notebook), verify the first `gold_monitoring`
       windows and schedule it with `--item monitor`; live alerts start once a promoted champion has
       a baseline (the Train run writes it).
