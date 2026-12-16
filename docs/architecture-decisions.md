@@ -219,8 +219,8 @@ happened and cannot separate "nobody asked" from "no car was available".
 - **Borough is dropped from phase 1.** A trip has two geographies; with no vehicle ID the
   destination borough has no downstream consumer; fhv has 80.6 % null pickup zones; and dropping
   it makes every channel viable.
-- **Forecast horizon: 168 hours (7 days), refreshed hourly.** The product always forecasts `t`
-  periods, `t` = 7 days and their hours (D23).
+- **Forecast horizon: 672 hours (4 weeks), refreshed hourly (D40; originally 168 h/D23).**
+  The product always forecasts `t` periods, `t` = 28 days and their hours.
 
 ### D5 — No target rescaling `[decided]`
 
@@ -360,8 +360,9 @@ non-overlapping 24-hour UTC windows (never summed across channels, D21), with `r
 out-of-sample `val` windows persisted in `forecast_monitoring_baseline` and filtered by the serving
 `registered_version`. `Monitor_Forecast` writes `gold_monitoring`, excludes incomplete windows
 from the alert (pipeline outage), and persists `retrain_requested` with its context. Dispatch of
-the challenger run stays CLI/schedule-owned and waits for the challenger pipeline (#36), which is
-blocked by the August replay (#35); the pure alert and trigger rules are covered by the D32 tests.
+the challenger run stays CLI/schedule-owned and remains the open integration step; the August
+replay is complete (2026-12-13), the monitor is live, and the pure alert and trigger rules are
+covered by the D32 tests.
 
 ### D11 — Anti-clickops map `[decided]`
 
@@ -565,12 +566,13 @@ and an unavailable champion baseline never promote. A retained candidate moves t
 summary keeps `champion` at the serving version and records `candidate`, `promotion` and
 `champion_prev`. On a promotion the previous version is archived and recorded for rollback; the
 alias-based form of `champion_prev` still waits for #42 because Fabric returns 404 on aliases. The
-live holdout validation stays pending the August replay (#35).
+live holdout validation completed on 2026-12-15 (candidate v4 retained) and again on 2026-12-16
+(candidate v5 retained); the August replay is complete (2026-12-13).
 
 ### D23 — Forecast product: a 168-hour path, issued hourly `[revised by D40]`
 
 > Revised 2026-12-08 by D40: the horizon is now 672 h (4 weeks). The 168-hour contract below is
-> historical; the retrain is pending.
+> historical; the 672-hour retrain and serving are live (2026-12-15/16).
 
 The product is a **168-hour forecast** (7 days), refreshed **hourly**; the daily issuance is
 retired as a misread of the product cadence.
@@ -605,17 +607,17 @@ retired as a misread of the product cadence.
   The library reconciles cross-sectionally with a **held-out calibration window** (actuals plus
   fitted values), then sums the cross-sectionally reconciled conformal sample paths over exact
   24 h / 168 h blocks and takes empirical quantiles for the day and week levels. This keeps the
-  intervals conformal and the points coherent; `Bootstrap` remains out of scope. #70 adds an
-  origin-bootstrap method (`origin_bootstrap_v1`) with coherent simulated paths and marginal
-  per-node quantiles, selected from the training summary/config; the legacy method remains
-  available during the migration.
+  legacy intervals conformal and the points coherent; `Bootstrap` remains out of scope for that
+  path. #70 adds an origin-bootstrap method (`origin_bootstrap_v1`) with coherent simulated paths
+  and marginal per-node quantiles, selected from the training summary/config; it is live since
+  2026-12-16 and the legacy method remains selectable.
 - **Serving**: the hourly batch pipeline writes `gold_predictions` to `lh_analytics`; `lh_gold`
   exposes it through a shortcut (no copy, D6). The table is partitioned by local date/hour
   (America/New_York) for consumers; the model axis and `origin` stay UTC to avoid DST gaps. The
   job is gated by `forecast_watermark` (origin key, lease) and is idempotent by origin; a stale gold
   table makes the forecast lag (`lag_minutes`/`lag_alert`) instead of blocking on the replay. The
   real-time endpoint is optional and limited to a native point model (LightGBM/XGBoost/sklearn);
-  the reconciled 168-hour path with intervals stays batch.
+  the reconciled 672-hour path with intervals stays batch.
 - **Evaluation**: D21's rolling-origin protocol (weekly origins) remains the selection and
   promotion benchmark; the hourly refresh is the operational cadence.
 
@@ -680,7 +682,7 @@ The team is one person. Only the critical path is in scope:
 1. Verify (months, etags, OneLake limit, scheduler limits).
 2. Ingest 2019-02 → 2026-07 and build silver; August is produced by the replay.
 3. Gold hourly + daily, point-in-time features, lag-7 baseline.
-4. Model: the 168-hour path (D23), windows W1–W3.
+4. Model: the 672-hour path (D40; originally 168 h/D23), windows W1–W3.
 5. Real-time August replay (or replay-what-fits + backtest if the build slips).
 6. Close: export and reproducibility drill.
 
@@ -717,7 +719,7 @@ Three schedules plus maintenance, all created through the REST scheduler API (no
 | Schedule | Cadence | Purpose | Ref |
 |---|---|---|---|
 | Replay pipeline | every 15 min (primary; Phase 0-confirmed, adaptive fallback) | one `bronze_slice` → silver → gold cycle | D9 |
-| Forecast issuance | hourly, `localTimeZoneId = Eastern Standard Time` | one 168-hour forecast path per hour | D23 |
+| Forecast issuance | hourly, `localTimeZoneId = Eastern Standard Time` | one 672-hour forecast path per hour | D23, D40 |
 | Retraining | on demand, invoked by the monitor when the trigger fires | `train-challenger` → `staging` → guarded promote | D10, D22 |
 | Maintenance | daily | `OPTIMIZE` / `VACUUM` on the Delta tables | D27 |
 
@@ -964,8 +966,10 @@ Consequences:
   calibration residuals (day/week) and the cross-sectional `hierarchicalforecast` conformal (hour);
   #70 (absorbs #41) adds the coherent origin-bootstrap (`origin_bootstrap_v1`) with rolling-origin
   residuals in `forecast_interval_residuals`, a per-combination report and grouping by `h`,
-  `hour_of_day`, `weekday_iso`, `level` and `series`. Interval bounds are marginal per node and are
-  not required to be coherent; coherence applies to points and simulated paths.
+  `hour_of_day`, `weekday_iso`, `level` and `series`; it is live since 2026-12-16 (overall cov85
+  0.861 / cov90 0.910, pinball below legacy; yellow day/week over-cover slightly). Interval bounds
+  are marginal per node and are not required to be coherent; coherence applies to points and
+  simulated paths.
 - **Model name.** The registered model is `demand`; the name is a label, not the horizon.
 - **Gold features.** `gold_features` stays a 168-hour evaluation/serving contract (D23/D36); it is
   not the model input.
@@ -983,13 +987,15 @@ Consequences:
   in the product; D4/D23).
 - **Finality**: `y_{c,h}` is final at `h + 1 h + D_max`. The last finalized hour at issuance `H` is
   `f = H − D_max − 1 h`.
-- **Forecast**: issued hourly at `H`; product window `H+1…H+168`; horizons `h = 0…167`;
+- **Forecast**: issued hourly at `H`; product window `H+1…H+672`; horizons `h = 0…671`;
   `ŷ_{c,H+1+h}`.
 - **Features**: the model uses `mlforecast` internal origin-relative lags, rolling transforms and
   date features over the series (#28); `gold_features` remains the evaluation contract.
 - **Distribution**: `Y_{c,t} | x ~ Tweedie` or negative binomial with mean `μ_{c,t}`; the
   gradient-boosted model uses a count-appropriate objective (D5). Day and week levels are sums of
-  the hourly means; intervals are conformal 85/90 (base + reconciled; D23/#28), not simulation.
+  the hourly means; intervals are 85/90: the legacy path is conformal (base + reconciled;
+  D23/#28), while the live `origin_bootstrap_v1` method simulates coherent paths and takes
+  marginal per-node quantiles.
 - **Metrics**: `MASE_c = mean|y − ŷ| / mean_train|y_t − y_{t−168}|`; `WAPE = Σ|y − ŷ| / Σ y`;
   pinball `ρ_τ` for τ ∈ {0.1, 0.5, 0.9}.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
@@ -1002,7 +1008,7 @@ Consequences:
 | 0. Verify | 12-01 → 12-05 | Months/etags for the full 2019-02 → 2026-07 range (manifest built programmatically, one HEAD per month), OneLake limit, scheduler limits/identity (confirm the 15-minute cadence and overlap behavior), benchmark 1 and 10 cycles | Questions in §7 resolved; measured cycle cost |
 | 1. Ingest + silver | 12-06 → 12-12 | `bootstrap`, `deploy`, ingest 2019-02 → 2026-07 into per-service `bronze_<service>` tables, silver with flags and the schema matrix | Silver reconciles with bronze per month and service |
 | 2. Gold + baselines | 12-13 → 12-18 | Hourly and daily gold with the DST grid, origin-relative features, lag-7 baseline, leakage test | total − Σ channels = 0; day − Σ hours = 0; leakage test passes |
-| 3. Model | 12-19 → 12-21 | 168-hour hourly path, `AutoMLForecast` tuning, hierarchical reconciliation, conformal 85/90 intervals | MASE per channel beats lag-7 on val |
+| 3. Model | 12-19 → 12-21 | 672-hour hourly path (D40), `AutoMLForecast` tuning, hierarchical reconciliation, 85/90 intervals (legacy conformal; live origin bootstrap) | MASE per channel beats lag-7 on val |
 | 4. Monitoring | 12-22 → 12-23 | `R_k`, calibrate δ/N, trigger tests via fault injection on the August replay, staging/champion | Trigger fires on injected faults and stays quiet on normal August weeks |
 | 5. Real-time replay | **12-24 → 01-18** | As many August days as fit (26 days = 2,496 cycles); the rest by backtest | Ledger complete; retraining decision recorded |
 | 6. Close | 01-19 → 01-20 | Report, scheduled export, `destroy` + `bootstrap` + `deploy` drill | Reproducibility demonstrated |
@@ -1052,7 +1058,7 @@ scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
 scripts/schedule_forecast.py  # hourly Serve_Forecast schedule
 scripts/versions.py     # Fabric platform version snapshot
 scripts/ingest.py       # planned: read manifest, land files
-scripts/replay.py       # replay ledger + slot planner (tested); the Fabric pipeline is pending
+scripts/replay.py       # replay ledger + slot planner; replay completed 2026-12-13
 scripts/status.py       # read-only workspace/items/runs/serving summary
 scripts/destroy.py      # guarded workspace teardown (exact name + --yes)
 scripts/dashboard.py    # dashboard data contract over the SQL endpoint
@@ -1068,8 +1074,9 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 
 ## 7. Open items
 
-- [ ] August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, `SMOKE = False`,
-      trained 2026-12-07); the replay (D9) must produce the live month first.
+- [x] August evaluation of the full-budget champion (`B_postcovid`/`lgb` v6, `SMOKE = False`,
+      trained 2026-12-07) completed 2026-12-15: candidate `demand` v4 retained by the D22 guard
+      (Production stays `demand` v3); August MASE mean 0.268, WAPE hour 0.086.
 - [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB); the 2011–2019 backfill is descoped (D39).
 - [ ] Scheduler limits for the replay (verify in Phase 0): minimum interval, overlap behavior,
       identity without an operator, ForEach limits. A notebook can be scheduled directly (the
@@ -1081,9 +1088,9 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
       implemented in `app/`; not hosted in Fabric).
 - [x] Zone flow: **deferred** (2026-12-07); it stays an exploration notebook and does not ship as a
       gold artifact in phase 1.
-- [ ] Interval calibration: measure coverage/pinball on the live holdout and roll out the #70
-      origin-bootstrap method; the legacy residuals are still pooled across the 8-week path until
-      then.
+- [x] Interval calibration: origin-bootstrap (#70) live since 2026-12-16; overall cov85 0.861 /
+      cov90 0.910 pass, pinball below legacy; yellow day/week over-cover slightly (see
+      `docs/interval-calibration.md`).
 - [ ] Hosting for the external dashboard (local today; D13 keeps it outside Fabric).
 
 ## 8. Glossary
@@ -1095,7 +1102,7 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 - **Origin**: the instant a forecast is issued. Features may only use data before it.
 - **Origin-relative feature**: a feature expressed from the origin (`y[o−k]`), valid for every
   horizon. A target-relative lag (`y[t−1]`) is only valid for `h = 0`.
-- **Horizon**: how many hours ahead a forecast goes. Here, 168 hours (7 days).
+- **Horizon**: how many hours ahead a forecast goes. Here, 672 hours (4 weeks, D40).
 - **Issuance**: one run that produces a forecast path. Here, once per hour, after the last
   finalized hour; the product window is `H+1…H+168` (D23/#28).
 - **DST**: daylight saving time; the clock shifts twice a year, so days are not always 24 hours.

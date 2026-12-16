@@ -5,8 +5,8 @@
 > the configuration under `conf/`. Where the prose docs and the code disagree, the code
 > wins; this diagram was read from the code, not from the other `.md` files.
 >
-> Branch scope: `feat/august-replay` (the August 15-minute replay is in progress).
-> Snapshot: 2026-12-09.
+> Branch scope: current `main` after #76 (origin-bootstrap intervals live).
+> Snapshot: 2026-12-16.
 
 ## Legend
 
@@ -101,13 +101,13 @@ flowchart LR
   SI --> BGO --> GO
   GO --> VGO
 
-  subgraph RP["August replay (#35 · D9/D20)"]
+  subgraph RP["August replay (#35 · D9/D20) — complete 2026-12-13"]
     PRE["Prepare_Replay<br/>download Aug, split per 15-min slot"]:::done
-    RA["Replay_August (slot | accelerated)<br/>chunk → silver delete+insert → gold MERGE"]:::partial
-    LED["gold_replay_ledger<br/>(slice_id,service) + lease"]:::partial
-    RWM["gold_replay_watermark<br/>per-service last written hour"]:::partial
+    RA["Replay_Month (slot | accelerated)<br/>chunk → silver delete+insert → gold MERGE"]:::done
+    LED["gold_replay_ledger<br/>(slice_id,service) + lease"]:::done
+    RWM["gold_replay_watermark<br/>per-service last written hour"]:::done
     CK["gold_replay_clock<br/>mode=replay · simulated_now"]:::done
-    VR["Validate_Replay<br/>2026-07 replay vs bulk"]:::partial
+    VR["Validate_Replay<br/>2026-07 replay vs bulk (full-month T4 optional)"]:::partial
   end
   BR -. August not bulk-ingested .-> PRE
   PRE --> RA
@@ -121,18 +121,20 @@ flowchart LR
   subgraph ANWS["ws_analytics_dev — consumer + forecast"]
     SMOKE["Analytics_Smoke → analytics_smoke"]:::done
     VANA["Validate_Analytics"]:::done
-    TR["Train_Forecast<br/>A_full/B_postcovid · AutoMLForecast<br/>lgb/xgb/cat/enet · select MASE/WAPE"]:::partial
-    MODEL["MLflow registry 'demand' → Production<br/>forecast_calibration (672h retrain pending)"]:::partial
+    TR["Train_Forecast<br/>AutoMLForecast · 672h · D22 guards<br/>interval residuals + report"]:::done
+    MODEL["MLflow registry 'demand' v3 → Production<br/>candidate v4/v5 retained (D22)"]:::done
     BASE["forecast_monitoring_baseline<br/>r0 per series/version"]:::done
-    SV["Serve_Forecast (hourly)<br/>H=f+3h · lease · 675→672 · reconcile · validate"]:::done
+    IR["forecast_interval_residuals<br/>+ interval_report (v3)"]:::done
+    SV["Serve_Forecast (hourly)<br/>H=f+3h · lease · 675→672 · origin_bootstrap_v1"]:::done
     PRED["gold_predictions (lh_analytics)"]:::done
-    MON["Monitor_Forecast<br/>R_k 24h · δ=20% · N=3 · DM + 7d cooldown"]:::partial
-    GMON["gold_monitoring + retrain_requested (persisted)"]:::partial
-    DISP["Retraining dispatch → challenger (#36)"]:::pending
+    MON["Monitor_Forecast<br/>R_k 24h · δ=20% · N=3 · DM + 7d cooldown"]:::done
+    GMON["gold_monitoring + retrain_requested (persisted)"]:::done
+    DISP["Retraining dispatch → challenger pipeline"]:::pending
   end
   GO --> SMOKE --> VANA
   GO --> TR --> MODEL --> SV
   TR --> BASE
+  TR --> IR --> SV
   GO --> SV --> PRED
   PRED --> MON
   GO --> MON
@@ -174,19 +176,22 @@ flowchart LR
   `gold_features` (full overwrite). `Validate_Gold` checks dims vs CSV, hourly↔silver
   reconciliation, total/daily coherence, DST handling and feature leakage.
 
-**August replay — live but not complete.**
+**August replay — complete (2026-12-13).**
 
 - `Prepare_Replay` downloads the four August monthly files and writes per-slot chunks to
   `Files/_replay/<service>/slice_label=...`.
-- `Replay_August` runs one `(service, slot)` data path: read the chunk, delete+insert the
-  canonical silver range, then MERGE the newly finalized hours
+- `Replay_Month` (renamed from `Replay_August`, #71) runs one `(service, slot)` data path: read
+  the chunk, delete+insert the canonical silver range, then MERGE the newly finalized hours
   (`h` final at `h + 1 h + D_max`) into `gold_demand_hourly`. It persists
   `gold_replay_ledger` (`pending|running|done|failed|missing|quarantined`, retry cap 3,
   lease via a `running` row), `gold_replay_watermark` (per-service last written hour) and
-  `gold_replay_clock` (`mode=replay`, simulated slot). Modes: `slot` and `accelerated`
-  (`REPLAY_START 2026-08-01T0000` → `REPLAY_END 2026-09-01T0245`).
+  `gold_replay_clock` (`mode=replay`, simulated slot). The accelerated pass completed
+  11,952/11,952 with `failed=0`; the final serving watermark is origin `2026-09-01 02:00` local
+  (`2026-09-01 06:00Z`) / `data_through 2026-08-31 23:00` local (`2026-09-01 03:00Z`).
 - `Validate_Replay` compares one month of replay tables against the bulk tables with
-  `exceptAll` both ways (gold) and per-service aggregates (silver).
+  `exceptAll` both ways (gold) and per-service aggregates (silver); the July T4 is exact for
+  yellow/fhv/fhvhv and the green cross-month stray was fixed by #72. The full-month T4 across all
+  four services remains an optional long run.
 
 **Analytics — forecast, serving and monitoring.**
 
@@ -196,48 +201,42 @@ flowchart LR
 - `Train_Forecast` builds the UTC model series, tunes `AutoMLForecast` per scheme
   (`A_full`, `B_postcovid`) over `lgb/xgb/cat/enet`, selects on `val` by MASE/WAPE, refits
   the winner on `train + val`, registers `demand`, and (on promotion) writes
-  `forecast_calibration`. It writes `forecast_monitoring_baseline` and the
-  `Files/_train_log/summary.json`. The August walk-forward + D22 guards run only when a
-  full product window exists — currently pending.
+  `forecast_calibration`. It writes `forecast_monitoring_baseline`, the rolling-origin
+  `forecast_interval_residuals` and `_train_log/interval_report.json`, and the
+  `Files/_train_log/summary.json` (recording `interval_method`). The August walk-forward +
+  D22 guards ran on a full window on 2026-12-15 (candidate v4 retained) and 2026-12-16
+  (candidate v5 retained; champion remains `demand` v3, 672 h).
 - `Serve_Forecast` derives `H = f + (D_max + 1)` from the last finalized hour, resolves the
   replay clock, takes a lease in `forecast_watermark`, updates the champion, predicts
   `raw_steps` and keeps the last `product_horizon`, reconciles cross-sectional + temporal,
+  applies `origin_bootstrap_v1` from the training summary with the served-version residuals,
   validates the schema, and writes `gold_predictions` (delete+insert by origin, partitioned
-  by local date/hour). It is scheduled hourly.
+  by local date/hour). It is scheduled hourly and live at origin `2026-09-01 06:00`.
 - `Monitor_Forecast` reads `gold_demand_hourly` + `gold_predictions` (latest origin per
   hour) + the baseline, computes `R_k` on 24 h windows, applies `δ=20%`, `N=3` and writes
-  `gold_monitoring`; `retrain_requested` is persisted but not dispatched.
+  `gold_monitoring` (32 windows for serving v3, hourly schedule `ae2f96e6`); `retrain_requested`
+  is persisted but the challenger dispatch is not wired.
 - The `gold_predictions` table is exposed in `lh_gold` through a OneLake shortcut; the local
   Streamlit dashboard and `scripts/evaluate_intervals.py` read it over the SQL endpoint.
 
 ## 4. What remains to finish it
 
-The gap is almost entirely **runtime validation**, not new features. Code exists for every
-stage marked green/amber; the missing outcome is a complete August month flowing through the
-replay so the forecast can be evaluated, monitored and promoted on real data.
+The replay, August evaluation, monitoring and origin-bootstrap intervals are live. What remains
+is integration, hosting and the trial close.
 
 ```mermaid
 flowchart LR
-  R["Finish the August replay<br/>full accelerated pass + serving watermark"]:::partial
-  EQ["Full-month 2026-07 equivalence<br/>(only the bounded 3-hour run passed)"]:::pending
-  H["Evaluate the champion on August<br/>(walk-forward + D22 guards)"]:::pending
-  M["Deploy · run · schedule Monitor_Forecast<br/>live alerts on a promoted champion"]:::pending
-  D["Retraining dispatch → challenger pipeline (#36)"]:::pending
-  RT["4-week (672 h) retrain (D40)<br/>mandatory; re-evaluate intervals"]:::pending
-  IV["Horizon-aware interval calibration (#41)<br/>coverage / pinball once actuals exist"]:::pending
+  D["Retraining dispatch → challenger pipeline"]:::pending
+  DASH["Dashboard hosting<br/>(local today)"]:::pending
+  T4["Optional full-month T4<br/>across all four services (D20)"]:::partial
+  TUNE["Interval calibration tuning follow-up<br/>(yellow day/week over-cover)"]:::partial
   CLOSE["Close: scheduled export + reproducibility drill<br/>+ OneLake footprint measurement"]:::pending
   FREEZE["Freeze 2027-01-20 · trial expiry ~2027-01-25"]:::manual
 
-  R --> EQ
-  R --> H
-  H --> RT
-  R --> IV
-  R --> M
-  M --> D
-  RT --> IV
-  RT --> CLOSE
-  IV --> CLOSE
   D --> CLOSE
+  DASH --> CLOSE
+  T4 -.-> CLOSE
+  TUNE -.-> CLOSE
   CLOSE --> FREEZE
 
   classDef done fill:#d4edda,stroke:#28a745,color:#155724;
@@ -248,21 +247,18 @@ flowchart LR
 
 | # | Remaining item | Evidence in code | Blocked by |
 |---|---|---|---|
-| 1 | Full August accelerated pass; serving watermark advances | `Replay_August` (`MODE=accelerated`), `gold_replay_watermark` | long run |
-| 2 | Full-month 2026-07 replay ≡ bulk | `Validate_Replay` (bounded 3 h passed) | run 2 |
-| 3 | August evaluation + guarded promotion | `Train_Forecast` `august_walk_forward`, `promotion_decision` | #1 (full 672 h window) |
-| 4 | Monitor live: deploy, run, schedule, real alerts | `Monitor_Forecast`, `schedule_forecast.py --item monitor` | promoted champion with baseline |
-| 5 | Retraining dispatch (#36) | `retrain_requested` persisted in `Monitor_Forecast` | #4 + replay |
-| 6 | 4-week (672 h) retrain (D40) | `conf/forecast.json` `product_horizon=672`; live v6 is 168 h | #3 |
-| 7 | Horizon-aware interval calibration (#41) | `src/fabric_forecast/intervals.py`, `reconcile.py` | #1 (actuals) |
-| 8 | Dashboard hosting (local today) | `app/streamlit_app.py`, `scripts/dashboard.py` | decision |
-| 9 | Reproducibility drill + scheduled export + OneLake measurement | `scripts/destroy.py` + `bootstrap.py` + `deploy.py` | replay finished |
-| 10 | Scheduler overlap / Phase-0 verification | `scripts/replay.py` lease, `conf` cadence | open decision |
-| 11 | GitHub UI security toggles (secret scanning, Dependabot, ruleset) | manual | manual |
+| 1 | Retraining dispatch to challenger pipeline | `retrain_requested` persisted in `Monitor_Forecast` | open decision |
+| 2 | Dashboard hosting (local today) | `app/streamlit_app.py`, `scripts/dashboard.py` | decision |
+| 3 | Close: scheduled export + reproducibility drill + OneLake measurement | `scripts/destroy.py` + `bootstrap.py` + `deploy.py` | decision/time |
+| 4 | Optional full-month T4 across all four services | `Validate_Replay` | optional long run |
+| 5 | Interval calibration tuning follow-up | `docs/interval-calibration.md` | optional (yellow day/week over-cover) |
+| 6 | Scheduler overlap / Phase-0 verification | `scripts/replay.py` lease, `conf` cadence | open decision |
+| 7 | GitHub UI security toggles (secret scanning, Dependabot, ruleset) | manual | manual |
 
 Already done and not on this list: the three-lakehouse medallion, the analytics consumer, the
-168-hour forecast (training v6, serving, watermark, shortcut, hourly schedule, dashboard),
-the status/destroy/versions tooling, and the code + tests for monitoring and the replay.
+August replay (11,952/11,952), the 672-hour retrain and live serving (`demand` v3), the August
+evaluation and guarded promotion, the hourly `Monitor_Forecast` schedule, the origin-bootstrap
+intervals (`origin_bootstrap_v1`, 2026-12-16), and the status/destroy/versions tooling.
 
 ## 5. How this diagram was derived (code references)
 
@@ -270,7 +266,7 @@ the status/destroy/versions tooling, and the code + tests for monitoring and the
 |---|---|
 | Control plane / deployment | `scripts/bootstrap.py`, `scripts/deploy.py`, `scripts/ml_registry.py`, `conf/*.toml` |
 | Bronze / Silver / Gold | `fabric/dataplatform/{bronze,silver,gold,ops}/**/notebook-content.py`, `scripts/gold_helpers.py` |
-| Replay | `fabric/dataplatform/ops/{Prepare_Replay,Replay_August,Validate_Replay}.Notebook/notebook-content.py`, `scripts/replay*.py` |
+| Replay | `fabric/dataplatform/ops/{Prepare_Replay,Replay_Month,Validate_Replay}.Notebook/notebook-content.py`, `scripts/replay*.py` |
 | Forecast core | `src/fabric_forecast/{config,horizon,series,tune,train,select,reconcile,schema,job,watermark,monitoring,intervals}.py` |
 | Train / Serve / Monitor | `fabric/analytics/ml/{Train_Forecast,Serve_Forecast,Monitor_Forecast}.Notebook/notebook-content.py` |
 | Scheduling | `scripts/schedule_forecast.py` |
