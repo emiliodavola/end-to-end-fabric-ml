@@ -1,13 +1,14 @@
-"""Data contract for the external forecast dashboard.
+"""Data contract and analytical helpers for the external forecast dashboard.
 
 The dashboard reads the reconciled path from the Fabric SQL analytics
-endpoint. This module owns the query and the DataFrame shape; the Streamlit UI
-lives in ``app/`` and is not imported here.
+endpoint. This module owns the queries, the DataFrame shapes and the pure
+analytics helpers; the Streamlit UI lives in ``app/`` and is not imported here.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pandas as pd
@@ -16,6 +17,9 @@ from sqlalchemy.engine import Engine
 
 DEFAULT_SCHEMA: str = "dbo"
 TABLE: str = "gold_predictions"
+GOLD_DEMAND_TABLE: str = "gold_demand_hourly"
+MONITORING_TABLE: str = "gold_monitoring"
+WATERMARK_TABLE: str = "forecast_watermark"
 DASHBOARD_COLUMNS: tuple[str, ...] = (
     "origin",
     "origin_local",
@@ -34,6 +38,56 @@ DASHBOARD_COLUMNS: tuple[str, ...] = (
     "run_id",
     "created_at",
 )
+ACTUAL_COLUMNS: tuple[str, ...] = ("origin", "series", "level", "h", "y")
+MONITORING_COLUMNS: tuple[str, ...] = (
+    "series",
+    "level",
+    "window_start",
+    "window_end",
+    "hours",
+    "actual",
+    "predicted",
+    "baseline",
+    "r_k",
+    "r0",
+    "threshold",
+    "breach",
+    "consecutive_breaches",
+    "alert",
+    "complete",
+    "dq_alert",
+    "dq_reason",
+    "model_uri",
+    "run_id",
+    "created_at",
+)
+WATERMARK_COLUMNS: tuple[str, ...] = (
+    "origin",
+    "data_through",
+    "issued_at",
+    "status",
+    "lag_minutes",
+    "run_id",
+    "lease_owner",
+    "lease_until",
+)
+LEVELS: tuple[str, ...] = ("hour", "day", "week")
+VIEWS: tuple[str, ...] = ("Forecast", "Accuracy", "Monitoring")
+SERIES_ORDER: tuple[str, ...] = ("total", "yellow", "green", "fhv", "fhvhv")
+LAG_ALERT_MINUTES: int = 90
+ACCURACY_COLUMNS: tuple[str, ...] = (
+    "y",
+    "y_hat",
+    "lo_85",
+    "hi_85",
+    "lo_90",
+    "hi_90",
+)
+PINBALL_QUANTILES: dict[int, tuple[float, float, float]] = {
+    85: (0.075, 0.5, 0.925),
+    90: (0.05, 0.5, 0.95),
+}
+_KPI_WINDOWS: dict[str, int | None] = {"hour": 24, "day": 7, "week": None}
 
 _SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LATEST_ORIGIN_TEMPLATE = "SELECT MAX(origin) AS origin FROM {table} WHERE variant = 'reconciled'"
@@ -49,10 +103,43 @@ _PREDICTIONS_TEMPLATE = """
     WHERE origin = :origin AND variant = 'reconciled'
     ORDER BY series, level, h
 """
+_ACTUALS_TEMPLATE = """
+    SELECT p.origin, p.series, p.level, p.h, SUM(a.trips) AS y
+    FROM {predictions} AS p
+    JOIN {actuals} AS a
+      ON a.pickup_hour >= p.target_start_local
+     AND a.pickup_hour < p.target_end_local
+     AND (p.series = 'total' OR a.service = p.series)
+    WHERE p.variant = 'reconciled' AND p.origin = :origin
+    GROUP BY p.origin, p.series, p.level, p.h
+    ORDER BY p.series, p.level, p.h
+"""
+_MONITORING_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY window_end"
+_WATERMARK_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY origin DESC"
+
+
+def qualified_table(name: str, schema: str = DEFAULT_SCHEMA) -> str:
+    """Return a validated qualified table name.
+
+    Args:
+        name: Table identifier.
+        schema: Schema name; an empty string uses the connection default.
+
+    Returns:
+        ``<schema>.<name>`` or ``<name>``.
+
+    Raises:
+        ValueError: If the schema is not a plain SQL identifier.
+    """
+    if not schema:
+        return name
+    if not _SCHEMA_PATTERN.match(schema):
+        raise ValueError(f"invalid schema identifier: {schema!r}")
+    return f"{schema}.{name}"
 
 
 def table_name(schema: str = DEFAULT_SCHEMA) -> str:
-    """Return the qualified table name.
+    """Return the qualified predictions table name.
 
     Args:
         schema: Schema name; an empty string uses the connection default.
@@ -63,11 +150,7 @@ def table_name(schema: str = DEFAULT_SCHEMA) -> str:
     Raises:
         ValueError: If the schema is not a plain SQL identifier.
     """
-    if not schema:
-        return TABLE
-    if not _SCHEMA_PATTERN.match(schema):
-        raise ValueError(f"invalid schema identifier: {schema!r}")
-    return f"{schema}.{TABLE}"
+    return qualified_table(TABLE, schema)
 
 
 def latest_origin(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> Any | None:
@@ -141,3 +224,447 @@ def load_predictions(
     if level is not None:
         frame = frame.loc[frame["level"] == level]
     return frame.loc[:, list(DASHBOARD_COLUMNS)].reset_index(drop=True)
+
+
+def load_actuals(
+    engine: Engine,
+    *,
+    origin: Any | None = None,
+    series: str | None = None,
+    level: str | None = None,
+    schema: str = DEFAULT_SCHEMA,
+) -> pd.DataFrame:
+    """Load observed demand per reconciled prediction row for one origin.
+
+    The join mirrors ``scripts/evaluate_intervals.py``: each prediction target
+    window aggregates ``gold_demand_hourly.trips`` for the matching channel
+    (``total`` sums all four channels).
+
+    Args:
+        engine: SQLAlchemy engine for the endpoint that exposes both tables.
+        origin: Origin to load; the newest reconciled origin when omitted.
+        series: Optional series filter.
+        level: Optional level filter.
+        schema: Schema that holds both tables.
+
+    Returns:
+        Columns ``origin``, ``series``, ``level``, ``h`` and ``y``; empty when
+        there is no overlapping actual data.
+    """
+    target: Any = origin if origin is not None else latest_origin(engine, schema=schema)
+    if target is None:
+        return pd.DataFrame(columns=list(ACTUAL_COLUMNS))
+    query = text(
+        _ACTUALS_TEMPLATE.format(
+            predictions=table_name(schema),
+            actuals=qualified_table(GOLD_DEMAND_TABLE, schema),
+        )
+    )
+    with engine.connect() as connection:
+        frame: pd.DataFrame = pd.read_sql(query, connection, params={"origin": target})
+    if frame.empty:
+        return pd.DataFrame(columns=list(ACTUAL_COLUMNS))
+    frame["y"] = pd.to_numeric(frame["y"], errors="coerce")
+    if series is not None:
+        frame = frame.loc[frame["series"] == series]
+    if level is not None:
+        frame = frame.loc[frame["level"] == level]
+    return frame.loc[:, list(ACTUAL_COLUMNS)].reset_index(drop=True)
+
+
+def attach_actuals(predictions: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
+    """Left-join observed demand onto prediction rows by series, level and horizon.
+
+    Args:
+        predictions: Prediction rows with the key columns.
+        actuals: Rows from :func:`load_actuals`.
+
+    Returns:
+        Prediction rows with an added ``y`` column (NaN where no actual exists).
+    """
+    if predictions.empty:
+        result: pd.DataFrame = predictions.copy()
+        result["y"] = pd.Series(dtype="float64")
+        return result
+    if actuals.empty:
+        result = predictions.copy()
+        result["y"] = float("nan")
+        return result
+    y_values: pd.DataFrame = actuals.loc[:, ["origin", "series", "level", "h", "y"]]
+    merged: pd.DataFrame = predictions.drop(columns=["y"], errors="ignore").merge(
+        y_values,
+        on=["origin", "series", "level", "h"],
+        how="left",
+        validate="many_to_one",
+    )
+    return merged
+
+
+def load_monitoring(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
+    """Load the persisted monitoring windows.
+
+    Args:
+        engine: SQLAlchemy engine that exposes ``gold_monitoring``.
+        schema: Schema that holds the table.
+
+    Returns:
+        The monitoring rows in stable column order; empty when there are none.
+
+    Raises:
+        ValueError: If the schema is invalid or a required column is missing.
+    """
+    query = text(
+        _MONITORING_TEMPLATE.format(
+            columns=", ".join(MONITORING_COLUMNS),
+            table=qualified_table(MONITORING_TABLE, schema),
+        )
+    )
+    with engine.connect() as connection:
+        frame: pd.DataFrame = pd.read_sql(query, connection)
+    if frame.empty:
+        return pd.DataFrame(columns=list(MONITORING_COLUMNS))
+    missing: set[str] = set(MONITORING_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"missing monitoring columns: {sorted(missing)}")
+    return frame.loc[:, list(MONITORING_COLUMNS)].reset_index(drop=True)
+
+
+def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
+    """Load the serving watermark rows, newest origin first.
+
+    Args:
+        engine: SQLAlchemy engine that exposes ``forecast_watermark``.
+        schema: Schema that holds the table.
+
+    Returns:
+        The watermark rows in stable column order; empty when there are none.
+
+    Raises:
+        ValueError: If the schema is invalid or a required column is missing.
+    """
+    query = text(
+        _WATERMARK_TEMPLATE.format(
+            columns=", ".join(WATERMARK_COLUMNS),
+            table=qualified_table(WATERMARK_TABLE, schema),
+        )
+    )
+    with engine.connect() as connection:
+        frame: pd.DataFrame = pd.read_sql(query, connection)
+    if frame.empty:
+        return pd.DataFrame(columns=list(WATERMARK_COLUMNS))
+    missing: set[str] = set(WATERMARK_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"missing watermark columns: {sorted(missing)}")
+    return frame.loc[:, list(WATERMARK_COLUMNS)].reset_index(drop=True)
+
+
+def _pinball_loss(actual: pd.Series, predicted: pd.Series, quantile: float) -> float:
+    """Return the mean pinball loss at one quantile.
+
+    Args:
+        actual: Realized values.
+        predicted: Quantile predictions.
+        quantile: Target quantile in ``(0, 1)``.
+
+    Returns:
+        The mean pinball loss.
+
+    Raises:
+        ValueError: If the quantile is outside ``(0, 1)``.
+    """
+    if not 0 < quantile < 1:
+        raise ValueError("quantile must be between 0 and 1")
+    error: pd.Series = actual.astype(float) - predicted.astype(float)
+    loss: pd.Series = (quantile * error).where(error >= 0, (quantile - 1) * error)
+    return float(loss.mean())
+
+
+def accuracy_metrics(frame: pd.DataFrame) -> dict[str, float]:
+    """Compute accuracy and interval quality metrics for observed rows.
+
+    The coverage, width and pinball definitions match
+    ``fabric_forecast.intervals.interval_metrics``; MAE and WAPE are added for
+    the dashboard accuracy panel.
+
+    Args:
+        frame: Rows with ``y``, ``y_hat``, ``lo_85``, ``hi_85``, ``lo_90`` and
+            ``hi_90``.
+
+    Returns:
+        Metrics keyed by name.
+
+    Raises:
+        ValueError: If a required column is missing or no complete row remains.
+    """
+    missing: set[str] = set(ACCURACY_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"missing columns: {sorted(missing)}")
+    clean: pd.DataFrame = frame.dropna(subset=list(ACCURACY_COLUMNS))
+    if clean.empty:
+        raise ValueError("the frame has no complete rows")
+    actual: pd.Series = clean["y"].astype(float)
+    point: pd.Series = clean["y_hat"].astype(float)
+    absolute_error: pd.Series = (actual - point).abs()
+    denominator: float = float(actual.sum())
+    wape: float = float(absolute_error.sum() / denominator) if denominator else float("nan")
+    metrics: dict[str, float] = {
+        "n": float(len(clean)),
+        "mae": float(absolute_error.mean()),
+        "wape": wape,
+    }
+    for level, (q_low, q_med, q_high) in PINBALL_QUANTILES.items():
+        low: pd.Series = clean[f"lo_{level}"].astype(float)
+        high: pd.Series = clean[f"hi_{level}"].astype(float)
+        inside: pd.Series = (actual >= low) & (actual <= high)
+        pinball: float = (
+            _pinball_loss(actual, low, q_low)
+            + _pinball_loss(actual, point, q_med)
+            + _pinball_loss(actual, high, q_high)
+        ) / 3.0
+        metrics[f"coverage_{level}"] = float(inside.mean())
+        metrics[f"width_{level}"] = float((high - low).mean())
+        metrics[f"pinball_{level}"] = pinball
+    return metrics
+
+
+def accuracy_by(frame: pd.DataFrame, by: Sequence[str]) -> pd.DataFrame:
+    """Compute :func:`accuracy_metrics` per group.
+
+    Args:
+        frame: Rows with the accuracy and grouping columns.
+        by: Grouping columns, for example ``("series",)``.
+
+    Returns:
+        One row per group with the grouping columns and metrics.
+
+    Raises:
+        ValueError: If ``by`` is empty or no complete row remains.
+    """
+    columns: list[str] = list(by)
+    if not columns:
+        raise ValueError("by must contain at least one column")
+    clean: pd.DataFrame = frame.dropna(subset=list(ACCURACY_COLUMNS))
+    if clean.empty:
+        raise ValueError("the frame has no complete rows")
+    rows: list[dict[str, Any]] = []
+    for keys, group in clean.groupby(columns, dropna=False):
+        values: tuple[Any, ...] = keys if isinstance(keys, tuple) else (keys,)
+        row: dict[str, Any] = dict(zip(columns, values, strict=True))
+        row.update(accuracy_metrics(group))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def forecast_kpis(rows: pd.DataFrame, level: str) -> dict[str, float]:
+    """Compute the contextual KPI strip for the selected forecast slice.
+
+    Args:
+        rows: One series at one level, with `h`, `y_hat`, `lo_85` and `hi_85`.
+        level: Selected level (``hour``, ``day`` or ``week``).
+
+    Returns:
+        ``window`` (number of horizon rows), ``total``, ``peak``, ``trough`` and
+        ``band_width_85`` (mean relative 85% width over positive forecasts).
+
+    Raises:
+        ValueError: If the level is unknown or the frame is empty.
+    """
+    if level not in _KPI_WINDOWS:
+        raise ValueError(f"unknown level: {level!r}")
+    if rows.empty:
+        raise ValueError("the frame has no rows")
+    ordered: pd.DataFrame = rows.sort_values("h")
+    window: int | None = _KPI_WINDOWS[level]
+    subset: pd.DataFrame = ordered if window is None else ordered.head(window)
+    point: pd.Series = subset["y_hat"].astype(float)
+    low: pd.Series = subset["lo_85"].astype(float)
+    high: pd.Series = subset["hi_85"].astype(float)
+    relative: pd.Series = ((high - low) / point.where(point > 0)).dropna()
+    band_width: float = float(relative.mean()) if not relative.empty else float("nan")
+    return {
+        "window": float(len(subset)),
+        "total": float(point.sum()),
+        "peak": float(point.max()),
+        "trough": float(point.min()),
+        "band_width_85": band_width,
+    }
+
+
+def compare_origins(
+    primary: pd.DataFrame,
+    secondary: pd.DataFrame,
+    *,
+    keys: Sequence[str] = ("series", "level", "h"),
+) -> pd.DataFrame:
+    """Compare two origins' point forecasts by key.
+
+    Args:
+        primary: Rows of the selected origin.
+        secondary: Rows of the comparison origin.
+        keys: Join columns identifying a forecast node.
+
+    Returns:
+        Outer-joined rows with ``y_hat_compare`` and ``delta``
+        (``secondary - primary``) columns, sorted by key.
+    """
+    key_columns: list[str] = list(keys)
+    if not key_columns:
+        raise ValueError("keys must contain at least one column")
+    left: pd.DataFrame = primary.copy()
+    right: pd.DataFrame = secondary.loc[:, [*key_columns, "y_hat"]].rename(
+        columns={"y_hat": "y_hat_compare"}
+    )
+    merged: pd.DataFrame = left.merge(right, on=key_columns, how="outer", sort=False)
+    merged["delta"] = merged["y_hat_compare"].astype(float) - merged["y_hat"].astype(float)
+    return merged.sort_values(key_columns).reset_index(drop=True)
+
+
+def parse_query_state(
+    params: Mapping[str, Any],
+    *,
+    origins: Sequence[Any],
+    levels: Sequence[str] = LEVELS,
+    series: Sequence[str] = SERIES_ORDER,
+    views: Sequence[str] = VIEWS,
+) -> dict[str, Any]:
+    """Validate dashboard state read from URL query parameters.
+
+    Args:
+        params: Mapping such as ``st.query_params``.
+        origins: Available reconciled origins, newest first.
+        levels: Available levels.
+        series: Available series names.
+        views: Available views.
+
+    Returns:
+        Validated state with ``origin``, ``level``, ``series``, ``view`` and
+        optional ``origin2``; invalid or missing values fall back safely.
+    """
+    origin: Any = _match_option(params.get("origin"), origins, origins[0] if origins else None)
+    level: str = str(_match_option(params.get("level"), levels, "hour"))
+    default_series: str = "total" if "total" in series else (series[0] if series else "total")
+    series_name: str = str(_match_option(params.get("series"), series, default_series))
+    view: str = str(_match_option(params.get("view"), views, views[0] if views else "Forecast"))
+    raw_compare: str | None = _param_value(params.get("origin2"))
+    origin2: Any | None = None
+    if raw_compare:
+        candidate: Any = _match_option(raw_compare, origins, None)
+        if candidate is not None and str(candidate) != str(origin):
+            origin2 = candidate
+    return {
+        "origin": origin,
+        "level": level,
+        "series": series_name,
+        "view": view,
+        "origin2": origin2,
+    }
+
+
+def query_params_for_state(state: Mapping[str, Any]) -> dict[str, str]:
+    """Serialize dashboard state into URL query parameters.
+
+    Args:
+        state: Validated dashboard state.
+
+    Returns:
+        String-valued query parameters; ``origin2`` is omitted when unset.
+    """
+    params: dict[str, str] = {
+        "origin": str(state.get("origin", "")),
+        "level": str(state.get("level", "hour")),
+        "series": str(state.get("series", "total")),
+        "view": str(state.get("view", "Forecast")),
+    }
+    origin2: Any | None = state.get("origin2")
+    if origin2 is not None:
+        params["origin2"] = str(origin2)
+    return params
+
+
+def summarize_monitoring(frame: pd.DataFrame) -> dict[str, Any]:
+    """Summarize a monitoring window table for the dashboard panel.
+
+    Args:
+        frame: Rows from :func:`load_monitoring`.
+
+    Returns:
+        Window count, alert and data-quality counts, derived
+        ``retrain_requested`` and the latest window end.
+    """
+    if frame.empty:
+        return {
+            "windows": 0,
+            "alerts": 0,
+            "dq_alerts": 0,
+            "retrain_requested": False,
+            "latest_window": None,
+        }
+    alerts: pd.Series = frame.get("alert", pd.Series(False, index=frame.index)).fillna(False)
+    dq_alerts: pd.Series = frame.get("dq_alert", pd.Series(False, index=frame.index)).fillna(False)
+    end_column: str = "window_end" if "window_end" in frame.columns else "window_start"
+    latest: Any = pd.to_datetime(frame[end_column]).max()
+    return {
+        "windows": len(frame),
+        "alerts": int(alerts.astype(bool).sum()),
+        "dq_alerts": int(dq_alerts.astype(bool).sum()),
+        "retrain_requested": bool(alerts.astype(bool).any()),
+        "latest_window": None if pd.isna(latest) else latest.isoformat(),
+    }
+
+
+def series_options(frame: pd.DataFrame) -> list[str]:
+    """Return available series in the canonical product order.
+
+    Args:
+        frame: Prediction rows with a ``series`` column.
+
+    Returns:
+        Known series in :data:`SERIES_ORDER` order followed by any extra sorted
+        names.
+    """
+    if "series" not in frame.columns or frame.empty:
+        return list(SERIES_ORDER)
+    available: set[str] = {str(value) for value in frame["series"].dropna().unique()}
+    ordered: list[str] = [name for name in SERIES_ORDER if name in available]
+    ordered.extend(sorted(available - set(ordered)))
+    return ordered
+
+
+def _param_value(value: Any) -> str | None:
+    """Return the first string value from a Streamlit query parameter.
+
+    Args:
+        value: Raw parameter value (string, sequence or None).
+
+    Returns:
+        The first value as text, or ``None``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return None if not value else str(value[0])
+    return str(value)
+
+
+def _match_option(value: Any, choices: Sequence[Any], default: Any) -> Any:
+    """Return the choice matching a query value, or the default.
+
+    Args:
+        value: Raw value from the query parameters.
+        choices: Allowed choices.
+        default: Fallback when no choice matches.
+
+    Returns:
+        The matched choice or ``default``.
+    """
+    text_value: str | None = _param_value(value)
+    if text_value is None or text_value == "":
+        return default
+    for choice in choices:
+        if str(choice) == text_value:
+            return choice
+    folded: str = text_value.casefold()
+    for choice in choices:
+        if str(choice).casefold() == folded:
+            return choice
+    return default
