@@ -171,6 +171,158 @@ def reconcile_cross_sectional(
     return reconciled, sampler, series_order
 
 
+def bootstrap_interval_paths(
+    hourly: pd.DataFrame,
+    residuals: pd.DataFrame,
+    *,
+    levels: Sequence[int] = (85, 90),
+    samples: int = 2000,
+    seed: int = 20260801,
+    min_origins: int = 60,
+    id_col: str = "series",
+    time_col: str = "ds",
+    point_col: str = "y_hat",
+    residual_col: str = "residual",
+) -> pd.DataFrame:
+    """Build coherent origin-bootstrap interval bounds for the hourly product.
+
+    Args:
+        hourly: Reconciled hourly points with the total and the four channels.
+        residuals: Long residuals with ``origin``, ``series`` (the four
+            channels), ``h`` (1..horizon) and ``residual``; the total residual is
+            derived by summing the channels.
+        levels: Confidence levels (85 and 90 supported).
+        samples: Number of origin paths drawn with replacement.
+        seed: Deterministic RNG seed.
+        min_origins: Minimum valid origins before a series is marked ``backoff``.
+        id_col: Series column name in ``hourly``.
+        time_col: Timestamp column name in ``hourly``.
+        point_col: Point column name in ``hourly``.
+        residual_col: Residual column name in ``residuals``.
+
+    Returns:
+        One row per ``(series, level, h)`` with ``y_hat``, the interval bounds
+        and a ``backoff`` flag; ``h`` is zero-based per level.
+
+    Raises:
+        ValueError: If inputs are incomplete, the horizon is not a positive
+            multiple of 168 hours or no common calibration origins exist.
+    """
+    if samples <= 0:
+        raise ValueError("samples must be positive")
+    if min_origins <= 0:
+        raise ValueError("min_origins must be positive")
+    if any(level not in (85, 90) for level in levels):
+        raise ValueError("levels must be a subset of [85, 90]")
+    if not {id_col, time_col, point_col} <= set(hourly.columns):
+        raise ValueError(f"hourly needs columns: {id_col}, {time_col}, {point_col}")
+    if not {"origin", "series", "h", residual_col} <= set(residuals.columns):
+        raise ValueError("residuals need columns: origin, series, h, residual")
+    order: list[str] = [TOTAL, *SERVICES]
+    points_wide: pd.DataFrame = hourly.pivot_table(
+        index=time_col, columns=id_col, values=point_col, aggfunc="first"
+    )
+    missing_series: set[str] = set(order) - set(map(str, points_wide.columns))
+    if missing_series:
+        raise ValueError(f"hourly is missing series: {', '.join(sorted(missing_series))}")
+    points_wide = points_wide.sort_index()
+    horizon: int = len(points_wide)
+    if horizon == 0 or horizon % WEEK_HOURS != 0:
+        raise ValueError("the product horizon must be a positive multiple of 168 hours")
+    points: np.ndarray = points_wide[order].to_numpy(dtype=float).T.copy()
+    if not bool(np.isfinite(points).all()):
+        raise ValueError("hourly points have non-finite values")
+    points[0] = points[1:].sum(axis=0)
+
+    channel_residuals: pd.DataFrame = residuals.loc[
+        residuals["series"].astype(str).isin(SERVICES)
+    ].copy()
+    expected_hours: set[int] = set(range(1, horizon + 1))
+    tables: dict[str, pd.DataFrame] = {}
+    for service in SERVICES:
+        subset: pd.DataFrame = channel_residuals.loc[
+            channel_residuals["series"].astype(str) == service
+        ]
+        if subset.empty:
+            raise ValueError(f"residuals are missing series: {service}")
+        table: pd.DataFrame = subset.pivot_table(
+            index="origin", columns="h", values=residual_col, aggfunc="first"
+        )
+        if set(int(column) for column in table.columns) != expected_hours:
+            raise ValueError(f"series {service} residuals do not cover h=1..{horizon}")
+        tables[service] = table.sort_index()
+        if not bool(np.isfinite(table.to_numpy(dtype=float)).all()):
+            raise ValueError(f"series {service} residuals have non-finite values")
+    common: list[Any] = sorted(
+        set.intersection(*(set(tables[service].index) for service in SERVICES))
+    )
+    if not common:
+        raise ValueError("no calibration origins with a full product window")
+    origin_count: int = len(common)
+    backoff: bool = origin_count < min_origins
+    rng: np.random.Generator = np.random.default_rng(seed)
+    indices: np.ndarray = rng.integers(0, origin_count, size=samples)
+    simulated: dict[str, np.ndarray] = {}
+    channel_paths: list[np.ndarray] = []
+    for service in SERVICES:
+        matrix: np.ndarray = tables[service].loc[common].to_numpy(dtype=float)
+        point_row: np.ndarray = points[order.index(service)]
+        if backoff:
+            scale: np.ndarray = np.median(np.abs(matrix), axis=0)
+            scale = np.where(scale > 0, scale, 1.0)
+            normalized: np.ndarray = matrix / scale[None, :]
+            path: np.ndarray = point_row[None, :] + normalized[indices, :] * scale[None, :]
+        else:
+            path = point_row[None, :] + matrix[indices, :]
+        channel_paths.append(path)
+        simulated[service] = path
+    simulated[TOTAL] = np.sum(np.stack(channel_paths, axis=0), axis=0)
+
+    rows: list[dict[str, Any]] = []
+    for series_index, series in enumerate(order):
+        base_point: np.ndarray = points[series_index]
+        for level_name, block_hours in (("hour", 1), ("day", DAY_HOURS), ("week", WEEK_HOURS)):
+            blocks: int = horizon // block_hours
+            path = simulated[series]
+            if block_hours == 1:
+                values: np.ndarray = path
+                point_values: np.ndarray = base_point
+            else:
+                values = path.reshape(samples, blocks, block_hours).sum(axis=2)
+                point_values = base_point.reshape(blocks, block_hours).sum(axis=1)
+            point_values = np.maximum(0.0, point_values)
+            bounds: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            for level in levels:
+                alpha: float = (100 - level) / 200.0
+                low: np.ndarray = np.quantile(values, alpha, axis=0)
+                high: np.ndarray = np.quantile(values, 1 - alpha, axis=0)
+                low = np.maximum(0.0, np.minimum(low, point_values))
+                high = np.maximum(high, point_values)
+                bounds[level] = (low, high)
+            if 85 in bounds and 90 in bounds:
+                low85, high85 = bounds[85]
+                low90, high90 = bounds[90]
+                bounds[90] = (np.minimum(low90, low85), np.maximum(high90, high85))
+            for block in range(blocks):
+                row: dict[str, Any] = {
+                    id_col: series,
+                    "level": level_name,
+                    "h": block,
+                    "y_hat": float(point_values[block]),
+                    "backoff": bool(backoff),
+                }
+                for level in levels:
+                    low_arr, high_arr = bounds[level]
+                    row[f"lo_{level}"] = float(low_arr[block])
+                    row[f"hi_{level}"] = float(high_arr[block])
+                rows.append(row)
+    result: pd.DataFrame = pd.DataFrame(rows)
+    bounds_columns: list[str] = [f"{prefix}_{level}" for prefix in ("lo", "hi") for level in levels]
+    if not bool(np.isfinite(result[bounds_columns].to_numpy(dtype=float)).all()):
+        raise ValueError("the bootstrap produced non-finite bounds")
+    return result
+
+
 def reconcile_cross_temporal(
     forecasts: pd.DataFrame,
     calibration: pd.DataFrame,
@@ -179,6 +331,11 @@ def reconcile_cross_temporal(
     levels: Sequence[int] = (85, 90),
     num_samples: int = 1000,
     product_horizon: int = PRODUCT_HORIZON_HOURS,
+    interval_method: str = "legacy",
+    interval_residuals: pd.DataFrame | None = None,
+    interval_samples: int = 2000,
+    interval_seed: int = 20260801,
+    min_origins: int = 60,
     id_col: str = "unique_id",
     time_col: str = "ds",
     point_col: str = "y_hat",
@@ -192,6 +349,11 @@ def reconcile_cross_temporal(
         levels: Confidence levels.
         num_samples: Conformal samples for temporal interval aggregation.
         product_horizon: Hourly product length (a multiple of 168).
+        interval_method: ``legacy`` (current) or ``origin_bootstrap_v1``.
+        interval_residuals: Long residuals for the origin bootstrap.
+        interval_samples: Origin paths drawn for the bootstrap.
+        interval_seed: RNG seed for the bootstrap.
+        min_origins: Minimum origins before the bootstrap marks ``backoff``.
         id_col: Series identifier column.
         time_col: Timestamp column.
         point_col: Point forecast column.
@@ -255,6 +417,37 @@ def reconcile_cross_temporal(
     product = product.rename(columns={id_col: "series"})
     product["variant"] = "reconciled"
     product["reconciliation"] = method
+    if interval_method not in ("legacy", "origin_bootstrap_v1"):
+        raise ValueError(f"unknown interval method: {interval_method}")
+    if interval_method == "origin_bootstrap_v1":
+        if interval_residuals is None:
+            raise ValueError("origin_bootstrap_v1 needs interval_residuals")
+        bounds: pd.DataFrame = bootstrap_interval_paths(
+            hourly.loc[:, [id_col, time_col, "y_hat"]].rename(columns={id_col: "series"}),
+            interval_residuals,
+            levels=levels,
+            samples=interval_samples,
+            seed=interval_seed,
+            min_origins=min_origins,
+            id_col="series",
+            time_col=time_col,
+            point_col="y_hat",
+        )
+        bound_columns: list[str] = [
+            f"{prefix}_{level}" for prefix in ("lo", "hi") for level in levels
+        ]
+        product = product.merge(
+            bounds.loc[:, ["series", "level", "h", *bound_columns]],
+            on=["series", "level", "h"],
+            how="left",
+            suffixes=("", "_bootstrap"),
+        )
+        boot_columns: list[str] = [f"{column}_bootstrap" for column in bound_columns]
+        if product[boot_columns].isna().any().any():
+            raise ValueError("the bootstrap bounds do not cover the product rows")
+        for column, boot in zip(bound_columns, boot_columns, strict=True):
+            product[column] = product[boot]
+        product = product.drop(columns=boot_columns)
     return product[
         [
             "series",

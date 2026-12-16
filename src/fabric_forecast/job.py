@@ -50,6 +50,11 @@ def run_hourly_job(
     model_name: str | None = None,
     reconciliation: str = "bottom_up",
     num_samples: int = 1000,
+    interval_method: str = "legacy",
+    interval_residuals: pd.DataFrame | None = None,
+    interval_samples: int = 2000,
+    interval_seed: int = 20260801,
+    min_origins: int = 60,
     issued_at: datetime | None = None,
     model_uri: str = "",
     run_id: str = "local",
@@ -66,6 +71,12 @@ def run_hourly_job(
         model_name: Model column to use; defaults to the only fitted model.
         reconciliation: ``bottom_up`` or ``mint_ols``.
         num_samples: Conformal samples for temporal interval aggregation.
+        interval_method: ``legacy`` or ``origin_bootstrap_v1``.
+        interval_residuals: Long residuals for the origin bootstrap; required
+            by ``origin_bootstrap_v1``.
+        interval_samples: Origin paths drawn by the bootstrap.
+        interval_seed: RNG seed for the bootstrap.
+        min_origins: Minimum origins before the bootstrap marks ``backoff``.
         issued_at: Issuance timestamp; defaults to now.
         model_uri: MLflow model URI for the audit columns.
         run_id: MLflow run id for the audit columns.
@@ -103,6 +114,11 @@ def run_hourly_job(
         levels=levels,
         num_samples=num_samples,
         product_horizon=origin.product_horizon,
+        interval_method=interval_method,
+        interval_residuals=interval_residuals,
+        interval_samples=interval_samples,
+        interval_seed=interval_seed,
+        min_origins=min_origins,
     )
     product = attach_target_columns(product, origin)
     stamp: datetime = issued_at or datetime.now(UTC)

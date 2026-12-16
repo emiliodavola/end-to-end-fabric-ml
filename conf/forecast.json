@@ -6,6 +6,15 @@
   "raw_steps": 675,
   "product_horizon": 672,
   "intervals": [85, 90],
+  "interval_calibration": {
+    "method": "origin_bootstrap_v1",
+    "origins": 104,
+    "refit_weeks": 13,
+    "samples": 2000,
+    "seed": 20260801,
+    "min_origins": 60,
+    "holdout_fraction": 0.2
+  },
   "cv": {
     "n_windows": 8,
     "step_size": 168,

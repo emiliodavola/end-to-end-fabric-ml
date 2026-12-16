@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 
 from fabric_forecast.horizon import ForecastOrigin
@@ -215,13 +216,20 @@ def _validate_variants(frame: pd.DataFrame) -> None:
 
 
 def _validate_intervals(frame: pd.DataFrame) -> None:
-    """Check that the point lies inside both interval pairs."""
+    """Check ordering, point containment and finite bounds."""
+    point: np.ndarray = frame["y_hat"].to_numpy(dtype=float)
+    if not bool(np.isfinite(point).all()):
+        raise ValueError("the point forecast has non-finite values")
     for level in (85, 90):
         low: str = f"lo_{level}"
         high: str = f"hi_{level}"
-        if (frame[low] > frame[high]).any():
+        low_values: np.ndarray = frame[low].to_numpy(dtype=float)
+        high_values: np.ndarray = frame[high].to_numpy(dtype=float)
+        if not bool(np.isfinite(low_values).all() and np.isfinite(high_values).all()):
+            raise ValueError(f"the {level}% interval has non-finite values")
+        if (low_values > high_values).any():
             raise ValueError(f"{low} is greater than {high}")
-        if ((frame["y_hat"] < frame[low]) | (frame["y_hat"] > frame[high])).any():
+        if ((point < low_values) | (point > high_values)).any():
             raise ValueError(f"the point forecast is outside the {level}% interval")
 
 

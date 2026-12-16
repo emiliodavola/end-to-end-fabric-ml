@@ -105,3 +105,15 @@ def test_base_rows_cannot_name_a_method() -> None:
     frame.loc[0, "variant"] = "base"
     with pytest.raises(ValueError):
         validate_predictions(frame)
+
+
+def test_non_finite_interval_values_are_rejected() -> None:
+    """NaN or infinite bounds are rejected by the schema validator."""
+    frame = valid_frame()
+    frame.loc[0, "lo_85"] = float("nan")
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+    frame = valid_frame()
+    frame.loc[0, "hi_90"] = float("inf")
+    with pytest.raises(ValueError):
+        validate_predictions(frame)

@@ -28,6 +28,15 @@ def test_serve_notebook_wires_the_pipeline() -> None:
     assert "gold_predictions" in text
 
 
+def test_serve_notebook_loads_the_interval_residuals() -> None:
+    """Serving selects the interval method and the residuals of the served version."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "forecast_interval_residuals" in text
+    assert "interval_residuals" in text
+    assert "interval_method" in text
+    assert "calibration_run_id" in text
+
+
 def test_serve_notebook_declares_the_environment_block() -> None:
     """The metadata carries the Environment attachment placeholders."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")

@@ -1,0 +1,184 @@
+# Prediction intervals: `bootstrap_interval_paths` (#70)
+
+This document explains how the origin-bootstrap prediction intervals work in
+`fabric_forecast.reconcile.bootstrap_interval_paths` and how they replace the
+legacy fixed-width bands. It documents work unit 1 of #70; the residual backtest
+and the notebook wiring are tracked in `odd/tasks/interval-calibration.md`.
+
+## Why: what the legacy method did
+
+The legacy intervals are wide in one dimension only:
+
+- **Hour level**: `hierarchicalforecast` split conformal per reconciled node
+  (`total` + 4 channels), with residuals pooled across every calibration
+  timestamp. The half-width is a single number per `(series, level)` and is
+  broadcast to all `h`. The bands are flat.
+- **Day/week levels**: a per-series split-conformal half-width from block-summed
+  residuals, applied as `point_blocks +/- width`. The width is constant across
+  all blocks of a series.
+
+So a Tuesday 04:00 trough and a Saturday 20:00 peak share the same width, and
+the error at `h = 1` and `h = 672` share it too. #70 conditions the uncertainty
+on series x level x horizon x calendar instead.
+
+## What `bootstrap_interval_paths` is
+
+```
+fabric_forecast.reconcile.bootstrap_interval_paths(hourly, residuals, *,
+    levels=(85, 90), samples=2000, seed=20260801, min_origins=60,
+    id_col="series", time_col="ds", point_col="y_hat",
+    residual_col="residual") -> pandas.DataFrame
+```
+
+It is a pure function (no Spark, no I/O) that turns:
+
+- **`hourly`**: the reconciled hourly point forecast for the five product series
+  (`total`, `yellow`, `green`, `fhv`, `fhvhv`), with `series`, `ds` and `y_hat`.
+  The point forecast is produced by the existing reconciliation; the bootstrap
+  never changes the points.
+- **`residuals`**: long backtest residuals for the **four channels only**, with
+  `origin`, `series`, `h` (1..H) and `residual = y - y_hat`. Each origin must
+  cover every channel and the full horizon `H`.
+- **`levels`**: 85 and 90.
+- **`samples`, `seed`, `min_origins`**: number of drawn origin paths, the RNG
+  seed and the minimum-origin threshold for the backoff flag.
+
+into one row per `(series, level, h)` with `y_hat`, `lo_85`, `hi_85`, `lo_90`,
+`hi_90` and a `backoff` flag. `h` is zero-based per level (hour `0..H-1`, day
+`0..H/24-1`, week `0..H/168-1`).
+
+## How the bounds are calculated
+
+1. **Points matrix.** Pivot `hourly` to a `(5, H)` matrix in the order
+   `[total, yellow, green, fhv, fhvhv]`; require `H` to be a positive multiple of
+   168 hours. The total point row is overwritten with the sum of the channel
+   rows, so the point forecast is always coherent.
+2. **Residual matrices.** Pivot each channel's residuals to an
+   `(origins, H)` matrix, require `h = 1..H`, finite values, and keep only the
+   origins present for **all four** channels (the common origins).
+3. **Whole-origin sampling.** Draw `samples` origin indices with replacement
+   from a deterministic `numpy.random.default_rng(seed)`. The **same** index is
+   used for every channel and every `h`, so within-block and cross-channel
+   correlation is preserved:
+   `y_sim[c, h] = point[c, h] + r[o, c, h]`.
+4. **Total is derived, never calibrated independently.**
+   `y_sim[total, h] = sum over channels y_sim[c, h]`. The total path is the sum
+   of the channel paths; its bounds are the marginal quantiles of that path,
+   never a sum of the channel bounds.
+5. **Day/week are sums of the same hourly paths.** Day paths sum each 24-hour
+   block of `y_sim`; week paths sum each 168-hour block. Hour, day and week are
+   therefore derived from the same simulated paths; their bounds are marginal
+   quantiles of each level, not sums of another level's bounds.
+6. **Empirical quantiles.** For confidence level `L`,
+   `alpha = (100 - L) / 200`; the bounds are the `alpha` and `1 - alpha`
+   quantiles over the sample axis:
+   - 85%: `0.075` and `0.925`
+   - 90%: `0.05` and `0.95`
+7. **Ordering, non-negativity and the point.** Each bound is clamped to zero and
+   widened to include the point forecast:
+   `lo = max(0, min(q_lo, point))`, `hi = max(q_hi, point)`. Then the levels are
+   ordered: `lo_90 = min(lo_90, lo_85)` and `hi_90 = max(hi_90, hi_85)`. The
+   result satisfies `lo_90 <= lo_85 <= y_hat <= hi_85 <= hi_90`, all finite and
+   non-negative; a non-finite value raises.
+
+```mermaid
+flowchart TD
+  P0["hourly points: total + 4 channels, H hours"] --> P1["Point matrix P (5 x H)\nP[total] = sum channels"]
+  R0["residuals: origin x channel x h=1..H"] --> R1["Per-channel (origins x H)\nintersect common origins"]
+  P1 --> S{"origin_count < min_origins?"}
+  R1 --> S
+  S -- "no" --> B["Draw 'samples' origin indices (seed)\ny_sim[c,h] = point[c,h] + r[o,c,h]"]
+  S -- "yes" --> B2["Backoff: scale_h = median |r|\nnormalize, sample, rescale; backoff=true"]
+  B --> T["total path = sum of channel paths"]
+  B2 --> T
+  T --> H1["hour: each h"]
+  T --> H2["day: sum of 24 h blocks"]
+  T --> H3["week: sum of 168 h blocks"]
+  H1 --> Q["Empirical quantiles\n85: 0.075 / 0.925 | 90: 0.05 / 0.95"]
+  H2 --> Q
+  H3 --> Q
+  Q --> C["Clamp >= 0; widen to the point;\nlo90 <= lo85 <= point <= hi85 <= hi90"]
+  C --> O["rows: series, level, h, y_hat,\nlo_85, hi_85, lo_90, hi_90, backoff"]
+```
+
+## Coherent paths, marginal bounds
+
+```mermaid
+flowchart LR
+  subgraph Paths["Simulated paths (samples x H) for one origin draw"]
+    Y["yellow path"] --> S((sum))
+    G["green path"] --> S
+    F["fhv path"] --> S
+    V["fhvhv path"] --> S
+    S --> TOT["total path"]
+  end
+  TOT --> HQ["quantiles -> total bounds"]
+  Y --> HQ2["quantiles -> yellow bounds"]
+  TOT --> DQ["sum 24h / 168h -> day & week bounds"]
+```
+
+The simulated paths are coherent; the interval bounds are marginal per node:
+
+- **Hierarchy**: the total path is the sum of the channel paths; the total bounds
+  are the quantiles of that path (not the sum of the channel bounds).
+- **Temporal**: day/week paths are sums of the same hourly paths; their bounds
+  are the quantiles of those summed paths (not sums of hourly bounds).
+- **Ordering**: the 85% band is inside the 90% band and both contain the point.
+
+Interval bounds are not required to be coherent with each other: a quantile of
+a sum is not the sum of the quantiles, and each node's interval is the
+uncertainty of that node's level. Coherence applies to the point forecasts and
+to the simulated paths, not to the bounds.
+
+## Backoff and validation
+
+- If the number of common origins is **fewer than `min_origins`**, the function
+  marks every row `backoff = true` and samples **normalized** scores instead:
+  per channel and per `h`, `scale = median(|r|)` (a zero scale is replaced by
+  1), the residuals are divided by the scale, sampled and multiplied back. This
+  keeps the shape when the origin count is small and makes the limitation
+  visible to the caller.
+- **Zero** common origins, a missing channel, an incomplete `h = 1..H` coverage,
+  a horizon not divisible by 168, non-finite inputs or an unknown level raise
+  `ValueError`; the caller never serves uncalibrated bounds silently.
+- The same residuals and `seed` always produce identical bounds (the RNG draw
+  order is: one `rng.integers(0, origin_count, size=samples)` call, shared by
+  every channel and horizon).
+
+## Where it is wired today
+
+- `conf/forecast.json` carries the `interval_calibration` block
+  (`method`, `origins`, `refit_weeks`, `samples`, `seed`, `min_origins`,
+  `holdout_fraction`), parsed and validated by `fabric_forecast.config`.
+- `reconcile_cross_temporal` accepts `interval_method` (`legacy` by default, or
+  `origin_bootstrap_v1`), plus `interval_residuals`, `interval_samples`,
+  `interval_seed` and `min_origins`. With `origin_bootstrap_v1` it runs the
+  existing point reconciliation, calls `bootstrap_interval_paths` with the
+  reconciled hourly points and replaces the `lo_*/hi_*` columns for hour, day and
+  week. `legacy` remains the default until the calibration holdout and the
+  serving wiring pass.
+- `schema._validate_intervals` rejects NaN/Inf bounds and checks ordering and
+  point containment.
+
+```mermaid
+flowchart LR
+  AT["Train_Forecast\nrolling-origin residual backtest (T2 pending)"] --> RT["forecast_interval_residuals"]
+  RT --> BS["Serve_Forecast\nbootstrap_interval_paths (T3 pending)"]
+  PF["Reconciled point forecast"] --> BS
+  BS --> GP["gold_predictions\nlo_85/hi_85/lo_90/hi_90"]
+```
+
+## What is still pending
+
+- **T2**: the rolling-origin backtest in `train.py` that produces the residual
+  table (`forecast_interval_residuals`) and the per-combination report.
+- **T3**: load the residuals for the serving model version in
+  `Serve_Forecast`, pass `interval_method="origin_bootstrap_v1"` and record
+  `interval_method`/`calibration_run_id` in the serving summary.
+- **T4**: group `scripts/evaluate_intervals.py` by `h`, `hour_of_day`, `weekday`,
+  `level` and `series`, and compare against `legacy` (coverage gates and pinball).
+- **T5**: update D23/D40 and the runbook; validate the acceptance gates on the
+  calibration holdout and the August holdout.
+
+Until T2/T3 land, `legacy` stays the default and the live serving keeps the
+flat bands it has today.

@@ -28,6 +28,30 @@ PINBALL_QUANTILES: dict[int, tuple[float, float, float]] = {
 }
 
 
+def add_calendar_columns(
+    frame: pd.DataFrame, *, time_col: str = "target_start_local"
+) -> pd.DataFrame:
+    """Add the local ``hour_of_day`` and ``weekday_iso`` grouping columns.
+
+    Args:
+        frame: Rows with the target local timestamp column.
+        time_col: Source timestamp column.
+
+    Returns:
+        A copy with ``hour_of_day`` (0-23) and ``weekday_iso`` (1-7) added.
+
+    Raises:
+        ValueError: If ``time_col`` is missing.
+    """
+    if time_col not in frame.columns:
+        raise ValueError(f"missing column: {time_col}")
+    result: pd.DataFrame = frame.copy()
+    local: pd.Series = pd.to_datetime(result[time_col])
+    result["hour_of_day"] = local.dt.hour
+    result["weekday_iso"] = local.dt.dayofweek + 1
+    return result
+
+
 def pinball_loss(actual: pd.Series, predicted: pd.Series, quantile: float) -> float:
     """Return the mean pinball loss at ``quantile``.
 
