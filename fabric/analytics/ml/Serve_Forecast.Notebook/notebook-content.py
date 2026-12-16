@@ -58,6 +58,7 @@ RESULT_DIR: str = "/lakehouse/default/Files/_serve_log"
 WATERMARK_TABLE: str = "forecast_watermark"
 REPLAY_CLOCK_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock"
 CALIBRATION_TABLE: str = "forecast_calibration"
+INTERVAL_RESIDUALS_TABLE: str = "forecast_interval_residuals"
 PREDICTIONS_TABLE: str = "gold_predictions"
 DEFAULT_MODEL_URI: str = "models:/demand/Production"
 RECONCILIATION: str = "bottom_up"
@@ -283,6 +284,24 @@ def main() -> dict[str, Any]:
             model.update(new_rows, validate_new_data=True)
         calibration: pd.DataFrame = spark.read.table(CALIBRATION_TABLE).toPandas()
         calibration["ds"] = pd.to_datetime(calibration["ds"], utc=True)
+        serving_version: str = str(champion.get("registered_version") or "")
+        summary_method: str = str(train_summary.get("interval_method") or "")
+        interval_method: str = summary_method or "legacy"
+        interval_residuals: pd.DataFrame | None = None
+        calibration_run_id: str | None = None
+        if interval_method == "origin_bootstrap_v1" and spark.catalog.tableExists(
+            INTERVAL_RESIDUALS_TABLE
+        ):
+            residual_table: pd.DataFrame = spark.read.table(
+                INTERVAL_RESIDUALS_TABLE
+            ).toPandas()
+            selected: pd.DataFrame = residual_table.loc[
+                (residual_table["model_version"].astype(str) == serving_version)
+                & (residual_table["interval_method"].astype(str) == interval_method)
+            ].copy()
+            if not selected.empty:
+                interval_residuals = selected
+                calibration_run_id = str(selected["run_id"].iloc[0])
         result = run_hourly_job(
             model,
             series,
@@ -291,6 +310,11 @@ def main() -> dict[str, Any]:
             config,
             reconciliation=RECONCILIATION,
             num_samples=NUM_SAMPLES,
+            interval_method=interval_method,
+            interval_residuals=interval_residuals,
+            interval_samples=config.interval_calibration.samples,
+            interval_seed=config.interval_calibration.seed,
+            min_origins=config.interval_calibration.min_origins,
             issued_at=now,
             model_uri=model_uri,
             run_id=run_id,
@@ -321,6 +345,8 @@ def main() -> dict[str, Any]:
             "run_id": run_id,
             "model_uri": model_uri,
             "reconciliation": RECONCILIATION,
+            "interval_method": interval_method,
+            "calibration_run_id": calibration_run_id,
             "rows": len(result.predictions),
             "level_counts": level_counts,
             "series": int(result.predictions["series"].nunique()),

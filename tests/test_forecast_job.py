@@ -104,6 +104,53 @@ def test_job_rejects_a_series_that_is_behind_the_origin() -> None:
         )
 
 
+def bootstrap_residuals(hours: int = 168) -> pd.DataFrame:
+    """Build deterministic channel residuals for the bootstrapped job test."""
+    base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for origin_index in range(2):
+        for service_index, service in enumerate(SERVICES):
+            for h in range(1, hours + 1):
+                rows.append(
+                    {
+                        "origin": base + pd.Timedelta(weeks=origin_index),
+                        "series": service,
+                        "h": h,
+                        "residual": float(
+                            (service_index + 1) * (1.0 if (h + origin_index) % 2 == 0 else -1.0)
+                        ),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_job_origin_bootstrap_intervals_are_valid() -> None:
+    """The job can attach coherent origin-bootstrap bounds."""
+    result = run_hourly_job(
+        FakeChampion(),
+        observed_series(),
+        observed_series(),
+        ORIGIN,
+        load_forecast_config(ROOT / "conf" / "forecast.json"),
+        num_samples=100,
+        interval_method="origin_bootstrap_v1",
+        interval_residuals=bootstrap_residuals(),
+        interval_samples=100,
+        interval_seed=3,
+        min_origins=1,
+        issued_at=datetime(2026, 8, 1, 12, 5, tzinfo=UTC),
+        model_uri="models:/demand@champion",
+        run_id="run-1",
+    )
+    assert len(result.predictions) == 5 * (168 + 7 + 1)
+    predictions: pd.DataFrame = result.predictions
+    assert (predictions["lo_90"] <= predictions["lo_85"] + 1e-9).all()
+    assert (predictions["lo_85"] <= predictions["y_hat"] + 1e-9).all()
+    assert (predictions["y_hat"] <= predictions["hi_85"] + 1e-9).all()
+    assert (predictions["hi_85"] <= predictions["hi_90"] + 1e-9).all()
+    assert (predictions["lo_90"] >= 0).all()
+
+
 def test_job_rejects_an_ambiguous_model() -> None:
     """The champion must expose exactly one fitted model."""
     champion = FakeChampion()

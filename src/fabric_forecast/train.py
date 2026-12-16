@@ -19,7 +19,14 @@ import pandas as pd
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget
 from fabric_forecast.horizon import ForecastOrigin, forecast_path
-from fabric_forecast.reconcile import SERVICES
+from fabric_forecast.intervals import PINBALL_QUANTILES, metrics_by, pinball_loss
+from fabric_forecast.reconcile import (
+    DAY_HOURS,
+    SERVICES,
+    TOTAL,
+    WEEK_HOURS,
+    bootstrap_interval_paths,
+)
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import mase_by_series, wape
 from fabric_forecast.tune import AutomlFactory, build_automlforecast, prediction_intervals
@@ -620,6 +627,268 @@ def build_interval_residuals(
     if not bool(np.isfinite(numeric).all()):
         raise ValueError("the interval residuals contain non-finite values")
     return residuals
+
+
+REPORT_COLUMNS: tuple[str, ...] = (
+    "series",
+    "level",
+    "h",
+    "hour_of_day",
+    "weekday_iso",
+    "n",
+    "width_85",
+    "width_90",
+    "coverage_85",
+    "coverage_90",
+    "pinball_85",
+    "pinball_90",
+    "pinball_legacy_85",
+    "pinball_legacy_90",
+    "backoff",
+)
+
+
+def _legacy_widths(
+    data: pd.DataFrame,
+    calibration_origins: list[pd.Timestamp],
+    *,
+    horizon: int,
+    levels: Sequence[int],
+) -> dict[tuple[str, str, int], float]:
+    """Return the legacy fixed-width half-width per series, level and level."""
+    order: list[str] = [TOTAL, *SERVICES]
+    widths: dict[tuple[str, str, int], float] = {}
+    for level_name, block_hours in (("hour", 1), ("day", DAY_HOURS), ("week", WEEK_HOURS)):
+        blocks: int = horizon // block_hours
+        pooled: dict[str, list[np.ndarray]] = {series: [] for series in order}
+        for origin in calibration_origins:
+            rows: pd.DataFrame = data.loc[data["origin"] == origin]
+            wide: pd.DataFrame = rows.pivot(index="h", columns="series", values="residual").reindex(
+                range(1, horizon + 1)
+            )[list(SERVICES)]
+            if bool(wide.isna().any().any()):
+                raise ValueError(f"origin {origin} has an incomplete residual window")
+            channel: np.ndarray = wide.to_numpy(dtype=float)
+            total: np.ndarray = channel.sum(axis=1, keepdims=True)
+            all_series: np.ndarray = np.concatenate([total, channel], axis=1).T
+            block_sums: np.ndarray = all_series.reshape(len(order), blocks, block_hours).sum(axis=2)
+            absolute: np.ndarray = np.abs(block_sums)
+            for index, series in enumerate(order):
+                pooled[series].append(absolute[index])
+        for series in order:
+            values: np.ndarray = np.concatenate(pooled[series])
+            for level in levels:
+                widths[(series, level_name, level)] = float(np.quantile(values, level / 100.0))
+    return widths
+
+
+def build_interval_report(
+    residuals: pd.DataFrame,
+    config: ForecastConfig,
+    *,
+    holdout_fraction: float | None = None,
+    samples: int | None = None,
+    seed: int | None = None,
+    min_origins: int | None = None,
+) -> pd.DataFrame:
+    """Evaluate the origin-bootstrap intervals on the calibration holdout (#70).
+
+    The first ``1 - holdout_fraction`` origins calibrate the bootstrap; the
+    last ``holdout_fraction`` origins are evaluated out of sample. Each holdout
+    origin uses its realized channels and their forecast as hourly points,
+    with the total derived as the channel sum. Bounds and actuals are compared
+    at the hour, day and week levels; calendar keys come from the block's first
+    target hour (New York local time). The report also adds the pinball loss of
+    the legacy fixed-width baseline fitted on the calibration origins.
+
+    Args:
+        residuals: Rows from :func:`build_interval_residuals`.
+        config: Forecast configuration.
+        holdout_fraction: Fraction of origins kept for evaluation.
+        samples: Origin paths drawn by the bootstrap.
+        seed: Bootstrap seed.
+        min_origins: Minimum origins before the bootstrap marks ``backoff``.
+
+    Returns:
+        One row per ``(series, level, h, hour_of_day, weekday_iso)`` with the
+        coverage, width and pinball metrics, the legacy baseline pinball loss
+        and the ``backoff`` flag.
+
+    Raises:
+        ValueError: If the residuals are incomplete, fewer than two origins
+            exist, levels 85 and 90 are not both configured, or a holdout
+            window is incomplete.
+    """
+    required: set[str] = {"origin", "series", "h", "y", "y_hat", "residual", "target_hour_utc"}
+    if not required <= set(residuals.columns):
+        raise ValueError(f"residuals need columns: {', '.join(sorted(required))}")
+    levels: tuple[int, ...] = tuple(int(level) for level in config.intervals)
+    if not {85, 90} <= set(levels):
+        raise ValueError("the interval report needs levels 85 and 90")
+    calibration = config.interval_calibration
+    fraction: float = calibration.holdout_fraction if holdout_fraction is None else holdout_fraction
+    sample_count: int = calibration.samples if samples is None else samples
+    rng_seed: int = calibration.seed if seed is None else seed
+    min_count: int = calibration.min_origins if min_origins is None else min_origins
+    if not 0.0 < fraction < 1.0:
+        raise ValueError("holdout_fraction must be between 0 and 1")
+    if sample_count <= 0 or min_count <= 0:
+        raise ValueError("samples and min_origins must be positive")
+    data: pd.DataFrame = residuals.copy()
+    data["origin"] = pd.to_datetime(data["origin"], utc=True)
+    data["target_hour_utc"] = pd.to_datetime(data["target_hour_utc"], utc=True)
+    data["series"] = data["series"].astype(str)
+    unknown: set[str] = set(data["series"].unique()) - set(SERVICES)
+    if unknown:
+        raise ValueError(f"residuals contain unknown series: {', '.join(sorted(unknown))}")
+    horizon: int = int(config.product_horizon)
+    expected_h: list[int] = list(range(1, horizon + 1))
+    origins: list[pd.Timestamp] = sorted(data["origin"].drop_duplicates().tolist())
+    if len(origins) < 2:
+        raise ValueError("at least two origins are needed for the calibration holdout")
+    calibration_count: int = int(np.floor(len(origins) * (1.0 - fraction)))
+    calibration_count = max(1, min(calibration_count, len(origins) - 1))
+    calibration_origins: list[pd.Timestamp] = origins[:calibration_count]
+    holdout_origins: list[pd.Timestamp] = origins[calibration_count:]
+    calibration_residuals: pd.DataFrame = data.loc[
+        data["origin"].isin(calibration_origins),
+        ["origin", "series", "h", "residual"],
+    ].copy()
+    legacy_widths: dict[tuple[str, str, int], float] = _legacy_widths(
+        data,
+        calibration_origins,
+        horizon=horizon,
+        levels=levels,
+    )
+    order: list[str] = [TOTAL, *SERVICES]
+    eval_rows: list[dict[str, Any]] = []
+    for holdout_index, origin in enumerate(holdout_origins):
+        rows: pd.DataFrame = data.loc[data["origin"] == origin]
+        points: pd.DataFrame = rows.pivot(index="h", columns="series", values="y_hat").reindex(
+            expected_h
+        )[list(SERVICES)]
+        actuals: pd.DataFrame = rows.pivot(index="h", columns="series", values="y").reindex(
+            expected_h
+        )[list(SERVICES)]
+        times: pd.Series = (
+            rows.loc[rows["series"] == SERVICES[0], ["h", "target_hour_utc"]]
+            .drop_duplicates("h")
+            .sort_values("h")
+            .set_index("h")["target_hour_utc"]
+            .reindex(expected_h)
+        )
+        if (
+            bool(points.isna().any().any())
+            or bool(actuals.isna().any().any())
+            or bool(times.isna().any())
+        ):
+            raise ValueError(f"origin {origin} has an incomplete product window")
+        point_frames: list[pd.DataFrame] = [
+            pd.DataFrame(
+                {
+                    "series": service,
+                    "ds": times.to_numpy(),
+                    "y_hat": points[service].to_numpy(dtype=float),
+                }
+            )
+            for service in SERVICES
+        ]
+        point_frames.append(
+            pd.DataFrame(
+                {
+                    "series": TOTAL,
+                    "ds": times.to_numpy(),
+                    "y_hat": points.sum(axis=1).to_numpy(dtype=float),
+                }
+            )
+        )
+        bounds: pd.DataFrame = bootstrap_interval_paths(
+            pd.concat(point_frames, ignore_index=True),
+            calibration_residuals,
+            levels=levels,
+            samples=sample_count,
+            seed=rng_seed + holdout_index,
+            min_origins=min_count,
+        )
+        channel_actual: np.ndarray = actuals.to_numpy(dtype=float)
+        total_actual: np.ndarray = channel_actual.sum(axis=1, keepdims=True)
+        actual_matrix: np.ndarray = np.concatenate([total_actual, channel_actual], axis=1).T
+        for level_name, block_hours in (("hour", 1), ("day", DAY_HOURS), ("week", WEEK_HOURS)):
+            blocks: int = horizon // block_hours
+            for series_index, series in enumerate(order):
+                series_bounds: pd.DataFrame = bounds.loc[
+                    (bounds["series"] == series) & (bounds["level"] == level_name)
+                ].sort_values("h")
+                if len(series_bounds) != blocks:
+                    raise ValueError(
+                        f"the bootstrap bounds for {series}/{level_name} are incomplete"
+                    )
+                if block_hours == 1:
+                    actual_blocks = actual_matrix[series_index]
+                else:
+                    actual_blocks = (
+                        actual_matrix[series_index].reshape(blocks, block_hours).sum(axis=1)
+                    )
+                point_blocks: np.ndarray = series_bounds["y_hat"].to_numpy(dtype=float)
+                low85: np.ndarray = series_bounds["lo_85"].to_numpy(dtype=float)
+                high85: np.ndarray = series_bounds["hi_85"].to_numpy(dtype=float)
+                low90: np.ndarray = series_bounds["lo_90"].to_numpy(dtype=float)
+                high90: np.ndarray = series_bounds["hi_90"].to_numpy(dtype=float)
+                backoff_flag: bool = bool(series_bounds["backoff"].iloc[0])
+                for block in range(blocks):
+                    first_hour: int = 1 + block * block_hours
+                    stamp: pd.Timestamp = pd.Timestamp(times.loc[first_hour])
+                    if stamp.tzinfo is None:
+                        stamp = stamp.tz_localize("UTC")
+                    local: pd.Timestamp = stamp.tz_convert(NEW_YORK_TIMEZONE)
+                    eval_rows.append(
+                        {
+                            "series": series,
+                            "level": level_name,
+                            "h": block,
+                            "hour_of_day": int(local.hour),
+                            "weekday_iso": int(local.dayofweek + 1),
+                            "y": float(actual_blocks[block]),
+                            "y_hat": float(point_blocks[block]),
+                            "lo_85": float(low85[block]),
+                            "hi_85": float(high85[block]),
+                            "lo_90": float(low90[block]),
+                            "hi_90": float(high90[block]),
+                            "legacy_width_85": legacy_widths[(series, level_name, 85)],
+                            "legacy_width_90": legacy_widths[(series, level_name, 90)],
+                            "backoff": backoff_flag,
+                        }
+                    )
+    eval_frame: pd.DataFrame = pd.DataFrame(eval_rows)
+    point_series: pd.Series = eval_frame["y_hat"].astype(float)
+    for level in (85, 90):
+        width: pd.Series = eval_frame[f"legacy_width_{level}"].astype(float)
+        lowered: pd.Series = np.minimum(point_series - width, point_series)
+        eval_frame[f"lo_legacy_{level}"] = np.maximum(0.0, lowered)
+        eval_frame[f"hi_legacy_{level}"] = np.maximum(point_series + width, point_series)
+    group_columns: list[str] = ["series", "level", "h", "hour_of_day", "weekday_iso"]
+    report: pd.DataFrame = metrics_by(eval_frame, group_columns)
+    legacy_rows: list[dict[str, Any]] = []
+    for keys, group in eval_frame.groupby(group_columns, dropna=False):
+        values: tuple[Any, ...] = keys if isinstance(keys, tuple) else (keys,)
+        row: dict[str, Any] = dict(zip(group_columns, values, strict=True))
+        for level in (85, 90):
+            q_low, q_med, q_high = PINBALL_QUANTILES[level]
+            row[f"pinball_legacy_{level}"] = float(
+                np.mean(
+                    [
+                        pinball_loss(group["y"], group[f"lo_legacy_{level}"], q_low),
+                        pinball_loss(group["y"], group["y_hat"], q_med),
+                        pinball_loss(group["y"], group[f"hi_legacy_{level}"], q_high),
+                    ]
+                )
+            )
+        legacy_rows.append(row)
+    report = report.merge(pd.DataFrame(legacy_rows), on=group_columns, how="left")
+    backoff: pd.DataFrame = eval_frame.groupby(group_columns, as_index=False)["backoff"].max()
+    report = report.merge(backoff, on=group_columns, how="left")
+    report["n"] = report["n"].astype(int)
+    return report.loc[:, list(REPORT_COLUMNS)].sort_values(group_columns).reset_index(drop=True)
 
 
 def _fit(

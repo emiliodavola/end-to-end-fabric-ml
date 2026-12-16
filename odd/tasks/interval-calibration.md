@@ -22,11 +22,11 @@ S12. Docs: D23/D40, runbook interval section, feature doc; the dashboard needs n
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | T1 | S1, S3, S4, S5, S6, S10, S11 (core) | inline | done | config + `bootstrap_interval_paths` + schema finite + 9 tests; 330 passed, ruff/format/mypy green |
-| T2 | S7, S11 (backtest) | inline | partial | `build_interval_residuals` (104 weekly origins, refit every 13, update weekly, 672 h, 4 channels, calendar keys) + 4 tests; 334 passed; report + Delta table wiring pending |
-| T2b | S7, S11 (report) | inline | pending | per-combination coverage/pinball report + `forecast_interval_residuals` Delta write in `Train_Forecast` + structural tests |
-| T3 | S2, S9, S10 | inline | pending | reconcile/job `interval_method`, Train/Serve notebooks |
-| T4 | S8 | inline | pending | evaluation grouping and legacy comparison |
-| T5 | S12 | inline | pending | docs and acceptance verification |
+| T2 | S7, S11 (backtest) | inline | done | `build_interval_residuals` (104 weekly origins, refit every 13, update weekly, 672 h, 4 channels, calendar keys) + 4 tests; see L3 |
+| T2b | S7, S11 (report) | inline | done | `build_interval_report` (80/20 holdout, legacy baseline) + 3 tests; `Train_Forecast` writes `forecast_interval_residuals` and `interval_report.json`; structural test |
+| T3 | S2, S9, S10 | inline | done | `job.py` interval params; `Train_Forecast` backtest/table/summary; `Serve_Forecast` loads served-version residuals, records `interval_method`/`calibration_run_id`; job + notebook structural tests |
+| T4 | S8 | inline | done | `intervals.add_calendar_columns`; `evaluate_intervals.py` groups by level/series, `h`, `hour_of_day`, `weekday_iso`; legacy pinball comparison in the holdout report; tests |
+| T5 | S12 | inline | partial | docs updated (runbook, D40, D23, README); local gates green (342 tests); live deploy/retrain + holdout gates pending |
 
 ## Log
 
@@ -35,3 +35,16 @@ L1 (2026-12-15): started #70 on `feat/interval-calibration` (user: "continuá co
 L2 (2026-12-15): conformal cross-temporal was investigated, not adopted for #70. `hierarchicalforecast` 1.5.3 (latest on PyPI; same checks on `main`) supports conformal only with `temporal=False`; `temporal=True` requires `Y_df=None` while conformal requires `Y_df` (both error paths reproduced). A manual component-wise conformal on a combined cross-temporal hierarchy (Principato et al., arXiv:2411.13479 + Girolimetto et al., IJF 2024) is documented as an alternative in `docs/conformal-cross-temporal.md`. Interval bounds are marginal per node and are not required to be coherent; coherence applies to the point forecasts and to the simulated paths. Decision: keep #70's `origin_bootstrap_v1`; no code reimplementation; T2-T5 continue as planned.
 
 L3 (2026-12-15): T2 residuals backtest implemented. `train.py::build_interval_residuals` builds weekly origins ending at the last full `product_horizon` window inside the calibration history (the test month is never passed in), refits the champion configuration every `refit_weeks` origins and updates it between refits, predicts `h=1..H` for the four channels and returns the residual table with local New York calendar keys (`hour_of_day`, `weekday_iso`). Tests cover origin spacing, refit/update cadence, dropping an incomplete-window origin, and missing-channel/short-frame rejection. 334 passed, ruff/format/mypy green. Pending within T2: the per-combination report and the `forecast_interval_residuals` Delta write in `Train_Forecast`.
+
+L4 (2026-12-15): T2b-T4 implemented on `feat/interval-calibration`. T2b: `build_interval_report`
+evaluates the 80/20 calibration holdout at hour/day/week with calendar keys and adds the legacy
+fixed-width pinball baseline; `Train_Forecast` writes the partitioned `forecast_interval_residuals`
+table and `_train_log/interval_report.json` and records the interval fields in the summary. T3:
+`run_hourly_job` accepts `interval_method`/`interval_residuals`/`interval_samples`/`interval_seed`/
+`min_origins`; `Serve_Forecast` selects the method from the training summary (legacy fallback),
+loads the served-version residuals and records `interval_method`/`calibration_run_id` (no schema
+change). T4: `add_calendar_columns` and `evaluate_intervals.py` grouping by level/series, `h`,
+`hour_of_day` and `weekday_iso`. Docs updated in runbook, D40, D23 and README. Local gate: 342
+passed, ruff/format/mypy green, notebooks compile. Pending T5: deploy analytics notebooks, run
+Train to write residuals/report, verify the holdout coverage/pinball gates and the live serving
+before switching from legacy; PR not opened yet.

@@ -13,7 +13,12 @@ import pandas as pd
 import pytest
 
 from fabric_forecast.config import ForecastConfig, load_forecast_config
-from fabric_forecast.train import RESIDUAL_COLUMNS, build_interval_residuals
+from fabric_forecast.train import (
+    REPORT_COLUMNS,
+    RESIDUAL_COLUMNS,
+    build_interval_report,
+    build_interval_residuals,
+)
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG: ForecastConfig = replace(
@@ -178,6 +183,81 @@ def test_incomplete_product_window_origin_is_dropped() -> None:
     assert len(residuals) == 5 * 4 * 168
     assert residuals["origin"].nunique() == 5
     assert pd.Timestamp(residuals["origin"].max()) < last_origin
+
+
+def residual_table(origins: int = 5, hours: int = 168) -> pd.DataFrame:
+    """Build a synthetic residual table for the interval report."""
+    base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for origin_index in range(origins):
+        origin: pd.Timestamp = base + pd.Timedelta(weeks=origin_index)
+        start: pd.Timestamp = origin + pd.Timedelta(hours=3)
+        for service_index, service in enumerate(SERVICES):
+            for h in range(1, hours + 1):
+                y_hat: float = 100.0 + service_index * 10.0 + float(h % 24) * 0.5
+                amplitude: float = 1.5 if 8 <= (h % 24) <= 20 else 0.5
+                residual: float = (
+                    (service_index + 1) * amplitude * (1.0 if (h + origin_index) % 2 == 0 else -1.0)
+                )
+                rows.append(
+                    {
+                        "origin": origin,
+                        "series": service,
+                        "h": h,
+                        "y": y_hat + residual,
+                        "y_hat": y_hat,
+                        "residual": residual,
+                        "target_hour_utc": start + pd.Timedelta(hours=h - 1),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_interval_report_metrics_contract() -> None:
+    """The holdout report has the documented columns, groups and metrics."""
+    report: pd.DataFrame = build_interval_report(
+        residual_table(), CONFIG, samples=100, seed=3, min_origins=2
+    )
+    assert tuple(report.columns) == REPORT_COLUMNS
+    assert set(report["series"]) == {"total", *SERVICES}
+    assert set(report["level"]) == {"hour", "day", "week"}
+    assert bool(report["n"].ge(1).all())
+    assert (report["width_85"] <= report["width_90"] + 1e-9).all()
+    metric_columns: list[str] = [
+        "coverage_85",
+        "coverage_90",
+        "pinball_85",
+        "pinball_90",
+        "pinball_legacy_85",
+        "pinball_legacy_90",
+    ]
+    assert bool(report[metric_columns].notna().all().all())
+    assert bool(report["coverage_85"].between(0.0, 1.0).all())
+    assert int(report.loc[report["level"] == "hour", "h"].max()) == 167
+    assert int(report.loc[report["level"] == "day", "h"].max()) == 6
+    assert int(report.loc[report["level"] == "week", "h"].max()) == 0
+    assert not bool(report["backoff"].any())
+
+
+def test_interval_report_is_deterministic_and_flags_backoff() -> None:
+    """The same residuals and seed give the same report; few origins back off."""
+    first: pd.DataFrame = build_interval_report(
+        residual_table(), CONFIG, samples=80, seed=5, min_origins=2
+    )
+    second: pd.DataFrame = build_interval_report(
+        residual_table(), CONFIG, samples=80, seed=5, min_origins=2
+    )
+    pd.testing.assert_frame_equal(first, second)
+    flagged: pd.DataFrame = build_interval_report(
+        residual_table(), CONFIG, samples=80, seed=5, min_origins=60
+    )
+    assert bool(flagged["backoff"].all())
+
+
+def test_interval_report_requires_two_origins() -> None:
+    """One origin cannot provide a holdout split."""
+    with pytest.raises(ValueError):
+        build_interval_report(residual_table(origins=1), CONFIG, samples=50, min_origins=1)
 
 
 def test_missing_channel_and_short_frame_are_rejected() -> None:

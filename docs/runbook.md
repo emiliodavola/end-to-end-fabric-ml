@@ -370,6 +370,19 @@ taken absolute, and quantiled per series; the half-width is applied around the r
 When the calibration window is shorter than one block, the day/week interval falls back to the
 summed-sample quantiles. The points stay coherent; `Bootstrap` remains out of scope.
 
+Origin-bootstrap intervals (#70): `conf/forecast.json` carries an `interval_calibration` block
+(`method=origin_bootstrap_v1`, 104 weekly origins, refit every 13 weeks, 2000 samples, seed
+20260801, min_origins 60, holdout 0.2). `Train_Forecast` runs the rolling-origin backtest
+(`build_interval_residuals`), writes `forecast_interval_residuals` (partitioned by
+`model_version`/`interval_method`) and `_train_log/interval_report.json`; the report groups
+coverage, width and pinball by `series x level x h x hour_of_day x weekday_iso` and compares with
+the legacy fixed-width baseline. `Serve_Forecast` selects the method from the training summary
+(legacy fallback until a summary records `interval_method`), loads the residuals of the served
+version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
+marginal per node (not additive); coherence applies to the point forecasts and the simulated
+paths. The legacy method stays the live default until the new method is deployed and passes its
+holdout gates.
+
 ## Version manifest
 
 `scripts/versions.py` snapshots the live Fabric platform: capacity SKU/region, each workspace's
@@ -673,7 +686,8 @@ is missing, the app reports the error instead of crashing.
 
 `scripts/evaluate_intervals.py` measures empirical coverage and pinball loss for the 85/90
 intervals. It joins `gold_predictions` with `gold_demand_hourly` in the `lh_gold` SQL endpoint
-(the shortcut exposes the predictions) and groups by level and series.
+(the shortcut exposes the predictions) and reports the overall metrics and groups by level/series,
+by horizon `h`, by `hour_of_day` and by `weekday_iso`.
 
 ```powershell
 uv sync --group app
@@ -683,11 +697,11 @@ uv run python scripts/evaluate_intervals.py
 ```
 
 Coverage should be close to 85/90; much higher means the bands are conservative, lower means they
-are too narrow. The current design pools the calibration residuals and applies the same quantile at
-every horizon (#41), so the near horizons are likely over-covered and the far ones under-covered.
-Today the live origin has no actual overlap: the August replay (D9) must produce the month first.
-Validation coverage also needs persisted validation predictions with intervals; that is a
-follow-up.
+are too narrow. The legacy live intervals pool the calibration residuals and apply the same
+quantile at every horizon (#41); the origin-bootstrap method (#70) conditions the bands on the
+horizon and calendar through the residual backtest and is validated by the holdout report in
+`_train_log/interval_report.json` before it becomes the live default. Today the live origin has no
+actual overlap on the new method; the August replay (D9) must produce the month first.
 
 ## From zero to gold
 
@@ -1070,8 +1084,10 @@ expressed in Git and must be enabled once:
 - [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
       monitor already persists `retrain_requested` with its context.
 - [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
-- [ ] Implement #70: per-combination prediction intervals (series x level x horizon/calendar);
-      the current bands are a fixed width per series and level.
+- [ ] Roll out #70: per-combination prediction intervals implemented on `feat/interval-calibration`
+      (origin bootstrap, residuals table + report, Train/Serve wiring, evaluation grouping); deploy
+      the analytics notebooks, run Train to write `forecast_interval_residuals` and check the
+      holdout coverage/pinball gates before switching the live serving from legacy.
 - [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.

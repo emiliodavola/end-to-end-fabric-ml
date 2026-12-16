@@ -41,6 +41,16 @@ def test_train_notebook_overwrites_the_calibration_schema() -> None:
     assert "overwriteSchema" in text
 
 
+def test_train_notebook_writes_interval_residuals_and_report() -> None:
+    """The backtest persists the residuals and the per-combination report."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "forecast_interval_residuals" in text
+    assert "build_interval_residuals" in text
+    assert "build_interval_report" in text
+    assert "interval_report.json" in text
+    assert "interval_method" in text
+
+
 def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
     """The run stores the val baseline and applies the D22 guards."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")

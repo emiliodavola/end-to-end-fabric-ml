@@ -2,7 +2,8 @@
 
 Reads ``gold_predictions`` (reconciled) and the actual ``gold_demand_hourly``
 from the ``lh_gold`` SQL endpoint (the shortcut exposes the predictions) and
-prints the metrics by level and series. The script is read-only.
+prints the metrics by level and series, by horizon ``h``, by ``hour_of_day``
+and by ``weekday_iso``. The script is read-only.
 
 Environment:
 
@@ -28,12 +29,13 @@ from azure.identity import DefaultAzureCredential
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
-from fabric_forecast.intervals import interval_metrics, metrics_by
+from fabric_forecast.intervals import add_calendar_columns, interval_metrics, metrics_by
 
 SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 QUERY_TEMPLATE = """
     SELECT p.origin, p.series, p.level, p.h,
            p.y_hat, p.lo_85, p.hi_85, p.lo_90, p.hi_90,
+           MIN(p.target_start_local) AS target_start_local,
            SUM(a.trips) AS y
     FROM {schema}.gold_predictions AS p
     JOIN {schema}.gold_demand_hourly AS a
@@ -120,12 +122,22 @@ def main(argv: list[str] | None = None) -> int:
             "or the origin is outside the realized data."
         )
         return 0
+    frame = add_calendar_columns(frame)
     overall: dict[str, float] = interval_metrics(frame)
     by: pd.DataFrame = metrics_by(frame, ("level", "series"))
+    by_h: pd.DataFrame = metrics_by(frame, ("level", "series", "h"))
+    by_hour: pd.DataFrame = metrics_by(frame, ("level", "series", "hour_of_day"))
+    by_weekday: pd.DataFrame = metrics_by(frame, ("level", "series", "weekday_iso"))
     if args.json:
         sys.stdout.write(
             json.dumps(
-                {"overall": overall, "by": by.to_dict(orient="records")},
+                {
+                    "overall": overall,
+                    "by": by.to_dict(orient="records"),
+                    "by_h": by_h.to_dict(orient="records"),
+                    "by_hour": by_hour.to_dict(orient="records"),
+                    "by_weekday": by_weekday.to_dict(orient="records"),
+                },
                 indent=2,
             )
             + "\n"
@@ -136,6 +148,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {key}: {value:.4f}")
         print("\nby level and series:")
         print(by.to_string(index=False))
+        print("\nby hour of day:")
+        print(by_hour.to_string(index=False))
+        print("\nby weekday:")
+        print(by_weekday.to_string(index=False))
     return 0
 
 

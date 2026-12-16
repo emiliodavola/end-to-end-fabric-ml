@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from fabric_forecast.intervals import (
+    add_calendar_columns,
     coverage,
     interval_metrics,
     metrics_by,
@@ -58,6 +59,43 @@ def test_interval_metrics_and_groups() -> None:
     assert len(by) == 2
     assert set(by["level"]) == {"hour", "day"}
     assert by.loc[by["level"] == "day", "coverage_90"].iloc[0] == 1.0
+
+
+def test_add_calendar_columns_derives_hour_and_weekday() -> None:
+    """The calendar columns follow the local target timestamp."""
+    frame = pd.DataFrame(
+        {"target_start_local": pd.to_datetime(["2026-08-01 04:00", "2026-08-02 20:00"])}
+    )
+    result = add_calendar_columns(frame)
+    assert result["hour_of_day"].tolist() == [4, 20]
+    local = pd.to_datetime(frame["target_start_local"])
+    assert result["weekday_iso"].tolist() == (local.dt.dayofweek + 1).tolist()
+    with pytest.raises(ValueError):
+        add_calendar_columns(pd.DataFrame({"other": [1]}))
+
+
+def test_metrics_by_groups_by_hour_and_weekday() -> None:
+    """The metrics can be grouped by calendar columns."""
+    frame = pd.DataFrame(
+        {
+            "level": ["hour", "hour", "hour"],
+            "series": ["yellow", "yellow", "yellow"],
+            "h": [0, 1, 2],
+            "hour_of_day": [10, 10, 22],
+            "weekday_iso": [6, 6, 6],
+            "y": [10.0, 20.0, 30.0],
+            "y_hat": [11.0, 19.0, 31.0],
+            "lo_85": [9.0, 18.0, 29.0],
+            "hi_85": [12.0, 21.0, 32.0],
+            "lo_90": [8.0, 17.0, 28.0],
+            "hi_90": [13.0, 22.0, 33.0],
+        }
+    )
+    by_hour: pd.DataFrame = metrics_by(frame, ("level", "series", "hour_of_day"))
+    assert set(by_hour["hour_of_day"]) == {10, 22}
+    assert by_hour.loc[by_hour["hour_of_day"] == 10, "n"].iloc[0] == 2.0
+    by_weekday: pd.DataFrame = metrics_by(frame, ("level", "series", "weekday_iso"))
+    assert by_weekday["n"].iloc[0] == 3.0
 
 
 def test_interval_metrics_rejects_missing_columns_and_empty_frames() -> None:

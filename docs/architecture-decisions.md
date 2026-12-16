@@ -605,7 +605,10 @@ retired as a misread of the product cadence.
   The library reconciles cross-sectionally with a **held-out calibration window** (actuals plus
   fitted values), then sums the cross-sectionally reconciled conformal sample paths over exact
   24 h / 168 h blocks and takes empirical quantiles for the day and week levels. This keeps the
-  intervals conformal and the points coherent; `Bootstrap` remains out of scope.
+  intervals conformal and the points coherent; `Bootstrap` remains out of scope. #70 adds an
+  origin-bootstrap method (`origin_bootstrap_v1`) with coherent simulated paths and marginal
+  per-node quantiles, selected from the training summary/config; the legacy method remains
+  available during the migration.
 - **Serving**: the hourly batch pipeline writes `gold_predictions` to `lh_analytics`; `lh_gold`
   exposes it through a shortcut (no copy, D6). The table is partitioned by local date/hour
   (America/New_York) for consumers; the model axis and `origin` stay UTC to avoid DST gaps. The
@@ -957,9 +960,12 @@ Consequences:
   and the live serving emits the 672-hour product (verified: 672 hour + 28 day + 4 week nodes).
 - **Evaluation caveat.** The val window (8 weeks) yields two non-overlapping 4-week origins and
   August (31 days) yields one; interval coverage must be measured with rolling origins
-  (`scripts/evaluate_intervals.py`). The day/week intervals are a per-node split-conformal from the
-  calibration residuals; the hourly interval is the cross-sectional `hierarchicalforecast` conformal.
-  A horizon-specific quantile is still open (#41); the current split is per series and level.
+  (`scripts/evaluate_intervals.py`). Legacy intervals are a per-node split-conformal from the
+  calibration residuals (day/week) and the cross-sectional `hierarchicalforecast` conformal (hour);
+  #70 (absorbs #41) adds the coherent origin-bootstrap (`origin_bootstrap_v1`) with rolling-origin
+  residuals in `forecast_interval_residuals`, a per-combination report and grouping by `h`,
+  `hour_of_day`, `weekday_iso`, `level` and `series`. Interval bounds are marginal per node and are
+  not required to be coherent; coherence applies to points and simulated paths.
 - **Model name.** The registered model is `demand`; the name is a label, not the horizon.
 - **Gold features.** `gold_features` stays a 168-hour evaluation/serving contract (D23/D36); it is
   not the model input.
@@ -1075,8 +1081,9 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
       implemented in `app/`; not hosted in Fabric).
 - [x] Zone flow: **deferred** (2026-12-07); it stays an exploration notebook and does not ship as a
       gold artifact in phase 1.
-- [ ] Interval calibration: measure coverage/pinball (#41) and implement horizon-aware conformal
-      calibration; today the calibration residuals are pooled across the 8-week path.
+- [ ] Interval calibration: measure coverage/pinball on the live holdout and roll out the #70
+      origin-bootstrap method; the legacy residuals are still pooled across the 8-week path until
+      then.
 - [ ] Hosting for the external dashboard (local today; D13 keeps it outside Fabric).
 
 ## 8. Glossary

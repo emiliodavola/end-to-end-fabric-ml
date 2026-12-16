@@ -82,8 +82,8 @@ tuned with `raw_steps=675`.
   2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
   [decision record](docs/architecture-decisions.md) and the
   [dataset notes](docs/nyc-tlc-dataset-notes.md).
-- **Open**: interval calibration (#70), the retraining dispatch to the challenger pipeline, dashboard
-  hosting, and the trial close (#39/D26). The August replay completed on 2026-12-13; the cross-month
+- **Open**: the interval calibration rollout (#70, implemented in code; live retrain pending), the
+  retraining dispatch to the challenger pipeline, dashboard hosting, and the trial close (#39/D26). The August replay completed on 2026-12-13; the cross-month
   stray fix (#72) restored the dropped trips and makes the replay match the bulk gold. The August
   evaluation ran on 2026-12-15 (champion retained by the D22 guard) and `Monitor_Forecast` is live on
   the hourly schedule.

@@ -51,6 +51,8 @@ from fabric_forecast.series import build_model_series, filter_for_metrics
 from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
+    build_interval_report,
+    build_interval_residuals,
     evaluate_base,
     fit_final,
     fit_selection,
@@ -508,6 +510,49 @@ def main() -> dict[str, Any]:
             "alias_supported": alias_supported,
         }
 
+    interval_method: str = config.interval_calibration.method
+    interval_residuals_written: bool = False
+    interval_residual_rows: int = 0
+    interval_report_rows: int = 0
+    interval_calibration_version: str | None = None
+    if interval_method != "legacy":
+        calibration_settings = config.interval_calibration
+        serving_version: str = str(champion_block.get("registered_version") or version)
+        serving_uri_for_intervals: str = str(
+            champion_block.get("model_uri") or candidate_uri
+        )
+        if str(version) == serving_version:
+            backtest_model = champion
+            backtest_model_name: str = champion_name
+        else:
+            backtest_model = mlforecast_flavor.load_model(
+                model_uri=serving_uri_for_intervals
+            )
+            backtest_model_name = next(iter(backtest_model.models_))
+        backtest_origins: int = 8 if SMOKE else calibration_settings.origins
+        residuals: pd.DataFrame = build_interval_residuals(
+            backtest_model,
+            train_and_val,
+            config,
+            model_name=backtest_model_name,
+            model_version=serving_version,
+            interval_method=interval_method,
+            origins=backtest_origins,
+            refit_weeks=calibration_settings.refit_weeks,
+            run_id=run_id,
+        )
+        interval_report: pd.DataFrame = build_interval_report(residuals, config)
+        interval_residual_rows = len(residuals)
+        interval_report_rows = len(interval_report)
+        interval_calibration_version = serving_version
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        spark.createDataFrame(residuals).write.mode("overwrite").partitionBy(
+            "model_version", "interval_method"
+        ).format("delta").saveAsTable("forecast_interval_residuals")
+        interval_residuals_written = True
+        with open(f"{RESULT_DIR}/interval_report.json", "w", encoding="utf-8") as handle:
+            json.dump(interval_report.to_dict(orient="records"), handle, indent=2, default=str)
+
     summary: dict[str, Any] = {
         "status": "ok",
         "config": {
@@ -526,6 +571,11 @@ def main() -> dict[str, Any]:
         "calibration_rows": len(calibration),
         "calibration_written": calibration_written,
         "baseline_rows": len(baseline_rows),
+        "interval_method": interval_method,
+        "interval_residuals_written": interval_residuals_written,
+        "interval_residual_rows": interval_residual_rows,
+        "interval_report_rows": interval_report_rows,
+        "interval_calibration_version": interval_calibration_version,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     write_summary(summary)
