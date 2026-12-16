@@ -14,10 +14,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget
 from fabric_forecast.horizon import ForecastOrigin, forecast_path
+from fabric_forecast.reconcile import SERVICES
+from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import mase_by_series, wape
 from fabric_forecast.tune import AutomlFactory, build_automlforecast, prediction_intervals
 
@@ -458,6 +461,165 @@ def august_walk_forward(
         metrics[f"august_mase_{row['series']}"] = float(row["mase"])
     metrics.update(wape_by_level(predictions, predictions))
     return WalkForwardResult(predictions=predictions, metrics=metrics)
+
+
+RESIDUAL_COLUMNS: tuple[str, ...] = (
+    "model_version",
+    "interval_method",
+    "origin",
+    "h",
+    "series",
+    "y",
+    "y_hat",
+    "residual",
+    "target_hour_utc",
+    "target_hour_local",
+    "hour_of_day",
+    "weekday_iso",
+    "run_id",
+    "created_at",
+)
+
+
+def build_interval_residuals(
+    champion: Any,
+    frame: pd.DataFrame,
+    config: ForecastConfig,
+    *,
+    model_name: str,
+    model_version: str,
+    interval_method: str = "origin_bootstrap_v1",
+    origins: int = 104,
+    refit_weeks: int = 13,
+    run_id: str = "local",
+    created_at: Any | None = None,
+) -> pd.DataFrame:
+    """Build the rolling-origin residuals for the interval calibration (#70).
+
+    The frame is the calibration history: the test month is never passed in.
+    Origins are weekly issuance hours whose full ``product_horizon`` window is
+    realized inside the frame. The champion configuration is reused without
+    retuning: it is refit from scratch every ``refit_weeks`` origins and updated
+    with the new observations between refits.
+
+    Args:
+        champion: Fitted champion (``MLForecast``-compatible with ``fit``,
+            ``update`` and ``predict``).
+        frame: Calibration history with ``unique_id``, ``ds`` and ``y`` for the
+            four channels; no test-month rows.
+        config: Forecast configuration (horizon, D_max, frequency).
+        model_name: Model column produced by ``predict``.
+        model_version: Registered model version the residuals belong to.
+        interval_method: Interval method label written to the table.
+        origins: Maximum number of weekly origins (the latest valid ones).
+        refit_weeks: Refit cadence in origins; between refits the model updates.
+        run_id: MLflow run id for the audit column.
+        created_at: Row creation timestamp; defaults to now in UTC.
+
+    Returns:
+        One row per ``(origin, series, h)`` with ``y``, ``y_hat``, ``residual``
+        and the target calendar columns; ``h`` is ``1..product_horizon``.
+
+    Raises:
+        ValueError: If the frame lacks a channel, is too short for one origin or
+            no origin has a complete realized product window.
+    """
+    if origins <= 0:
+        raise ValueError("origins must be positive")
+    if refit_weeks <= 0:
+        raise ValueError("refit_weeks must be positive")
+    required: set[str] = {"unique_id", "ds", "y"}
+    if not required <= set(frame.columns):
+        raise ValueError(f"frame needs columns: {', '.join(sorted(required))}")
+    data: pd.DataFrame = frame.loc[:, ["unique_id", "ds", "y"]].copy()
+    data["unique_id"] = data["unique_id"].astype(str)
+    data["ds"] = pd.to_datetime(data["ds"], utc=True)
+    data["y"] = data["y"].astype("float64")
+    present: set[str] = set(data["unique_id"].unique())
+    expected_series: set[str] = set(SERVICES)
+    if present != expected_series:
+        missing: list[str] = sorted(expected_series - present)
+        extra: list[str] = sorted(present - expected_series)
+        raise ValueError(
+            f"frame must contain exactly the four channels; missing={missing}, extra={extra}"
+        )
+    data = data.sort_values(["unique_id", "ds"]).reset_index(drop=True)
+    start: pd.Timestamp = data["ds"].min()
+    end: pd.Timestamp = data["ds"].max()
+    last_origin: pd.Timestamp = end - pd.Timedelta(hours=config.product_horizon)
+    candidates: list[pd.Timestamp] = [
+        last_origin - pd.Timedelta(weeks=index) for index in range(origins - 1, -1, -1)
+    ]
+    usable: list[pd.Timestamp] = [
+        origin
+        for origin in candidates
+        if origin - pd.Timedelta(hours=config.d_max_hours + 1) >= start
+    ]
+    if not usable:
+        raise ValueError("frame is too short for an interval residual origin")
+    stamp: pd.Timestamp = (
+        pd.Timestamp(created_at) if created_at is not None else pd.Timestamp.now(tz="UTC")
+    )
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    model: Any = None
+    last_seen: pd.Timestamp | None = None
+    frames: list[pd.DataFrame] = []
+    expected_rows: int = len(SERVICES) * config.product_horizon
+    for index, origin_ts in enumerate(usable):
+        forecast_origin: ForecastOrigin = ForecastOrigin(
+            issuance_hour=origin_ts.to_pydatetime(),
+            d_max_hours=config.d_max_hours,
+            product_horizon=config.product_horizon,
+        )
+        finalized: pd.Timestamp = pd.Timestamp(forecast_origin.last_finalized)
+        if model is None or index % refit_weeks == 0:
+            fit_frame: pd.DataFrame = data.loc[data["ds"] <= finalized, ["unique_id", "ds", "y"]]
+            if fit_frame.empty:
+                continue
+            model = copy.deepcopy(champion)
+            model.fit(fit_frame)
+            last_seen = finalized
+        else:
+            if last_seen is not None:
+                new_rows: pd.DataFrame = data.loc[
+                    (data["ds"] > last_seen) & (data["ds"] <= finalized),
+                    ["unique_id", "ds", "y"],
+                ]
+                if not new_rows.empty:
+                    model.update(new_rows, validate_new_data=True)
+            last_seen = finalized
+        path: pd.DataFrame = forecast_path(model, forecast_origin, model_name=model_name)
+        path_rows: pd.DataFrame = path.loc[
+            :, ["unique_id", "ds", "h", "target_hour_utc", model_name]
+        ].rename(columns={model_name: "y_hat"})
+        merged: pd.DataFrame = path_rows.merge(
+            data.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+        )
+        if len(merged) != expected_rows:
+            continue
+        merged["origin"] = origin_ts
+        merged["h"] = merged["h"].astype(int) + 1
+        merged["series"] = merged["unique_id"]
+        merged["residual"] = merged["y"] - merged["y_hat"]
+        utc_targets: pd.Series = pd.to_datetime(merged["target_hour_utc"], utc=True)
+        local: pd.Series = utc_targets.dt.tz_convert(NEW_YORK_TIMEZONE)
+        merged["target_hour_utc"] = utc_targets
+        merged["target_hour_local"] = local
+        merged["hour_of_day"] = local.dt.hour.astype(int)
+        merged["weekday_iso"] = (local.dt.dayofweek + 1).astype(int)
+        merged["model_version"] = str(model_version)
+        merged["interval_method"] = str(interval_method)
+        merged["run_id"] = str(run_id)
+        merged["created_at"] = stamp
+        frames.append(merged.loc[:, list(RESIDUAL_COLUMNS)])
+    if not frames:
+        raise ValueError("no origin has a complete realized product window")
+    residuals: pd.DataFrame = pd.concat(frames, ignore_index=True)
+    residuals = residuals.sort_values(["origin", "series", "h"]).reset_index(drop=True)
+    numeric: np.ndarray = residuals.loc[:, ["y", "y_hat", "residual"]].to_numpy(dtype=float)
+    if not bool(np.isfinite(numeric).all()):
+        raise ValueError("the interval residuals contain non-finite values")
+    return residuals
 
 
 def _fit(
