@@ -380,8 +380,14 @@ the legacy fixed-width baseline. `Serve_Forecast` selects the method from the tr
 (legacy fallback until a summary records `interval_method`), loads the residuals of the served
 version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
 marginal per node (not additive); coherence applies to the point forecasts and the simulated
-paths. The legacy method stays the live default until the new method is deployed and passes its
-holdout gates.
+paths. The method is live since 2026-12-16: `Train_Forecast` wrote 279,552 residuals (104 weekly
+origins x 4 channels x 672 h) for serving version 3 and 6,330 report rows; the holdout passed the
+overall coverage gates (85: 0.861, 90: 0.910) and pinball was below the legacy baseline (85: 1016
+vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightly (cov85
+0.910/0.893, cov90 0.946/0.964) and the week level has fewer than 10 distinct widths (4 h nodes
+per origin); no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
+`2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
+`41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
 
 ## Version manifest
 
@@ -1084,10 +1090,11 @@ expressed in Git and must be enabled once:
 - [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
       monitor already persists `retrain_requested` with its context.
 - [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
-- [ ] Roll out #70: per-combination prediction intervals implemented on `feat/interval-calibration`
-      (origin bootstrap, residuals table + report, Train/Serve wiring, evaluation grouping); deploy
-      the analytics notebooks, run Train to write `forecast_interval_residuals` and check the
-      holdout coverage/pinball gates before switching the live serving from legacy.
+- [x] Roll out #70: per-combination prediction intervals live since 2026-12-16 (origin bootstrap
+      for serving version 3, residuals table + report, Train/Serve wiring, evaluation grouping);
+      overall coverage/pinball gates pass; yellow day/week over-cover slightly and the week level
+      has fewer than 10 distinct widths (4 h nodes per origin) — calibration tuning remains a
+      follow-up.
 - [ ] Decide where to host the external dashboard (local today; D13 keeps it outside Fabric).
 - [ ] Optional follow-up: add a gold stage switch so feature iteration rebuilds only
       `gold_features` from the persisted `gold_demand_hourly` instead of re-scanning silver.

@@ -26,7 +26,7 @@ S12. Docs: D23/D40, runbook interval section, feature doc; the dashboard needs n
 | T2b | S7, S11 (report) | inline | done | `build_interval_report` (80/20 holdout, legacy baseline) + 3 tests; `Train_Forecast` writes `forecast_interval_residuals` and `interval_report.json`; structural test |
 | T3 | S2, S9, S10 | inline | done | `job.py` interval params; `Train_Forecast` backtest/table/summary; `Serve_Forecast` loads served-version residuals, records `interval_method`/`calibration_run_id`; job + notebook structural tests |
 | T4 | S8 | inline | done | `intervals.add_calendar_columns`; `evaluate_intervals.py` groups by level/series, `h`, `hour_of_day`, `weekday_iso`; legacy pinball comparison in the holdout report; tests |
-| T5 | S12 | inline | partial | docs updated (runbook, D40, D23, README); local gates green (342 tests); live deploy/retrain + holdout gates pending |
+| T5 | S12 | inline | done (live rollout; two conservative over-coverage caveats) | docs updated; 342 tests; deploy Environment+Notebooks, Train 2026-12-16 (279,552 residuals, 6,330 report rows), Serve reissued origin 2026-09-01 with `origin_bootstrap_v1`; see L5 |
 
 ## Log
 
@@ -48,3 +48,17 @@ change). T4: `add_calendar_columns` and `evaluate_intervals.py` grouping by leve
 passed, ruff/format/mypy green, notebooks compile. Pending T5: deploy analytics notebooks, run
 Train to write residuals/report, verify the holdout coverage/pinball gates and the live serving
 before switching from legacy; PR not opened yet.
+
+L5 (2026-12-16): live rollout executed. Deployed `Forecast_Environment` (published 00:51) and the
+analytics notebooks; uploaded `conf/forecast.json` to `lh_analytics/Files/_config`. `Train_Forecast`
+full-budget completed (06:48 UTC): serving retained at `demand` v3 (candidate v5 retained by the
+D22 guard), `interval_method=origin_bootstrap_v1`, 279,552 residuals (104 origins x 4 channels x
+672 h) and 6,330 report rows written for version 3. Holdout gates: overall cov85 0.861 and cov90
+0.910 pass; pinball 85/90 1016/923 below legacy 1078/964; `backoff=false`; per series x level all
+in band except yellow day (cov85 0.910, cov90 0.946) and yellow week (cov90 0.964), which
+over-cover conservatively; no bucket below the floors. Width variation: hour 672 distinct per
+series and day 28; week has 4 distinct (only 4 h nodes per origin; report 8) below the literal
+>=10 criterion. `Serve_Forecast` reissued origin `2026-09-01 06:00` with
+`interval_method=origin_bootstrap_v1` and `calibration_run_id=41827ce9-dea3-44c4-b229-2bfa5b2aa368`
+(3,520 rows: 3,360 hour + 140 day + 20 week). Diagnostics cleaned up; PR #76 remains open and #70
+stays open pending the calibration-tuning decision.
