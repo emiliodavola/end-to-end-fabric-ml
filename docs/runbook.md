@@ -349,7 +349,7 @@ uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_anal
 | `tune.py` | `AutoMLForecast` construction, conformal `PredictionIntervals`, tuned-config extraction |
 | `train.py` | `fit_selection(train)` and `fit_final(train+val)`; never August |
 | `select.py` | MASE per channel and WAPE per level |
-| `reconcile.py` | cross-sectional and temporal reconciliation, conformal 85/90 intervals |
+| `reconcile.py` | cross-sectional and temporal reconciliation; legacy conformal and `origin_bootstrap_v1` intervals |
 | `schema.py` | `gold_predictions` columns, target windows and validator |
 | `job.py` | deterministic hourly pipeline (`forecast_path → reconcile → schema`) |
 | `watermark.py` | `H = f + (D_max + 1)`, lag and lease |
@@ -368,7 +368,8 @@ The hourly interval is that cross-sectional conformal interval. `hierarchicalfor
 half-width: the calibration residuals (`actual - fitted`) are summed over each 24 h / 168 h block,
 taken absolute, and quantiled per series; the half-width is applied around the reconciled point.
 When the calibration window is shorter than one block, the day/week interval falls back to the
-summed-sample quantiles. The points stay coherent; `Bootstrap` remains out of scope.
+summed-sample quantiles. The points stay coherent; `Bootstrap` remains out of scope for this legacy
+path (the origin-bootstrap method below replaces it).
 
 Origin-bootstrap intervals (#70): `conf/forecast.json` carries an `interval_calibration` block
 (`method=origin_bootstrap_v1`, 104 weekly origins, refit every 13 weeks, 2000 samples, seed
@@ -455,8 +456,8 @@ version 3; the calibration rerun completed and registered **version 4** with
 `rolling_mase=0.3826`, WAPE hour/day/week `0.1404/0.0886/0.0828`). The explicit `lags=[24,168]`
 candidate was evaluated but did not beat the tuned winner, so the selected feature space omits 168.
 Load the champion with `models:/demand/Production` (or read `model_uri` from the summary).
-August is **pending**: `gold_demand_hourly` currently has only 16 August rows through
-2026-08-01 03:00, so there is no full 672-hour window until the replay (D9) runs.
+August 2026 is available from the replay (completed 2026-12-13), so the full 672-hour
+holdout window exists; the earlier pending note (16 rows) was resolved by the replay.
 
 **Full-budget run (2026-12-07)**: the first attempt tuned a new champion (`B_postcovid`/`lgb`) but
 failed at the final calibration write with `[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge fields
@@ -568,8 +569,8 @@ gold hour written) and `gold_replay_clock` is the simulated slot used by serving
 schedule `7845ecad` was disabled after completion to stop no-op sessions. Two replay jobs failed on
 transient Fabric/Storage session errors (a 503 `ServerBusy` and a cancelled Spark session); the
 ledger kept every row and the 15-minute lease resumed. Serve had 15 failed runs before the
-common-channel-frontier fix; all post-fix runs are green. `Monitor_Forecast` still needs the Train
-baseline before it is scheduled.
+common-channel-frontier fix; all post-fix runs are green. `Train_Forecast` backfilled the
+`forecast_monitoring_baseline` and `Monitor_Forecast` is live on the hourly schedule (`ae2f96e6`).
 
 **T4 result (2026-12-14)**: the full-month July equivalence is exact for yellow, fhv and fhvhv;
 green differs by **one** row (`2026-07-01 03:00`, bulk `5` vs replay `4`). It is a TLC
@@ -582,8 +583,8 @@ were restored live on 2026-12-14 (yellow 38, green 5), August gold was reconcile
 (0 mismatches), a targeted green T4 on 2026-07-01 (hours 00-03) is exact, and the fix is deployed. The
 full-month T4 across all four services is an optional long run — see the cross-month stray gotcha and D20.
 
-**Next**: run `Train_Forecast` with the August holdout to write `forecast_monitoring_baseline`, then
-schedule `Monitor_Forecast`; drop the `*_replay_test` / `*_t4_*` tables after diagnosis.
+**Follow-up (done)**: the August holdout baseline and the `Monitor_Forecast` schedule are live
+(2026-12-16); the `*_replay_test` / `*_t4_*` tables were dropped on 2026-12-15.
 
 ## Monitoring, retraining trigger and guarded promotion (#37)
 
@@ -613,8 +614,9 @@ alert. With no baseline for the serving version, the monitor still writes the wi
 `complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
 `(series, level, window_start)` and the upsert preserves older windows. The run also writes
 `lh_analytics/Files/_monitor_log/summary.json` with `alerts`, `dq_alerts`, `retrain_requested` and
-the triggering series/windows. The trigger is persisted, not dispatched: the challenger pipeline
-and its point-in-time mode belong to #36, which is blocked by the August replay (#35).
+the triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
+the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
+on 2026-12-15.
 
 Schedule the monitor hourly (it is idempotent per window and cheap for a 35-day lookback):
 
@@ -631,7 +633,8 @@ Smoke runs and runs without a full holdout never promote; the candidate stays in
 summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
 by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
 three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
-separate alert. Live validation of the August holdout stays pending the replay (#35).
+separate alert. Live holdout validation completed on 2026-12-15: the full-budget candidate v4 was
+retained by the D22 guards (Production stays `demand` v3); the 2026-12-16 rerun retained v5.
 
 ## Status, destroy and the justfile
 
@@ -703,11 +706,12 @@ uv run python scripts/evaluate_intervals.py
 ```
 
 Coverage should be close to 85/90; much higher means the bands are conservative, lower means they
-are too narrow. The legacy live intervals pool the calibration residuals and apply the same
-quantile at every horizon (#41); the origin-bootstrap method (#70) conditions the bands on the
-horizon and calendar through the residual backtest and is validated by the holdout report in
-`_train_log/interval_report.json` before it becomes the live default. Today the live origin has no
-actual overlap on the new method; the August replay (D9) must produce the month first.
+are too narrow. The live method is `origin_bootstrap_v1` (since 2026-12-16): its calibration
+holdout report in `_train_log/interval_report.json` passed the overall gates (cov85 0.861 / cov90
+0.910; pinball below legacy), with yellow day/week over-covering slightly. The legacy method
+remains selectable. `scripts/evaluate_intervals.py` groups by level/series, `h`, `hour_of_day`
+and `weekday_iso`; because the replay clock ends at `2026-09-01`, the newest live origin has no
+future actuals yet, so live coverage is evaluated when later demand arrives.
 
 ## From zero to gold
 
@@ -1040,8 +1044,9 @@ expressed in Git and must be enabled once:
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)
 - [x] Forecast dashboard (Streamlit) reads `lh_analytics.dbo.gold_predictions` over the SQL endpoint (2026-12-08)
 - [x] Monitoring (#37) code: `Monitor_Forecast`, `gold_monitoring`, `R_k` windows, `r0` baseline,
-  retraining trigger and guarded promotion, with the D32 fault-injection tests (2026-12-08;
-  deployment and the live August holdout pending the replay)
+  retraining trigger and guarded promotion, with the D32 fault-injection tests (2026-12-08);
+  deployed with the August baseline, 32 windows for serving v3 and hourly schedule `ae2f96e6`
+  (2026-12-16); the live August holdout validation completed on 2026-12-15
 - [x] `scripts/versions.py` platform manifest (`conf/fabric-versions.json`, `docs/fabric-versions.md`)
 - [x] Public-release hardening: MIT license, `SECURITY.md`, gitleaks (pre-commit + CI), `pip-audit` and monthly Dependabot (2026-12-07)
 
@@ -1057,7 +1062,7 @@ expressed in Git and must be enabled once:
 - [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
 - [ ] In the GitHub UI: enable secret scanning + push protection and Dependabot alerts/security updates, and add the `Secret scan` check to the `main: require CI` ruleset.
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
-- [ ] Add `status` / `destroy` wrappers (`destroy` explicit and guarded).
+- [x] Add `status` / `destroy` wrappers (`destroy` explicit and guarded; 2026-12-07).
 - [x] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv:
       `Forecast_Environment` published on Runtime 2.0 (2026-12-06).
 - [x] Deploy and run `Build_Silver`: one canonical row per trip, `valid_for_count` +
@@ -1087,9 +1092,10 @@ expressed in Git and must be enabled once:
 - [x] Run and schedule `Monitor_Forecast`: `gold_monitoring` has 32 windows for serving version 3
       (baseline backfilled for v3), status ok, one fhvhv alert on 2026-08-31 with
       `retrain_requested`; hourly schedule `ae2f96e6`.
-- [ ] Wire the retraining dispatch to the challenger pipeline (#36) once the replay exists; the
-      monitor already persists `retrain_requested` with its context.
-- [ ] Measure interval coverage/pinball once the August replay produces actuals; then decide on #41.
+- [ ] Wire the retraining dispatch to the challenger pipeline; the monitor already persists
+      `retrain_requested` with its context (the replay is complete).
+- [x] Interval calibration (#41, absorbed by #70): origin-bootstrap live since 2026-12-16; see the
+      #70 item above and `docs/interval-calibration.md`.
 - [x] Roll out #70: per-combination prediction intervals live since 2026-12-16 (origin bootstrap
       for serving version 3, residuals table + report, Train/Serve wiring, evaluation grouping);
       overall coverage/pinball gates pass; yellow day/week over-cover slightly and the week level
@@ -1104,7 +1110,7 @@ expressed in Git and must be enabled once:
 ## Open decisions
 
 - Retraining dispatch for the `retrain_requested` fhvhv alert (2026-08-31) to the challenger
-  pipeline (#36); the monitor persists the request with its context.
+  pipeline; the monitor persists the request with its context.
 - Gold feature expansion: the initial contract is D36. Holiday/UNGA-week features need a committed
   reference calendar, and a stage switch for feature-only rebuilds is a follow-up.
 - Scheduler overlap behavior (the scheduler supports 1–720 min; there is no automatic

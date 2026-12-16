@@ -2,8 +2,9 @@
 
 This document explains how the origin-bootstrap prediction intervals work in
 `fabric_forecast.reconcile.bootstrap_interval_paths` and how they replace the
-legacy fixed-width bands. It documents work unit 1 of #70; the residual backtest
-and the notebook wiring are tracked in `odd/tasks/interval-calibration.md`.
+legacy fixed-width bands. It is implemented end to end and live on the serving
+since 2026-12-16 (`interval_method=origin_bootstrap_v1`); the rollout evidence is
+in `docs/runbook.md` and `odd/tasks/interval-calibration.md`.
 
 ## Why: what the legacy method did
 
@@ -150,35 +151,55 @@ to the simulated paths, not to the bounds.
 - `conf/forecast.json` carries the `interval_calibration` block
   (`method`, `origins`, `refit_weeks`, `samples`, `seed`, `min_origins`,
   `holdout_fraction`), parsed and validated by `fabric_forecast.config`.
-- `reconcile_cross_temporal` accepts `interval_method` (`legacy` by default, or
-  `origin_bootstrap_v1`), plus `interval_residuals`, `interval_samples`,
-  `interval_seed` and `min_origins`. With `origin_bootstrap_v1` it runs the
-  existing point reconciliation, calls `bootstrap_interval_paths` with the
-  reconciled hourly points and replaces the `lo_*/hi_*` columns for hour, day and
-  week. `legacy` remains the default until the calibration holdout and the
-  serving wiring pass.
+- `Train_Forecast` runs the rolling-origin backtest (`build_interval_residuals`),
+  writes `forecast_interval_residuals` (partitioned by
+  `model_version`/`interval_method`) and `_train_log/interval_report.json`
+  (`build_interval_report`), and records `interval_method` in the training
+  summary.
+- `reconcile_cross_temporal` accepts `interval_method` (`legacy` default in the
+  library, or `origin_bootstrap_v1`), plus `interval_residuals`,
+  `interval_samples`, `interval_seed` and `min_origins`. With
+  `origin_bootstrap_v1` it runs the existing point reconciliation, calls
+  `bootstrap_interval_paths` with the reconciled hourly points and replaces the
+  `lo_*/hi_*` columns for hour, day and week.
+- `Serve_Forecast` selects the method from the training summary (legacy
+  fallback), loads the residuals for the served model version and records
+  `interval_method`/`calibration_run_id` in the serving summary.
+- `scripts/evaluate_intervals.py` groups coverage and pinball by level/series,
+  `h`, `hour_of_day` and `weekday_iso`, and compares against the legacy
+  fixed-width baseline.
 - `schema._validate_intervals` rejects NaN/Inf bounds and checks ordering and
   point containment.
 
 ```mermaid
 flowchart LR
-  AT["Train_Forecast\nrolling-origin residual backtest (T2 pending)"] --> RT["forecast_interval_residuals"]
-  RT --> BS["Serve_Forecast\nbootstrap_interval_paths (T3 pending)"]
+  AT["Train_Forecast\nrolling-origin residual backtest"] --> RT["forecast_interval_residuals"]
+  RT --> BS["Serve_Forecast\norigin_bootstrap_v1"]
   PF["Reconciled point forecast"] --> BS
   BS --> GP["gold_predictions\nlo_85/hi_85/lo_90/hi_90"]
 ```
 
-## What is still pending
+## Live rollout (2026-12-16)
 
-- **T2**: the rolling-origin backtest in `train.py` that produces the residual
-  table (`forecast_interval_residuals`) and the per-combination report.
-- **T3**: load the residuals for the serving model version in
-  `Serve_Forecast`, pass `interval_method="origin_bootstrap_v1"` and record
-  `interval_method`/`calibration_run_id` in the serving summary.
-- **T4**: group `scripts/evaluate_intervals.py` by `h`, `hour_of_day`, `weekday`,
-  `level` and `series`, and compare against `legacy` (coverage gates and pinball).
-- **T5**: update D23/D40 and the runbook; validate the acceptance gates on the
-  calibration holdout and the August holdout.
+The analytics notebooks were deployed with the new config. The full-budget
+`Train_Forecast` run wrote **279,552 residuals** (104 origins x 4 channels x 672
+h) and **6,330 report rows** for serving version 3; the champion stayed at
+`demand` v3 (candidate v5 retained by the D22 guard).
 
-Until T2/T3 land, `legacy` stays the default and the live serving keeps the
-flat bands it has today.
+Holdout results:
+
+- **Overall**: coverage 85 = **0.861** (gate 0.82-0.88) and coverage 90 =
+  **0.910** (gate 0.87-0.93); pinball 85/90 = **1016/923**, below the legacy
+  baseline 1078/964; `backoff = false` on every row.
+- **Per series x level (n >= 60)**: all buckets are inside the bands except
+  **yellow day** (cov85 0.910, cov90 0.946) and **yellow week** (cov90 0.964),
+  which over-cover slightly; no bucket is below the under-coverage floors.
+- **Width variation**: hour has 672 distinct widths per series and day has 28;
+  week has 4 served distinct widths (only 4 h nodes per origin; 8 in the report),
+  below the literal >= 10 criterion.
+
+`Serve_Forecast` reissued origin `2026-09-01 06:00` with
+`interval_method=origin_bootstrap_v1` and
+`calibration_run_id=41827ce9-dea3-44c4-b229-2bfa5b2aa368` (3,520 rows: 3,360 hour
++ 140 day + 20 week). The legacy method remains selectable while the method is
+live.
