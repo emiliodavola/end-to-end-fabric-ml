@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import pytest
 
+import fabric_forecast.reconcile as reconcile_module
 from fabric_forecast.reconcile import (
     SERVICES,
     cross_sectional_frame,
@@ -121,8 +124,8 @@ def test_missing_channel_is_rejected() -> None:
         reconcile_cross_temporal(forecast_frame(), frame, num_samples=50)
 
 
-def test_negative_forecasts_are_clamped_to_zero() -> None:
-    """Counts cannot be negative; points and lower bounds are clipped at zero."""
+def test_negative_forecasts_are_clamped_coherently() -> None:
+    """Non-negativity clipping preserves cross-sectional and temporal coherence."""
     forecasts = forecast_frame()
     forecasts.loc[forecasts.index[:50], "y_hat"] = -10.0
     product = reconcile_cross_temporal(
@@ -135,6 +138,30 @@ def test_negative_forecasts_are_clamped_to_zero() -> None:
     assert (product["base_y_hat"] >= 0).all()
     assert (product["lo_85"] >= 0).all()
     assert (product["lo_90"] >= 0).all()
+    assert (product["lo_90"] <= product["lo_85"] + 1e-9).all()
+    assert (product["lo_85"] <= product["y_hat"] + 1e-9).all()
+    assert (product["y_hat"] <= product["hi_85"] + 1e-9).all()
+    assert (product["hi_85"] <= product["hi_90"] + 1e-9).all()
+    hourly = product.loc[product["level"] == "hour"]
+    for _, group in hourly.groupby("h"):
+        total = group.loc[group["series"] == "total", "y_hat"].iloc[0]
+        channels = group.loc[group["series"] != "total", "y_hat"].sum()
+        assert total == pytest.approx(channels, abs=1e-6)
+        assert group.loc[group["series"] == "total", "base_y_hat"].iloc[0] == pytest.approx(
+            group.loc[group["series"] != "total", "base_y_hat"].sum(), abs=1e-6
+        )
+    daily = product.loc[product["level"] == "day"]
+    weekly = product.loc[product["level"] == "week"]
+    for series in product["series"].unique():
+        hourly_series = hourly.loc[hourly["series"] == series].sort_values("h")
+        daily_series = daily.loc[daily["series"] == series].sort_values("h")
+        weekly_series = weekly.loc[weekly["series"] == series].sort_values("h")
+        for day in range(len(daily_series)):
+            block = hourly_series.iloc[day * 24 : (day + 1) * 24]["y_hat"].sum()
+            assert daily_series.iloc[day]["y_hat"] == pytest.approx(block, abs=1e-6)
+        assert weekly_series.iloc[0]["y_hat"] == pytest.approx(
+            hourly_series["y_hat"].sum(), abs=1e-6
+        )
 
 
 def test_temporal_intervals_follow_the_calibration_per_series() -> None:
@@ -170,3 +197,79 @@ def test_short_calibration_falls_back_to_the_cross_sectional_samples() -> None:
     week = product.loc[product["level"] == "week"]
     assert (week["lo_85"] <= week["y_hat"]).all()
     assert (week["y_hat"] <= week["hi_85"]).all()
+
+
+def _bootstrap_residuals(hours: int = 168) -> pd.DataFrame:
+    """Build deterministic channel residuals for the bootstrap path."""
+    base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+    rows: list[dict[str, object]] = []
+    for origin_index in range(3):
+        for service_index, service in enumerate(SERVICES):
+            for h in range(1, hours + 1):
+                rows.append(
+                    {
+                        "origin": base + pd.Timedelta(weeks=origin_index),
+                        "series": service,
+                        "h": h,
+                        "residual": float(
+                            (service_index + 1) * (1.0 if (h + origin_index) % 2 == 0 else -1.0)
+                        ),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_bootstrap_reconciles_points_without_conformal_sampler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """origin_bootstrap_v1 needs no calibration and skips the conformal sampler."""
+    calls: list[dict[str, Any]] = []
+    original = reconcile_module.reconcile_cross_sectional
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile_module, "reconcile_cross_sectional", spy)
+    residuals: pd.DataFrame = _bootstrap_residuals()
+    product = reconcile_cross_temporal(
+        forecast_frame(),
+        None,
+        method="bottom_up",
+        interval_method="origin_bootstrap_v1",
+        interval_residuals=residuals,
+        interval_samples=50,
+        interval_seed=7,
+        min_origins=1,
+    )
+    assert calls and calls[0]["with_intervals"] is False
+    assert len(product) == 5 * (168 + 7 + 1)
+    assert (product["lo_90"] <= product["lo_85"] + 1e-9).all()
+    assert (product["lo_85"] <= product["y_hat"] + 1e-9).all()
+    assert (product["y_hat"] <= product["hi_85"] + 1e-9).all()
+    assert (product["hi_85"] <= product["hi_90"] + 1e-9).all()
+    assert (product["lo_90"] >= 0).all()
+    again = reconcile_cross_temporal(
+        forecast_frame(),
+        None,
+        method="bottom_up",
+        interval_method="origin_bootstrap_v1",
+        interval_residuals=residuals,
+        interval_samples=50,
+        interval_seed=7,
+        min_origins=1,
+    )
+    assert product.equals(again)
+
+    legacy_calls: list[dict[str, Any]] = []
+
+    def legacy_spy(*args: Any, **kwargs: Any) -> Any:
+        legacy_calls.append(dict(kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile_module, "reconcile_cross_sectional", legacy_spy)
+    legacy = reconcile_cross_temporal(
+        forecast_frame(), calibration_frame(hours=48), method="bottom_up", num_samples=20
+    )
+    assert legacy_calls and legacy_calls[0]["with_intervals"] is True
+    assert {"lo_85", "hi_85", "lo_90", "hi_90"} <= set(legacy.columns)

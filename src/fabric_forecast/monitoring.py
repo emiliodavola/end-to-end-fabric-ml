@@ -587,8 +587,10 @@ def diebold_mariano(
     """Return the Diebold-Mariano p-value of a paired loss differential.
 
     The alternative is that the challenger's loss is lower; a positive mean
-    differential (the challenger is worse) or a tie yields ``1.0``. Fewer than
-    two paired windows cannot establish significance and also yield ``1.0``.
+    differential (the challenger is worse) or a tie yields ``1.0``. A strictly
+    negative differential with zero variance is a deterministic improvement and
+    yields ``0.0``. Fewer than two paired windows cannot establish significance
+    and also yield ``1.0``.
 
     Args:
         loss_challenger: Per-window challenger losses, oldest first.
@@ -614,10 +616,38 @@ def diebold_mariano(
         return 1.0
     variance: float = float(differential.var(ddof=1))
     if variance <= 0.0:
-        return 1.0
+        return 0.0
     statistic: float = mean / math.sqrt(variance / differential.size)
     corrected: float = statistic * math.sqrt((differential.size - 1) / differential.size)
     return float(math.erfc(abs(corrected) / math.sqrt(2.0)))
+
+
+def bootstrap_promotion_guard(
+    *,
+    smoke: bool,
+    serving_uri: str,
+    holdout_available: bool,
+    production_exists: bool,
+) -> PromotionDecision | None:
+    """Guard the bootstrap promotion path when the training summary is missing.
+
+    Args:
+        smoke: Whether this is a smoke run.
+        serving_uri: Model URI recorded in the training summary (empty if lost).
+        holdout_available: Whether a full August holdout window is available.
+        production_exists: Whether the registry currently has a ``Production``
+            model version (possibly from a previous run while the summary was lost).
+
+    Returns:
+        ``None`` when the normal guarded path should run; otherwise the decision:
+        ``retain``/``production-without-summary`` when a Production model exists,
+        or ``promote``/``bootstrap`` only when no Production model exists.
+    """
+    if smoke or serving_uri or not holdout_available:
+        return None
+    if production_exists:
+        return PromotionDecision("retain", "production-without-summary")
+    return PromotionDecision("promote", "bootstrap")
 
 
 def promotion_decision(

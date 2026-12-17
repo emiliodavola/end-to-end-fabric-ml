@@ -92,6 +92,7 @@ class ForecastConfig:
     d_max_hours: int
     raw_steps: int
     product_horizon: int
+    max_missing_hours: int
     intervals: tuple[int, ...]
     interval_calibration: IntervalCalibration
     cv: CrossValidation
@@ -244,6 +245,10 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
         raise ValueError("'product_horizon' must be a positive multiple of 168")
     if raw_steps != d_max_hours + 1 + product_horizon:
         raise ValueError("'raw_steps' must equal d_max_hours + 1 + product_horizon")
+    missing_raw: Any = raw.get("max_missing_hours", 24)
+    if not isinstance(missing_raw, int) or isinstance(missing_raw, bool) or missing_raw < 0:
+        raise ValueError("'max_missing_hours' must be a non-negative integer")
+    max_missing_hours: int = missing_raw
 
     intervals_raw: Any = raw.get("intervals")
     if not isinstance(intervals_raw, list) or not intervals_raw:
@@ -341,6 +346,7 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
         d_max_hours=d_max_hours,
         raw_steps=raw_steps,
         product_horizon=product_horizon,
+        max_missing_hours=max_missing_hours,
         intervals=intervals,
         interval_calibration=interval_calibration,
         cv=cv,

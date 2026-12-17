@@ -198,6 +198,32 @@ Holdout results:
   week has 4 served distinct widths (only 4 h nodes per origin; 8 in the report),
   below the literal >= 10 criterion.
 
+## Calibration gates (enforced)
+
+`fabric_forecast.train.evaluate_interval_gates` codifies the gates and
+`Train_Forecast` evaluates them on the candidate holdout report before the
+promotion decision (`promotion_with_interval_gates`): a failing gate forces
+`retain` with reason `interval-gates` while the existing margin/DM/cooldown/
+smoke/holdout guards remain. The gate booleans, failing names, overall weighted
+metrics and thresholds are persisted in the training summary and in
+`interval_report.json` (object with `gates` and `rows`).
+
+| Gate | Threshold |
+| --- | --- |
+| `overall_coverage_85` | `0.82 <= coverage_85 <= 0.88` |
+| `overall_coverage_90` | `0.87 <= coverage_90 <= 0.93` |
+| `pinball_85_le_legacy` | overall `pinball_85 <= pinball_legacy_85` |
+| `pinball_90_le_legacy` | overall `pinball_90 <= pinball_legacy_90` |
+| `no_backoff` | every report row has `backoff = false` |
+| `bucket_coverage_85_floor` | buckets with `n >= 60` have `coverage_85 >= 0.82` |
+| `bucket_coverage_90_floor` | buckets with `n >= 60` have `coverage_90 >= 0.87` |
+| `width_variation` | at least 10 distinct `width_85` values per series x level |
+
+The week-level width caveat above is below the literal 10-width gate, so a
+candidate with that report is retained as `interval-gates` rather than promoted
+until the width criterion is met; conservative over-coverage above the band is
+allowed per bucket (the overall band still applies).
+
 `Serve_Forecast` reissued origin `2026-09-01 06:00` with
 `interval_method=origin_bootstrap_v1` and
 `calibration_run_id=41827ce9-dea3-44c4-b229-2bfa5b2aa368` (3,520 rows: 3,360 hour

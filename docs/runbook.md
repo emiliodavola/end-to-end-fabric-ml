@@ -379,9 +379,16 @@ Origin-bootstrap intervals (#70): `conf/forecast.json` carries an `interval_cali
 (`method=origin_bootstrap_v1`, 104 weekly origins, refit every 13 weeks, 2000 samples, seed
 20260801, min_origins 60, holdout 0.2). `Train_Forecast` runs the rolling-origin backtest
 (`build_interval_residuals`), writes `forecast_interval_residuals` (partitioned by
-`model_version`/`interval_method`) and `_train_log/interval_report.json`; the report groups
-coverage, width and pinball by `series x level x h x hour_of_day x weekday_iso` and compares with
-the legacy fixed-width baseline. `Serve_Forecast` selects the method from the training summary
+`model_version`/`interval_method`) and `_train_log/interval_report.json` (an object with `gates`
+and `rows`); the report groups coverage, width and pinball by
+`series x level x h x hour_of_day x weekday_iso` and compares with the legacy fixed-width
+baseline. The documented calibration gates (`evaluate_interval_gates`) are enforced before
+promotion: overall coverage 85 in `0.82-0.88`, coverage 90 in `0.87-0.93`, overall pinball 85/90
+at or below the legacy baseline, no `backoff` rows, buckets with `n >= 60` above the
+under-coverage floors, and at least 10 distinct `width_85` values per series x level. The gate
+booleans and failing names are recorded in the report and training summary; a failing gate turns
+a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
+skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
 (legacy fallback until a summary records `interval_method`), loads the residuals of the served
 version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
 marginal per node (not additive); coherence applies to the point forecasts and the simulated
@@ -393,6 +400,15 @@ vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightl
 per origin); no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
 `2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
 `41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
+
+Missing hours: `build_model_series` keeps the complete UTC grid for the public
+forecast shape but flags every filled hour `is_dst_missing` (and the synthetic
+fall-back hour `is_dst_fold`). Training, final refit, interval calibration,
+monitoring and serving updates exclude flagged rows via `filter_for_metrics`;
+the fold hour is never treated as demand. Per-series missing-hour counts are
+logged in the training/serving summaries and `max_missing_hours` in
+`conf/forecast.json` (24) raises a clear error when exceeded instead of
+silently training on zeros.
 
 ## Version manifest
 
@@ -641,10 +657,20 @@ uv run python scripts/schedule_forecast.py --item monitor
 
 **Guarded auto-promotion (D22)**: `Train_Forecast` keeps the serving champion unless the
 challenger beats it on the unseen August holdout by `delta`, the Diebold-Mariano gain is
-significant and the last promotion is at least 7 days old. The comparison evaluates both models
-with the August walk-forward on the same windows and averages per-channel losses (never sums).
-Smoke runs and runs without a full holdout never promote; the candidate stays in `Staging` and the
-summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
+significant, the last promotion is at least 7 days old, and the interval calibration gates pass.
+The comparison evaluates both models with the August walk-forward on the same windows and
+averages per-channel losses (never sums). The walk-forward keeps the most recent origin for each
+target hour (`keep="last"`); because overlapping origin horizons are collapsed into one target-hour
+series, the DM and `R_k` windows are not independent across overlaps (recorded limitation).
+Selection evaluates every configured `(scheme, family, reconciliation)` on reconciled validation
+outputs, reports `primary_metric` at each configured level and ranks by their mean; the winner's
+configuration is persisted in the summary/model metadata, the final champion is refitted from that
+configuration on `train + val` without tuning again, and serving reads the selected reconciliation
+method (falling back to `bottom_up` when metadata is absent). The old `rolling_origin_mase`
+selection computation was removed. If the training summary is lost while a `Production` model
+exists, bootstrap promotion is refused as `production-without-summary`; it promotes only when the
+registry has no Production model. Smoke runs and runs without a full holdout never promote; the
+candidate stays in `Staging` and the summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
 by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
 three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
 separate alert. Live holdout validation completed on 2026-12-15: the full-budget candidate v4 was

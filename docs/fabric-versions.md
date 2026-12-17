@@ -45,7 +45,8 @@ Source: [Fabric runtime](https://learn.microsoft.com/en-us/fabric/data-engineeri
 ## Repository pins (not duplicated here)
 
 The forecast library pins are declared in
-`fabric/analytics/ml/Forecast_Environment.Environment/Libraries/PublicLibraries/environment.yml`;
+`fabric/analytics/ml/Forecast_Environment.Environment/Libraries/PublicLibraries/environment.yml`
+(which pins the full closure of `conf/forecast-requirements.lock`; a parity test guards it);
 the local toolchain and wheel version are declared in `pyproject.toml`/`uv.lock`.
 
 ## Sources

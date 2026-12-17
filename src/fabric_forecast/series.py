@@ -2,10 +2,15 @@
 
 ``gold_demand_hourly`` stores New York local wall time (D19/D36). ``mlforecast``
 needs a gap-free series, so the model layer converts to UTC and reindexes each
-channel onto an hourly grid. The fall-back repeated 01:00 is assigned to the
-first occurrence (the merged gold bucket) and the second real hour is inserted
-with ``y = 0`` and ``is_dst_fold = True``; it is excluded from metrics.
-Calendar features are derived from New York local time.
+channel onto an hourly grid. Absent hours are zero-filled to preserve the public
+forecast grid shape but are flagged ``is_dst_missing``; the fall-back repeated
+01:00 (assigned to the first occurrence, the merged gold bucket) inserts the
+second real hour with ``is_dst_missing = True`` and ``is_dst_fold = True``.
+Training, refit, interval calibration, monitoring and serving updates exclude
+every flagged row through :func:`filter_for_metrics`; metrics also use it.
+:func:`missing_hour_counts` and :func:`assert_missing_hours` surface the
+missing-hour count and enforce the configured threshold instead of silently
+treating zeros as real demand. Calendar features come from New York local time.
 """
 
 from __future__ import annotations
@@ -127,7 +132,7 @@ def _complete_series(series: str, group: pd.DataFrame, timezone: str) -> pd.Data
 
 
 def filter_for_metrics(frame: pd.DataFrame) -> pd.DataFrame:
-    """Drop the inserted fall-back hour from evaluation frames.
+    """Drop zero-filled missing and fold hours from any observation frame.
 
     Args:
         frame: Model series with ``is_dst_missing`` and ``is_dst_fold``.
@@ -136,6 +141,64 @@ def filter_for_metrics(frame: pd.DataFrame) -> pd.DataFrame:
         The rows that carry a real observation.
     """
     return frame.loc[~frame["is_dst_missing"]].copy()
+
+
+def missing_hour_counts(
+    frame: pd.DataFrame,
+    *,
+    id_col: str = "unique_id",
+    include_fold: bool = False,
+) -> pd.Series:
+    """Count filled missing hours per series.
+
+    The synthetic DST fall-back hour is reported separately and is not a data
+    hole unless ``include_fold`` is true.
+
+    Args:
+        frame: Model series with ``is_dst_missing`` and ``is_dst_fold``.
+        id_col: Series identifier column.
+        include_fold: Whether to include ``is_dst_fold`` in the count.
+
+    Returns:
+        A series indexed by series id with integer missing-hour counts.
+    """
+    missing: pd.Series = frame["is_dst_missing"].astype(bool)
+    if not include_fold and "is_dst_fold" in frame.columns:
+        missing = missing & ~frame["is_dst_fold"].astype(bool)
+    counts: pd.Series = missing.groupby(frame[id_col]).sum().astype(int)
+    return counts.reindex(sorted(frame[id_col].astype(str).unique()), fill_value=0)
+
+
+def assert_missing_hours(
+    frame: pd.DataFrame,
+    *,
+    max_missing_hours: int = 24,
+    id_col: str = "unique_id",
+) -> dict[str, int]:
+    """Return per-series missing-hour counts and enforce a configurable threshold.
+
+    Args:
+        frame: Model series with the missing/fold flags.
+        max_missing_hours: Maximum non-fold missing hours allowed per series.
+        id_col: Series identifier column.
+
+    Returns:
+        Mapping from series id to missing-hour count.
+
+    Raises:
+        ValueError: If ``max_missing_hours`` is negative or a series exceeds it.
+    """
+    if max_missing_hours < 0:
+        raise ValueError("max_missing_hours must be non-negative")
+    counts: pd.Series = missing_hour_counts(frame, id_col=id_col)
+    offenders: dict[str, int] = {
+        str(series): int(count)
+        for series, count in counts.items()
+        if int(count) > max_missing_hours
+    }
+    if offenders:
+        raise ValueError(f"missing hours exceed the threshold {max_missing_hours}: {offenders}")
+    return {str(series): int(count) for series, count in counts.items()}
 
 
 def common_last_finalized(

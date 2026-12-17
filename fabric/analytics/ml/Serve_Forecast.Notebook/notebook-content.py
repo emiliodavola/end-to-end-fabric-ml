@@ -39,7 +39,12 @@ from mlforecast import flavor as mlforecast_flavor
 from fabric_forecast.config import ForecastConfig, load_forecast_config
 from fabric_forecast.horizon import ForecastOrigin
 from fabric_forecast.job import run_hourly_job
-from fabric_forecast.series import build_model_series, common_last_finalized
+from fabric_forecast.series import (
+    assert_missing_hours,
+    build_model_series,
+    common_last_finalized,
+    filter_for_metrics,
+)
 from fabric_forecast.watermark import (
     Lease,
     Watermark,
@@ -62,7 +67,7 @@ CALIBRATION_TABLE: str = "forecast_calibration"
 INTERVAL_RESIDUALS_TABLE: str = "forecast_interval_residuals"
 PREDICTIONS_TABLE: str = "gold_predictions"
 DEFAULT_MODEL_URI: str = "models:/demand/Production"
-RECONCILIATION: str = "bottom_up"
+DEFAULT_RECONCILIATION: str = "bottom_up"
 NUM_SAMPLES: int = 1000
 LEASE_MINUTES: int = 120
 LAG_ALERT_MINUTES: int = 90
@@ -319,12 +324,15 @@ def write_watermark(watermark: Watermark, *, require_owner: bool = False) -> Non
             raise RuntimeError(f"watermark ownership lost for run {watermark.run_id}")
 
 
-def write_predictions(predictions: pd.DataFrame, origin: datetime) -> None:
+def write_predictions(
+    predictions: pd.DataFrame, origin: datetime, reconciliation: str
+) -> None:
     """Delete and insert one origin's reconciled rows, partitioned by local date/hour.
 
     Args:
         predictions: Validated ``gold_predictions`` rows.
         origin: Issuance hour.
+        reconciliation: Reconciliation method selected at training time.
     """
     origin_sql: str = origin.strftime("%Y-%m-%d %H:%M:%S")
     partitions: tuple[str, ...] = ("origin_date_local", "origin_hour_local")
@@ -334,7 +342,7 @@ def write_predictions(predictions: pd.DataFrame, origin: datetime) -> None:
         return
     spark.sql(
         f"DELETE FROM {PREDICTIONS_TABLE} WHERE origin = TIMESTAMP '{origin_sql}' "
-        f"AND variant = 'reconciled' AND reconciliation = '{RECONCILIATION}'"
+        f"AND variant = 'reconciled' AND reconciliation = '{reconciliation}'"
     )
     frame.write.mode("append").format("delta").partitionBy(*partitions).saveAsTable(
         PREDICTIONS_TABLE
@@ -351,14 +359,22 @@ def main() -> dict[str, Any]:
     train_summary: dict[str, Any] = read_train_summary()
     champion: dict[str, Any] = train_summary.get("champion", {})
     model_uri: str = str(champion.get("model_uri") or DEFAULT_MODEL_URI)
+    reconciliation_method: str = str(
+        champion.get("reconciliation")
+        or train_summary.get("reconciliation")
+        or DEFAULT_RECONCILIATION
+    )
     gold: pd.DataFrame = (
         spark.read.table(HOURLY_TABLE)
         .select("service", "pickup_hour", "trips")
         .toPandas()
     )
     raw_series: pd.DataFrame = build_model_series(gold)
-    series: pd.DataFrame = raw_series[["unique_id", "ds", "y"]]
-    last_finalized: pd.Timestamp = common_last_finalized(series)
+    missing_counts: dict[str, int] = assert_missing_hours(
+        raw_series, max_missing_hours=config.max_missing_hours
+    )
+    series: pd.DataFrame = filter_for_metrics(raw_series)[["unique_id", "ds", "y"]]
+    last_finalized: pd.Timestamp = common_last_finalized(raw_series[["unique_id", "ds"]])
     series = series.loc[series["ds"] <= last_finalized].copy()
     origin: ForecastOrigin = next_origin(
         last_finalized.to_pydatetime(), config.d_max_hours, config.product_horizon
@@ -424,33 +440,35 @@ def main() -> dict[str, Any]:
         ]
         if not new_rows.empty:
             model.update(new_rows, validate_new_data=True)
-        calibration: pd.DataFrame = spark.read.table(CALIBRATION_TABLE).toPandas()
-        calibration["ds"] = pd.to_datetime(calibration["ds"], utc=True)
         serving_version: str = str(champion.get("registered_version") or "")
         summary_method: str = str(train_summary.get("interval_method") or "")
         interval_method: str = summary_method or "legacy"
         interval_residuals: pd.DataFrame | None = None
         calibration_run_id: str | None = None
-        if interval_method == "origin_bootstrap_v1" and spark.catalog.tableExists(
-            INTERVAL_RESIDUALS_TABLE
-        ):
-            residual_table: pd.DataFrame = spark.read.table(
-                INTERVAL_RESIDUALS_TABLE
-            ).toPandas()
-            selected: pd.DataFrame = residual_table.loc[
-                (residual_table["model_version"].astype(str) == serving_version)
-                & (residual_table["interval_method"].astype(str) == interval_method)
-            ].copy()
-            if not selected.empty:
-                interval_residuals = selected
-                calibration_run_id = str(selected["run_id"].iloc[0])
+        calibration: pd.DataFrame
+        if interval_method == "origin_bootstrap_v1":
+            calibration = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])
+            if spark.catalog.tableExists(INTERVAL_RESIDUALS_TABLE):
+                residual_table: pd.DataFrame = spark.read.table(
+                    INTERVAL_RESIDUALS_TABLE
+                ).toPandas()
+                selected: pd.DataFrame = residual_table.loc[
+                    (residual_table["model_version"].astype(str) == serving_version)
+                    & (residual_table["interval_method"].astype(str) == interval_method)
+                ].copy()
+                if not selected.empty:
+                    interval_residuals = selected
+                    calibration_run_id = str(selected["run_id"].iloc[0])
+        else:
+            calibration = spark.read.table(CALIBRATION_TABLE).toPandas()
+            calibration["ds"] = pd.to_datetime(calibration["ds"], utc=True)
         result = run_hourly_job(
             model,
             series,
             calibration,
             origin,
             config,
-            reconciliation=RECONCILIATION,
+            reconciliation=reconciliation_method,
             num_samples=NUM_SAMPLES,
             interval_method=interval_method,
             interval_residuals=interval_residuals,
@@ -462,7 +480,7 @@ def main() -> dict[str, Any]:
             model_uri=model_uri,
             run_id=run_id,
         )
-        write_predictions(result.predictions, origin.issuance_hour)
+        write_predictions(result.predictions, origin.issuance_hour, reconciliation_method)
         issued: Watermark = build_watermark(
             origin,
             issued_at=now,
@@ -490,10 +508,11 @@ def main() -> dict[str, Any]:
             "lag_alert": issued.lag_minutes > LAG_ALERT_MINUTES,
             "run_id": run_id,
             "model_uri": model_uri,
-            "reconciliation": RECONCILIATION,
+            "reconciliation": reconciliation_method,
             "interval_method": interval_method,
             "calibration_run_id": calibration_run_id,
             "rows": len(result.predictions),
+            "missing_hours": missing_counts,
             "level_counts": level_counts,
             "series": int(result.predictions["series"].nunique()),
             "finished_at": datetime.now(timezone.utc).isoformat(),

@@ -1,8 +1,11 @@
 """The ``gold_predictions`` schema and its validator.
 
 The grain is ``(origin, series, level, h, variant, reconciliation)``. Points are
-coherent across channels and time; intervals are per node. The model axis and
-``origin`` stay UTC; the partition and convenience columns are New York local.
+coherent across channels (``total = sum(channels)``) and time (``day``/``week``
+equal the sums of hourly points) within :data:`COHERENCE_ATOL`. Intervals
+satisfy ``0 <= lo_90 <= lo_85 <= y_hat <= hi_85 <= hi_90`` per node. The model
+axis and ``origin`` stay UTC; the partition and convenience columns are New York
+local.
 """
 
 from __future__ import annotations
@@ -54,6 +57,7 @@ VALID_VARIANTS: tuple[str, ...] = ("base", "reconciled")
 VALID_RECONCILIATIONS: tuple[str, ...] = ("bottom_up", "mint_ols")
 LEVEL_HOURS: dict[str, int] = {"hour": 1, "day": 24, "week": 168}
 DEFAULT_PRODUCT_HORIZON: int = 168
+COHERENCE_ATOL: float = 1e-6
 
 
 def level_max_h(product_horizon: int = DEFAULT_PRODUCT_HORIZON) -> dict[str, int]:
@@ -187,6 +191,7 @@ def validate_predictions(
     _validate_intervals(frame)
     _validate_windows(frame)
     _validate_keys(frame)
+    _validate_coherence(frame)
 
 
 def _validate_levels(frame: pd.DataFrame, product_horizon: int = DEFAULT_PRODUCT_HORIZON) -> None:
@@ -216,7 +221,7 @@ def _validate_variants(frame: pd.DataFrame) -> None:
 
 
 def _validate_intervals(frame: pd.DataFrame) -> None:
-    """Check ordering, point containment and finite bounds."""
+    """Check non-negativity, ordering, containment and finite bounds."""
     point: np.ndarray = frame["y_hat"].to_numpy(dtype=float)
     if not bool(np.isfinite(point).all()):
         raise ValueError("the point forecast has non-finite values")
@@ -227,10 +232,60 @@ def _validate_intervals(frame: pd.DataFrame) -> None:
         high_values: np.ndarray = frame[high].to_numpy(dtype=float)
         if not bool(np.isfinite(low_values).all() and np.isfinite(high_values).all()):
             raise ValueError(f"the {level}% interval has non-finite values")
+        if (low_values < 0.0).any() or (high_values < 0.0).any():
+            raise ValueError(f"the {level}% interval has negative bounds")
         if (low_values > high_values).any():
             raise ValueError(f"{low} is greater than {high}")
         if ((point < low_values) | (point > high_values)).any():
             raise ValueError(f"the point forecast is outside the {level}% interval")
+    low_90: np.ndarray = frame["lo_90"].to_numpy(dtype=float)
+    low_85: np.ndarray = frame["lo_85"].to_numpy(dtype=float)
+    high_85: np.ndarray = frame["hi_85"].to_numpy(dtype=float)
+    high_90: np.ndarray = frame["hi_90"].to_numpy(dtype=float)
+    if (low_90 > low_85 + COHERENCE_ATOL).any():
+        raise ValueError("lo_90 is greater than lo_85")
+    if (high_85 > high_90 + COHERENCE_ATOL).any():
+        raise ValueError("hi_85 is greater than hi_90")
+
+
+def _validate_coherence(frame: pd.DataFrame) -> None:
+    """Check cross-sectional and temporal point coherence for reconciled rows."""
+    reconciled: pd.DataFrame = frame.loc[frame["variant"] == "reconciled"]
+    if reconciled.empty:
+        return
+    channels: tuple[str, ...] = tuple(name for name in VALID_SERIES if name != "total")
+    for _, group in reconciled.groupby(["origin", "level", "h", "reconciliation"], sort=False):
+        totals: pd.DataFrame = group.loc[group["series"] == "total"]
+        if totals.empty:
+            continue
+        channel_rows: pd.DataFrame = group.loc[group["series"].isin(channels)]
+        expected_total: float = float(channel_rows["y_hat"].sum())
+        actual_total: float = float(totals["y_hat"].iloc[0])
+        if not np.isclose(actual_total, expected_total, atol=COHERENCE_ATOL, rtol=0.0):
+            raise ValueError("cross-series incoherence: total does not equal the sum of channels")
+    for _, group in reconciled.groupby(["origin", "series", "reconciliation"], sort=False):
+        hourly: pd.DataFrame = group.loc[group["level"] == "hour"].sort_values("h")
+        if hourly.empty:
+            continue
+        hourly_values: np.ndarray = hourly["y_hat"].to_numpy(dtype=float)
+        for level_name, block_hours in (("day", LEVEL_HOURS["day"]), ("week", LEVEL_HOURS["week"])):
+            level_rows: pd.DataFrame = group.loc[group["level"] == level_name].sort_values("h")
+            for row in level_rows.itertuples(index=False):
+                horizon: int = int(row.h)
+                start: int = horizon * block_hours
+                block: np.ndarray = hourly_values[start : start + block_hours]
+                if len(block) != block_hours:
+                    raise ValueError(
+                        f"temporal incoherence: {level_name} horizon {horizon} has "
+                        "missing hourly points"
+                    )
+                expected: float = float(block.sum())
+                actual: float = float(row.y_hat)
+                if not np.isclose(actual, expected, atol=COHERENCE_ATOL, rtol=0.0):
+                    raise ValueError(
+                        f"temporal incoherence: {level_name} does not equal "
+                        "the sum of hourly points"
+                    )
 
 
 def _validate_windows(frame: pd.DataFrame) -> None:

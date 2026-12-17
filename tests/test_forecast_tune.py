@@ -61,12 +61,67 @@ def test_selection_fit_uses_raw_steps_and_the_budget() -> None:
     assert auto.fit_kwargs["fitted"] is True
 
 
-def test_final_fit_is_the_same_contract_on_train_plus_val() -> None:
-    """The final refit uses the documented retrain-on-all call."""
+class FakeMLForecast:
+    """Capture the reconstructed MLForecast without tuning."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Store constructor arguments."""
+        self.init_kwargs: dict[str, Any] = kwargs
+        self.fit_kwargs: dict[str, Any] = {}
+        self.fit_rows: pd.DataFrame | None = None
+
+    def fit(self, frame: pd.DataFrame, **kwargs: Any) -> FakeMLForecast:
+        """Store fit arguments and return self."""
+        self.fit_rows = frame
+        self.fit_kwargs = kwargs
+        return self
+
+
+def test_final_fit_refits_selected_configuration_without_tuning() -> None:
+    """Final refit uses the selected configuration and never invokes tuning again."""
+    from sklearn.linear_model import LinearRegression
+
     frame = pd.DataFrame({"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]})
-    auto = fit_final(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
-    assert auto.fit_kwargs["h"] == CONFIG.raw_steps
-    assert auto.fit_kwargs["n_windows"] == BUDGET.n_windows
+    tuning_calls: list[int] = []
+
+    def counting_factory(**kwargs: Any) -> FakeAutoForecast:
+        tuning_calls.append(1)
+        return FakeAutoForecast(**kwargs)
+
+    fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=counting_factory)
+    assert len(tuning_calls) == 1
+    created: list[FakeMLForecast] = []
+
+    def mlf_factory(**kwargs: Any) -> FakeMLForecast:
+        instance = FakeMLForecast(**kwargs)
+        created.append(instance)
+        return instance
+
+    selected: dict[str, Any] = {
+        "model_params": {"fit_intercept": False},
+        "mlf_init_params": {"lags": [1, 24]},
+        "mlf_fit_params": {"n_windows": 99, "h": 99, "num_samples": 99, "optimize_kwargs": {}},
+    }
+    final = fit_final(
+        frame,
+        CONFIG,
+        BUDGET,
+        family="fake",
+        selected=selected,
+        models={"fake": LinearRegression()},
+        mlforecast_factory=mlf_factory,
+    )
+    assert len(tuning_calls) == 1
+    assert len(created) == 1
+    assert final is created[0]
+    estimator = final.init_kwargs["models"]["fake"]
+    assert estimator.fit_intercept is False
+    assert final.init_kwargs["lags"] == [1, 24]
+    assert final.init_kwargs["freq"] == CONFIG.freq
+    assert "n_windows" not in final.fit_kwargs
+    assert "num_samples" not in final.fit_kwargs
+    assert final.fit_kwargs["fitted"] is True
+    assert final.fit_rows is frame
 
 
 def test_selected_configuration_extracts_the_best_trial() -> None:

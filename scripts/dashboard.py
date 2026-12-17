@@ -202,7 +202,7 @@ def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCH
     return [row[0] for row in rows[:limit]]
 
 
-def _to_new_york_naive(values: pd.Series) -> pd.Series:
+def to_new_york_naive(values: pd.Series) -> pd.Series:
     """Convert UTC timestamps to naive New York wall time.
 
     Args:
@@ -213,6 +213,18 @@ def _to_new_york_naive(values: pd.Series) -> pd.Series:
     """
     stamps: pd.Series = pd.to_datetime(values, utc=True, errors="coerce")
     return stamps.dt.tz_convert(NEW_YORK_TIMEZONE).dt.tz_localize(None)
+
+
+def _to_new_york_naive(values: pd.Series) -> pd.Series:
+    """Backward-compatible private alias for :func:`to_new_york_naive`.
+
+    Args:
+        values: UTC timestamp-like values.
+
+    Returns:
+        Naive New York timestamps.
+    """
+    return to_new_york_naive(values)
 
 
 def _localize_prediction_times(frame: pd.DataFrame) -> pd.DataFrame:

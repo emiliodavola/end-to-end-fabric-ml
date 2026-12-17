@@ -339,7 +339,10 @@ Forecast_Environment.Environment/
         └── fabric_forecast-0.1.0-py3-none-any.whl   # built, gitignored
 ```
 
-`environment.yml` is Fabric's public-library YAML; Python packages go under the `pip:` list:
+`environment.yml` is Fabric's public-library YAML; Python packages go under the `pip:` list.
+It pins the full resolved closure of `conf/forecast-requirements.lock` at the same versions
+(`tests/test_environment_item.py` fails if a locked package is missing, differently pinned, or
+unexpectedly added):
 
 ```yaml
 dependencies:

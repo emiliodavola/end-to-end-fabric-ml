@@ -3,7 +3,9 @@
 Reads ``gold_predictions`` (reconciled) and the actual ``gold_demand_hourly``
 from the ``lh_gold`` SQL endpoint (the shortcut exposes the predictions) and
 prints the metrics by level and series, by horizon ``h``, by ``hour_of_day``
-and by ``weekday_iso``. The script is read-only.
+and by ``weekday_iso``. Target windows are converted from their UTC bounds to
+naive New York local wall time before joining against ``pickup_hour``, matching
+the dashboard alignment. The script is read-only.
 
 Environment:
 
@@ -24,6 +26,7 @@ import sys
 from typing import Any
 from urllib.parse import quote_plus
 
+import dashboard
 import pandas as pd
 from azure.identity import DefaultAzureCredential
 from sqlalchemy import create_engine, text
@@ -32,22 +35,35 @@ from sqlalchemy.engine import Engine
 from fabric_forecast.intervals import add_calendar_columns, interval_metrics, metrics_by
 
 SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-QUERY_TEMPLATE = """
+PREDICTIONS_QUERY_TEMPLATE = """
     SELECT p.origin, p.series, p.level, p.h,
            p.y_hat, p.lo_85, p.hi_85, p.lo_90, p.hi_90,
-           MIN(p.target_start_local) AS target_start_local,
-           SUM(a.trips) AS y
-    FROM {schema}.gold_predictions AS p
-    JOIN {schema}.gold_demand_hourly AS a
-      ON a.pickup_hour >= p.target_start_local
-     AND a.pickup_hour < p.target_end_local
-     AND (p.series = 'total' OR a.service = p.series)
+           p.target_start_utc, p.target_end_utc,
+           p.target_start_local, p.target_end_local
+    FROM {table} AS p
     WHERE p.variant = 'reconciled'
     {origin_filter}
-    GROUP BY p.origin, p.series, p.level, p.h,
-             p.y_hat, p.lo_85, p.hi_85, p.lo_90, p.hi_90
     ORDER BY p.origin, p.level, p.series, p.h
 """
+ACTUALS_QUERY_TEMPLATE = """
+    SELECT a.service, a.pickup_hour, a.trips
+    FROM {table} AS a
+    WHERE a.pickup_hour >= :start_local AND a.pickup_hour < :end_local
+    ORDER BY a.pickup_hour, a.service
+"""
+EVALUATION_COLUMNS: tuple[str, ...] = (
+    "origin",
+    "series",
+    "level",
+    "h",
+    "target_start_local",
+    "y",
+    "y_hat",
+    "lo_85",
+    "hi_85",
+    "lo_90",
+    "hi_90",
+)
 
 
 def fabric_engine() -> Engine:
@@ -73,6 +89,158 @@ def fabric_engine() -> Engine:
         f"mssql+pyodbc:///?odbc_connect={quote_plus(connection_string)}",
         connect_args={"attrs_before": attrs},
     )
+
+
+def _local_window_bounds(predictions: pd.DataFrame) -> pd.DataFrame:
+    """Add naive New York local start/end columns from the UTC target bounds.
+
+    ``target_start_local``/``target_end_local`` are returned as UTC instants by
+    the SQL endpoint; the authoritative UTC columns are used when present and
+    the local columns are treated as UTC instants as a fallback.
+
+    Args:
+        predictions: Prediction rows with target bound columns.
+
+    Returns:
+        A copy with ``start_local`` and ``end_local`` naive New York columns.
+
+    Raises:
+        ValueError: If target bounds are missing or unparseable.
+    """
+    result: pd.DataFrame = predictions.copy()
+    for utc_column, local_column, output in (
+        ("target_start_utc", "target_start_local", "start_local"),
+        ("target_end_utc", "target_end_local", "end_local"),
+    ):
+        raw: pd.Series | None = None
+        if utc_column in result.columns:
+            candidate: pd.Series = pd.to_datetime(result[utc_column], utc=True, errors="coerce")
+            if candidate.notna().all():
+                raw = candidate
+        if raw is None and local_column in result.columns:
+            raw = pd.to_datetime(result[local_column], utc=True, errors="coerce")
+        if raw is None or raw.isna().any():
+            raise ValueError(f"prediction rows are missing {utc_column}/{local_column} bounds")
+        result[output] = dashboard.to_new_york_naive(raw).to_numpy()
+    return result
+
+
+def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
+    """Align prediction windows and sum actual demand on the New York local clock.
+
+    Args:
+        predictions: Reconciled prediction rows with UTC and local bounds.
+        actuals: ``gold_demand_hourly`` rows (``service``, ``pickup_hour``,
+            ``trips``) in naive New York local wall time.
+
+    Returns:
+        Evaluation rows with ``target_start_local`` (naive New York), ``y`` and
+        the interval bounds; empty with the stable columns when no overlap.
+
+    Raises:
+        ValueError: If prediction bounds are missing or unparseable.
+    """
+    if predictions.empty:
+        return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+    windows: pd.DataFrame = _local_window_bounds(predictions)
+    if actuals.empty:
+        return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+    actual: pd.DataFrame = actuals.copy()
+    actual["pickup_hour"] = pd.to_datetime(actual["pickup_hour"], errors="coerce")
+    actual["trips"] = pd.to_numeric(actual["trips"], errors="coerce")
+    actual = actual.dropna(subset=["pickup_hour", "trips"])
+    if actual.empty:
+        return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+    actual["hour_bucket"] = actual["pickup_hour"].dt.floor("h")
+    by_series: dict[str, pd.Series] = {
+        "total": actual.groupby("hour_bucket")["trips"].sum().sort_index()
+    }
+    for service, group in actual.groupby("service", sort=False):
+        by_series[str(service)] = group.groupby("hour_bucket")["trips"].sum().sort_index()
+    outputs: list[pd.DataFrame] = []
+    for series_name, group in windows.groupby("series", sort=False):
+        hourly: pd.Series | None = by_series.get(str(series_name))
+        if hourly is None or hourly.empty:
+            continue
+        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
+        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
+        left = index.searchsorted(group["start_local"], side="left")
+        right = index.searchsorted(group["end_local"], side="left")
+        sums = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
+        matched: pd.Series = pd.Series(right > left, index=group.index)
+        selected: pd.DataFrame = group.loc[
+            matched,
+            [
+                "origin",
+                "series",
+                "level",
+                "h",
+                "start_local",
+                "y_hat",
+                "lo_85",
+                "hi_85",
+                "lo_90",
+                "hi_90",
+            ],
+        ].copy()
+        if selected.empty:
+            continue
+        selected["target_start_local"] = selected["start_local"]
+        selected["y"] = sums[matched.to_numpy()]
+        outputs.append(selected.loc[:, list(EVALUATION_COLUMNS)])
+    if not outputs:
+        return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+    return (
+        pd.concat(outputs, ignore_index=True)
+        .sort_values(["origin", "level", "series", "h"])
+        .reset_index(drop=True)
+    )
+
+
+def load_evaluation_frame(
+    engine: Engine,
+    *,
+    schema: str = dashboard.DEFAULT_SCHEMA,
+    origin: str | None = None,
+) -> pd.DataFrame:
+    """Read predictions and actuals from the SQL endpoint and align them locally.
+
+    Args:
+        engine: SQLAlchemy engine for the ``lh_gold`` endpoint.
+        schema: Schema holding both tables.
+        origin: Optional origin filter.
+
+    Returns:
+        The evaluation frame from :func:`build_evaluation_frame`.
+
+    Raises:
+        ValueError: If prediction bounds are missing or the schema is invalid.
+    """
+    predictions_table: str = dashboard.qualified_table("gold_predictions", schema)
+    actuals_table: str = dashboard.qualified_table("gold_demand_hourly", schema)
+    origin_filter: str = "AND p.origin = :origin" if origin else ""
+    params: dict[str, Any] = {"origin": origin} if origin else {}
+    with engine.connect() as connection:
+        predictions: pd.DataFrame = pd.read_sql(
+            text(
+                PREDICTIONS_QUERY_TEMPLATE.format(
+                    table=predictions_table, origin_filter=origin_filter
+                )
+            ),
+            connection,
+            params=params,
+        )
+        if predictions.empty:
+            return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+        windows: pd.DataFrame = _local_window_bounds(predictions)
+        start_text: str = pd.Timestamp(windows["start_local"].min()).strftime("%Y-%m-%d %H:%M:%S")
+        end_text: str = pd.Timestamp(windows["end_local"].max()).strftime("%Y-%m-%d %H:%M:%S")
+        actuals: pd.DataFrame = pd.read_sql(
+            text(ACTUALS_QUERY_TEMPLATE.format(table=actuals_table)),
+            connection,
+            params={"start_local": start_text, "end_local": end_text},
+        )
+    return build_evaluation_frame(predictions, actuals)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -103,16 +271,14 @@ def main(argv: list[str] | None = None) -> int:
         is no actual overlap yet.
     """
     args: argparse.Namespace = parse_args(argv)
-    schema: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
+    schema: str = os.environ.get("FABRIC_SQL_SCHEMA", dashboard.DEFAULT_SCHEMA)
     if not SCHEMA_PATTERN.match(schema):
         sys.stderr.write(f"invalid schema identifier: {schema!r}\n")
         return 1
-    origin_filter: str = "AND p.origin = :origin" if args.origin else ""
-    query = text(QUERY_TEMPLATE.format(schema=schema, origin_filter=origin_filter))
-    params: dict[str, Any] = {"origin": args.origin} if args.origin else {}
     try:
-        with fabric_engine().connect() as connection:
-            frame: pd.DataFrame = pd.read_sql(query, connection, params=params)
+        frame: pd.DataFrame = load_evaluation_frame(
+            fabric_engine(), schema=schema, origin=args.origin
+        )
     except Exception as exc:
         sys.stderr.write(f"Cannot read the SQL endpoint: {exc}\n")
         return 1
