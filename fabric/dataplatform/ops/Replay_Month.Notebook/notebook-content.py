@@ -57,16 +57,124 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
+DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
+TIMEZONE: str = "America/New_York"
+LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+TABLE_SUFFIX_PATTERN: re.Pattern[str] = re.compile(r"^(?:_[A-Za-z0-9_]+)?$")
+SLICE_LABEL_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{4}$")
+PATH_COMPONENT_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_table_suffix(value: str) -> str:
+    """Validate the optional replay table suffix.
+
+    Args:
+        value: Candidate suffix.
+
+    Returns:
+        The unchanged suffix.
+
+    Raises:
+        ValueError: If the suffix contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_SUFFIX_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table suffix: {value!r}")
+    return text
+
+
+def validate_service(value: str) -> str:
+    """Validate a channel name against the allowlist.
+
+    Args:
+        value: Candidate service name.
+
+    Returns:
+        The lower-case service name.
+
+    Raises:
+        ValueError: If the service is unknown.
+    """
+    text: str = str(value).strip().lower()
+    if text not in DEFAULT_SERVICES:
+        raise ValueError(f"invalid service: {value!r}")
+    return text
+
+
+def validate_slice_label(value: str) -> str:
+    """Validate a slot label (``YYYY-MM-DDTHHMM``).
+
+    Args:
+        value: Candidate label.
+
+    Returns:
+        The unchanged label.
+
+    Raises:
+        ValueError: If the label is malformed.
+    """
+    text: str = str(value).strip()
+    if not SLICE_LABEL_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid slice label: {value!r}")
+    return text
+
+
+def validate_relative_path(value: str) -> str:
+    """Validate a relative lakehouse path with safe components.
+
+    Args:
+        value: Candidate path such as ``Files/_replay``.
+
+    Returns:
+        The unchanged path.
+
+    Raises:
+        ValueError: If the path traverses or contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not text or text.startswith(("/", "\\")) or "\\" in text or ":" in text:
+        raise ValueError(f"invalid relative path: {value!r}")
+    for part in text.split("/"):
+        if part in ("", ".", "..") or not PATH_COMPONENT_PATTERN.fullmatch(part):
+            raise ValueError(f"invalid path component in {value!r}")
+    return text
+
+
+def assert_dst_free_window(start: datetime, end: datetime) -> None:
+    """Fail fast when a replay window crosses a US DST transition.
+
+    Args:
+        start: Replay window start (timezone-aware).
+        end: Replay window end (timezone-aware).
+
+    Raises:
+        ValueError: If the local UTC offset changes inside the window.
+    """
+    zone: ZoneInfo = ZoneInfo(TIMEZONE)
+    start_utc: datetime = as_utc(start)
+    end_utc: datetime = as_utc(end)
+    probe: datetime = start_utc
+    previous_offset: timedelta | None = probe.astimezone(zone).utcoffset()
+    while probe < end_utc:
+        probe = probe + timedelta(hours=1)
+        offset: timedelta | None = probe.astimezone(zone).utcoffset()
+        if offset != previous_offset:
+            raise ValueError(
+                "replay window crosses a DST transition; split the window into DST-free ranges"
+            )
+        previous_offset = offset
+
+
+TABLE_SUFFIX: str = validate_table_suffix(TABLE_SUFFIX)
+REPLAY_ROOT: str = validate_relative_path(REPLAY_ROOT)
 SILVER_TABLE: str = f"ws_dataplatform_dev.lh_silver.dbo.silver_trips{TABLE_SUFFIX}"
 GOLD_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly{TABLE_SUFFIX}"
+DAILY_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_demand_daily{TABLE_SUFFIX}"
 LEDGER_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger{TABLE_SUFFIX}"
 WATERMARK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark{TABLE_SUFFIX}"
 CLOCK_TABLE: str = f"ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock{TABLE_SUFFIX}"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
-TIMEZONE: str = "America/New_York"
-LABEL_FORMAT: str = "%Y-%m-%dT%H%M"
-YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
-DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 D_MAX_HOURS: int = 2
 D_MAX_SECONDS: int = 2 * 60 * 60
 CLOCK_EVERY_ROWS: int = 8
@@ -378,6 +486,18 @@ def mark_failed(row: LedgerRow, *, now: datetime) -> LedgerRow:
     return replace(row, status=ReplayStatus.FAILED, ended_at=now)
 
 
+def mark_missing(row: LedgerRow) -> LedgerRow:
+    """Return a copy marked missing.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        The updated row.
+    """
+    return replace(row, status=ReplayStatus.MISSING)
+
+
 def quarantine(row: LedgerRow) -> LedgerRow:
     """Return a copy quarantined after the retry cap.
 
@@ -427,9 +547,7 @@ def window_complete(rows: list[LedgerRow]) -> bool:
     Returns:
         ``True`` when every row is done or quarantined.
     """
-    return all(
-        row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED) for row in rows
-    )
+    return all(row.status is ReplayStatus.DONE for row in rows)
 
 
 def as_utc(value: datetime) -> datetime:
@@ -483,10 +601,16 @@ def build_plan() -> ReplayPlan:
 
     Returns:
         The replay window.
+
+    Raises:
+        ValueError: If the window crosses a DST transition or parameters are unsafe.
     """
+    start: datetime = slot_aware(REPLAY_START)
+    end: datetime = slot_aware(REPLAY_END)
+    assert_dst_free_window(start, end)
     return ReplayPlan(
-        replay_start=slot_aware(REPLAY_START),
-        replay_end=slot_aware(REPLAY_END),
+        replay_start=start,
+        replay_end=end,
         services=tuple(service_list(SERVICES)),
         slice_minutes=SLICE_MINUTES,
     )
@@ -505,7 +629,7 @@ def slot_from_label(label: str) -> datetime:
         ValueError: If the label is malformed.
     """
     try:
-        return datetime.strptime(label, LABEL_FORMAT)
+        return datetime.strptime(validate_slice_label(label), LABEL_FORMAT)
     except ValueError as error:
         raise ValueError(f"invalid slot label {label!r}") from error
 
@@ -644,8 +768,8 @@ def silver_delete_sql(service: str, label: str, year_months: list[str]) -> str:
     Raises:
         ValueError: If the service or the month list is empty.
     """
-    if not str(service).strip():
-        raise ValueError("service must not be empty")
+    service = validate_service(service)
+    label = validate_slice_label(label)
     months: list[str] = sorted({str(month).strip() for month in year_months})
     if not months:
         raise ValueError("year_months must not be empty")
@@ -840,6 +964,8 @@ def read_slice(service: str, label: str) -> DataFrame | None:
         The raw chunk rows, or ``None`` when the slot has no trips (an empty
         pre-split slot has no partition folder).
     """
+    service = validate_service(service)
+    label = validate_slice_label(label)
     mount: str = f"/lakehouse/default/{REPLAY_ROOT}/{service}/slice_label={label}"
     if not os.path.exists(mount):
         return None
@@ -884,6 +1010,7 @@ def write_gold(service: str, hours: list[datetime]) -> int:
     Returns:
         The number of hour rows merged.
     """
+    service = validate_service(service)
     if not hours:
         return 0
     hours_frame: DataFrame = spark.createDataFrame(
@@ -1079,13 +1206,18 @@ def read_watermark(service: str) -> datetime | None:
 
 
 def write_watermark(service: str, last_hour: datetime, run_id: str) -> None:
-    """Upsert the gold watermark of one service.
+    """Upsert the gold watermark with ownership and monotonic guards.
+
+    A stale run cannot overwrite a newer owner's watermark or move the hour
+    backwards: the MERGE only updates same-run forward progress or a strictly
+    newer timestamp with a non-decreasing hour.
 
     Args:
         service: Channel name.
         last_hour: Last finalized hour written.
         run_id: Run that wrote it.
     """
+    service = validate_service(service)
     payload: dict[str, Any] = {
         "service": service,
         "last_hour": last_hour,
@@ -1101,13 +1233,15 @@ def write_watermark(service: str, last_hour: datetime, run_id: str) -> None:
     spark.sql(
         f"MERGE INTO {WATERMARK_TABLE} AS target USING {view} AS source "
         "ON target.service = source.service "
-        "WHEN MATCHED THEN UPDATE SET * "
+        "WHEN MATCHED AND source.last_hour >= target.last_hour AND ("
+        "(target.run_id = source.run_id) OR (source.updated_at > target.updated_at)) "
+        "THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
 
 
 def write_clock(simulated_now: datetime, run_id: str) -> None:
-    """Persist the simulated replay clock used by serving (S9).
+    """Persist the simulated replay clock with ownership and monotonic guards.
 
     Args:
         simulated_now: Slot that the replay just processed.
@@ -1120,7 +1254,94 @@ def write_clock(simulated_now: datetime, run_id: str) -> None:
         "run_id": run_id,
     }
     frame: DataFrame = spark.createDataFrame([payload], schema=CLOCK_SCHEMA)
-    frame.write.mode("overwrite").format("delta").saveAsTable(CLOCK_TABLE)
+    if not spark.catalog.tableExists(CLOCK_TABLE):
+        frame.write.format("delta").saveAsTable(CLOCK_TABLE)
+        return
+    view: str = f"_replay_clock_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(
+        f"MERGE INTO {CLOCK_TABLE} AS target USING {view} AS source "
+        "ON target.mode = source.mode "
+        "WHEN MATCHED AND source.simulated_now >= target.simulated_now AND ("
+        "(target.run_id = source.run_id) OR (source.updated_at > target.updated_at)) "
+        "THEN UPDATE SET * "
+        "WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def write_daily(service: str, hours: list[datetime]) -> int:
+    """Recompute and MERGE the affected daily gold rows from hourly gold.
+
+    Args:
+        service: Channel name.
+        hours: Finalized local hours written to hourly gold.
+
+    Returns:
+        The number of daily rows merged.
+    """
+    service = validate_service(service)
+    if not hours:
+        return 0
+    dates: list[Any] = sorted({hour.date() for hour in hours})
+    if not spark.catalog.tableExists(DAILY_TABLE):
+        return 0
+    hourly: DataFrame = spark.table(GOLD_TABLE).where(F.col("service") == service)
+    daily: DataFrame = (
+        hourly.withColumn("date", F.to_date("pickup_hour"))
+        .where(F.col("date").isin(dates))
+        .groupBy("service", "date")
+        .agg(
+            F.sum("trips").cast("long").alias("trips"),
+            F.count(F.lit(1)).cast("int").alias("hour_slots"),
+            F.max(F.col("is_dst_fold").cast("int")).cast("boolean").alias("has_dst_fold"),
+        )
+        .withColumn("year_month", F.date_format("date", "yyyy-MM"))
+        .withColumn("weekday_iso", ((F.dayofweek("date") + 5) % 7 + 1).cast("int"))
+        .withColumn(
+            "iso_year",
+            F.year(
+                F.date_add("date", F.lit(4) - ((F.dayofweek("date") + 5) % 7 + 1))
+            ).cast("int"),
+        )
+        .withColumn("iso_week", F.weekofyear("date").cast("int"))
+    )
+    if spark.catalog.tableExists(DAILY_TABLE):
+        view: str = f"_replay_daily_{uuid.uuid4().hex}"
+        daily.createOrReplaceTempView(view)
+        spark.sql(
+            f"MERGE INTO {DAILY_TABLE} AS target USING {view} AS source "
+            "ON target.service = source.service AND target.date = source.date "
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+        )
+    return len(dates)
+
+
+def unfinished_horizon(service: str, current_label: str) -> datetime | None:
+    """Return the first hour owned by a non-done slice, if any.
+
+    Args:
+        service: Channel name.
+        current_label: Current slot label.
+
+    Returns:
+        The floor hour of the earliest non-done slice up to the current slot,
+        or ``None`` when no earlier slice is unfinished.
+    """
+    if not spark.catalog.tableExists(LEDGER_TABLE):
+        return None
+    current_slot: datetime = slot_from_label(current_label)
+    rows: list[Any] = (
+        spark.read.table(LEDGER_TABLE)
+        .where(F.col("service") == service)
+        .where(F.col("status") != ReplayStatus.DONE.value)
+        .collect()
+    )
+    blocked: list[datetime] = []
+    for row in rows:
+        slice_local: datetime = slot_from_label(local_label(as_utc(row["slice_id"])))
+        if slice_local <= current_slot:
+            blocked.append(slice_local.replace(minute=0, second=0, microsecond=0))
+    return min(blocked) if blocked else None
 
 
 def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
@@ -1134,6 +1355,8 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     Returns:
         The slice result.
     """
+    service = validate_service(service)
+    label = validate_slice_label(label)
     clock_only: bool = is_clock_only(label)
     silver_rows: int = 0
     if not clock_only:
@@ -1147,10 +1370,17 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
     )
     not_before, not_after = replay_month_bounds()
     watermark: datetime | None = read_watermark(service)
-    hours: list[datetime] = hours_from_watermark(
+    candidate_hours: list[datetime] = hours_from_watermark(
         watermark, finalized, not_before=not_before, not_after=not_after
     )
+    horizon: datetime | None = unfinished_horizon(service, label)
+    hours: list[datetime] = (
+        [hour for hour in candidate_hours if hour < horizon]
+        if horizon is not None
+        else candidate_hours
+    )
     gold_rows: int = write_gold(service, hours) if hours else 0
+    daily_rows: int = write_daily(service, hours) if hours else 0
     if hours:
         write_watermark(service, hours[-1], run_id)
     return {
@@ -1160,6 +1390,7 @@ def run_slice(service: str, label: str, run_id: str) -> dict[str, Any]:
         "silver_rows": silver_rows,
         "gold_hours": [hour.isoformat() for hour in hours],
         "gold_rows": gold_rows,
+        "daily_rows": daily_rows,
         "watermark": hours[-1].isoformat() if hours else None,
         "clock": slot_aware(label).isoformat(),
     }
@@ -1310,8 +1541,18 @@ def run_ledger() -> dict[str, Any]:
         write_clock(last_clock, run_id)
         with suppress(Exception):
             write_progress(run_id, MODE, limit, processed, ledger, failures)
+    ledger_counts: dict[str, int] = summarize(ledger)
+    quarantined: int = int(ledger_counts.get(ReplayStatus.QUARANTINED.value, 0))
+    post_run: dict[str, Any] = (
+        validate_replay_window(plan) if processed and quarantined == 0 else {}
+    )
+    status: str = (
+        "ok"
+        if not failures and quarantined == 0 and bool(post_run.get("ok", True))
+        else "partial"
+    )
     return {
-        "status": "ok" if not failures else "partial",
+        "status": status,
         "stage": "ledger-cycle",
         "mode": "ledger",
         "run_id": run_id,
@@ -1328,9 +1569,64 @@ def run_ledger() -> dict[str, Any]:
         },
         "processed": processed,
         "failures": failures,
-        "ledger": summarize(ledger),
+        "quarantined": quarantined,
+        "post_run_validation": post_run,
+        "ledger": ledger_counts,
         "complete": window_complete(ledger),
     }
+
+
+def validate_replay_window(plan: ReplayPlan) -> dict[str, Any]:
+    """Compare replay source slices with gold for the replay month.
+
+    Args:
+        plan: Replay plan in scope.
+
+    Returns:
+        Check payload with ``ok`` and missing source-hour keys.
+    """
+    not_before, not_after = replay_month_bounds()
+    missing: list[dict[str, Any]] = []
+    if not spark.catalog.tableExists(GOLD_TABLE):
+        return {"ok": False, "missing": [{"reason": "gold table missing"}]}
+    for service in plan.services:
+        source_path: str = f"{REPLAY_ROOT}/{service}"
+        if not os.path.exists(f"/lakehouse/default/{source_path}"):
+            continue
+        raw: DataFrame = spark.read.parquet(source_path)
+        canonical: DataFrame = canonical_frame(raw, service)
+        source_counts: DataFrame = (
+            canonical.where(F.col("valid_for_count"))
+            .where(F.col("pickup_ts") >= F.lit(not_before))
+            .where(F.col("pickup_ts") < F.lit(not_after + timedelta(hours=1)))
+            .withColumn("pickup_hour", F.date_trunc("hour", F.col("pickup_ts")))
+            .groupBy("pickup_hour")
+            .agg(F.count(F.lit(1)).cast("long").alias("source_trips"))
+        )
+        gold_rows: DataFrame = (
+            spark.table(GOLD_TABLE)
+            .where(F.col("service") == service)
+            .where(F.col("pickup_hour") >= F.lit(not_before))
+            .where(F.col("pickup_hour") <= F.lit(not_after))
+            .select("pickup_hour", F.col("trips").cast("long").alias("gold_trips"))
+        )
+        mismatched: list[Any] = (
+            source_counts.join(gold_rows, ["pickup_hour"], "full_outer")
+            .fillna(0, subset=["source_trips", "gold_trips"])
+            .where(F.col("source_trips") != F.col("gold_trips"))
+            .limit(20)
+            .collect()
+        )
+        for row in mismatched:
+            missing.append(
+                {
+                    "service": service,
+                    "pickup_hour": str(row["pickup_hour"]),
+                    "source_trips": int(row["source_trips"]),
+                    "gold_trips": int(row["gold_trips"]),
+                }
+            )
+    return {"ok": not missing, "missing": missing}
 
 
 def write_summary(
@@ -1364,6 +1660,9 @@ def main() -> dict[str, Any]:
     label: str = SLICE_LABEL.strip()
     if bool(service) != bool(label):
         raise ValueError("set both SERVICE and SLICE_LABEL, or neither")
+    if service:
+        service = validate_service(service)
+        label = validate_slice_label(label)
     if service and label:
         run_id: str = RUN_ID.strip() or str(uuid.uuid4())
         result: dict[str, Any] = run_slice(service, label, run_id)

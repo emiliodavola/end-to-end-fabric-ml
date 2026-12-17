@@ -27,14 +27,16 @@ SERVICES: str = ""
 # T4 equivalence: replay silver/gold vs the bulk tables for one day.
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
-PROD_GOLD: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
-PROD_SILVER: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
+SOURCE_WORKSPACE: str = "ws_dataplatform_dev"
+PROD_GOLD: str = f"{SOURCE_WORKSPACE}.lh_gold.dbo.gold_demand_hourly"
+PROD_SILVER: str = f"{SOURCE_WORKSPACE}.lh_silver.dbo.silver_trips"
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
 DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 GOLD_COLUMNS: list[str] = [
@@ -49,8 +51,30 @@ GOLD_COLUMNS: list[str] = [
     "is_dst_fold",
 ]
 
+TABLE_SUFFIX_PATTERN: re.Pattern[str] = re.compile(r"^(?:_[A-Za-z0-9_]+)?$")
+
+
+def validate_table_suffix(value: str) -> str:
+    """Validate the optional replay table suffix.
+
+    Args:
+        value: Candidate suffix.
+
+    Returns:
+        The unchanged suffix.
+
+    Raises:
+        ValueError: If the suffix contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_SUFFIX_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table suffix: {value!r}")
+    return text
+
+
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
+TABLE_SUFFIX = validate_table_suffix(TABLE_SUFFIX)
 
 
 def service_list(raw: str) -> list[str]:
@@ -94,8 +118,8 @@ def gold_frame(table: str, day: datetime, end: datetime, services: list[str]) ->
     )
 
 
-def silver_aggregate(table: str, day: datetime, end: datetime, services: list[str]) -> DataFrame:
-    """Aggregate one day of a silver table per service for comparison.
+def silver_rows(table: str, day: datetime, end: datetime, services: list[str]) -> DataFrame:
+    """Return one canonical day of a silver table for row-level equivalence.
 
     Args:
         table: Silver table name.
@@ -104,26 +128,13 @@ def silver_aggregate(table: str, day: datetime, end: datetime, services: list[st
         services: Channel names.
 
     Returns:
-        One row per service with counts and sums.
+        The canonical silver rows (all columns, including technical columns).
     """
     return (
         spark.read.table(table)
         .where(F.col("pickup_ts") >= F.lit(day))
         .where(F.col("pickup_ts") < F.lit(end))
         .where(F.col("service").isin(services))
-        .groupBy("service")
-        .agg(
-            F.count(F.lit(1)).cast("long").alias("rows"),
-            F.sum(F.when(F.col("valid_for_count"), 1).otherwise(0))
-            .cast("long")
-            .alias("valid_rows"),
-            F.round(F.sum(F.coalesce(F.col("duration_seconds"), F.lit(0))), 3)
-            .cast("double")
-            .alias("duration_seconds"),
-            F.round(F.sum(F.coalesce(F.col("fare_amount"), F.lit(0))), 2)
-            .cast("double")
-            .alias("fare_amount"),
-        )
     )
 
 
@@ -149,10 +160,12 @@ def main() -> dict[str, Any]:
     extra: DataFrame = replay_gold.exceptAll(prod_gold)
     missing_count: int = missing.count()
     extra_count: int = extra.count()
-    prod_silver: DataFrame = silver_aggregate(PROD_SILVER, day, end, services)
-    replay_silver: DataFrame = silver_aggregate(test_silver, day, end, services)
-    silver_missing: int = prod_silver.exceptAll(replay_silver).count()
-    silver_extra: int = replay_silver.exceptAll(prod_silver).count()
+    prod_silver: DataFrame = silver_rows(PROD_SILVER, day, end, services)
+    replay_silver: DataFrame = silver_rows(test_silver, day, end, services)
+    silver_missing_df: DataFrame = prod_silver.exceptAll(replay_silver)
+    silver_extra_df: DataFrame = replay_silver.exceptAll(prod_silver)
+    silver_missing: int = silver_missing_df.count()
+    silver_extra: int = silver_extra_df.count()
     status: str = (
         "ok"
         if missing_count == 0 and extra_count == 0 and silver_missing == 0 and silver_extra == 0
@@ -181,10 +194,20 @@ def main() -> dict[str, Any]:
             ),
         },
         "silver": {
-            "bulk": prod_silver.toPandas().to_dict(orient="records"),
-            "replay": replay_silver.toPandas().to_dict(orient="records"),
+            "bulk_rows": prod_silver.count(),
+            "replay_rows": replay_silver.count(),
             "missing": silver_missing,
             "extra": silver_extra,
+            "missing_sample": (
+                silver_missing_df.limit(10).toPandas().to_dict(orient="records")
+                if silver_missing
+                else []
+            ),
+            "extra_sample": (
+                silver_extra_df.limit(10).toPandas().to_dict(orient="records")
+                if silver_extra
+                else []
+            ),
         },
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }

@@ -25,6 +25,7 @@ REPLAY_ROOT: str = "Files/_replay"
 # CELL ********************
 
 # Pre-split the August monthly files into one parquet folder per 15-minute slot (D9).
+import csv
 import json
 import os
 import time
@@ -47,6 +48,56 @@ PICKUP_COLUMNS: dict[str, str] = {
     "fhv": "pickup_datetime",
     "fhvhv": "pickup_datetime",
 }
+
+import re
+
+MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+PATH_COMPONENT_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_month(value: str) -> str:
+    """Validate the ``YYYY-MM`` replay month parameter.
+
+    Args:
+        value: Candidate month.
+
+    Returns:
+        The unchanged month.
+
+    Raises:
+        ValueError: If the month is malformed.
+    """
+    text: str = str(value).strip()
+    if not MONTH_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid month: {value!r}")
+    return text
+
+
+def validate_relative_path(value: str) -> str:
+    """Validate a relative lakehouse path with safe components.
+
+    Args:
+        value: Candidate path.
+
+    Returns:
+        The unchanged path.
+
+    Raises:
+        ValueError: If the path traverses or contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not text or text.startswith(("/", "\\")) or "\\" in text or ":" in text:
+        raise ValueError(f"invalid relative path: {value!r}")
+    for part in text.split("/"):
+        if part in ("", ".", "..") or not PATH_COMPONENT_PATTERN.fullmatch(part):
+            raise ValueError(f"invalid path component in {value!r}")
+    return text
+
+
+MONTH = validate_month(MONTH)
+REPLAY_ROOT = validate_relative_path(REPLAY_ROOT)
+if SLICE_MINUTES <= 0:
+    raise ValueError("SLICE_MINUTES must be positive")
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(LANDING_DIR, exist_ok=True)
@@ -87,26 +138,64 @@ def source_url(service: str, month: str) -> str:
     return f"{BASE_URL}/{service}_tripdata_{month}.parquet"
 
 
-def download(url: str, destination: str) -> int:
-    """Download a monthly parquet file with retries.
+def manifest_expectation(service: str, month: str) -> dict[str, str]:
+    """Return the manifest size/ETag expectation for a landing file.
+
+    Args:
+        service: Channel name.
+        month: ``YYYY-MM`` month.
+
+    Returns:
+        Mapping with ``size`` and ``etag`` (empty when the manifest is absent).
+    """
+    manifest_path: str = "/lakehouse/default/Files/_config/manifest.csv"
+    if not os.path.exists(manifest_path):
+        return {"size": "", "etag": ""}
+    with open(manifest_path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if str(row.get("service")) == service and str(row.get("year_month")) == month:
+                return {
+                    "size": str(row.get("size", "")).strip(),
+                    "etag": str(row.get("etag", "")).strip('"').strip(),
+                }
+    return {"size": "", "etag": ""}
+
+
+def provenance_path(landing_path: str) -> str:
+    """Return the sidecar provenance path for a landing parquet.
+
+    Args:
+        landing_path: Landing parquet path.
+
+    Returns:
+        The provenance JSON path.
+    """
+    return f"{landing_path}.provenance.json"
+
+
+def download(url: str, destination: str) -> dict[str, Any]:
+    """Download a monthly parquet file atomically with retries and provenance.
 
     Args:
         url: Source URL.
-        destination: Local landing path.
+        destination: Final landing path; a temporary sibling is renamed on success.
 
     Returns:
-        The downloaded size in bytes.
+        Provenance mapping with ``url``, ``size``, ``etag`` and ``last_modified``.
 
     Raises:
         RuntimeError: If the three attempts fail or the response is empty.
     """
     request: Request = Request(url, headers={"User-Agent": "end-to-end-fabric-ml/0.1 replay"})
+    temporary: str = f"{destination}.tmp-{uuid.uuid4().hex}"
     for attempt in range(3):
         try:
             with urlopen(request, timeout=300) as response:
                 expected: int = int(response.headers.get("Content-Length", "0") or 0)
+                etag: str = str(response.headers.get("ETag", "")).strip('"')
+                last_modified: str = str(response.headers.get("Last-Modified", ""))
                 written: int = 0
-                with open(destination, "wb") as handle:
+                with open(temporary, "wb") as handle:
                     while True:
                         chunk: bytes = response.read(4 * 1024 * 1024)
                         if not chunk:
@@ -117,8 +206,20 @@ def download(url: str, destination: str) -> int:
                 raise ValueError(f"size mismatch: {written} != {expected}")
             if written == 0:
                 raise RuntimeError(f"empty download: {url}")
-            return written
+            os.replace(temporary, destination)
+            provenance: dict[str, Any] = {
+                "url": url,
+                "size": written,
+                "etag": etag,
+                "last_modified": last_modified,
+                "downloaded_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with open(provenance_path(destination), "w", encoding="utf-8") as handle:
+                json.dump(provenance, handle, indent=2)
+            return provenance
         except Exception:
+            if os.path.exists(temporary):
+                os.remove(temporary)
             if attempt == 2:
                 raise
             time.sleep(2 * (attempt + 1))
@@ -159,7 +260,11 @@ def month_bounds(month: str) -> tuple[datetime, datetime]:
 
 
 def load_month_file(service: str, month: str, url: str) -> DataFrame:
-    """Read a monthly landing file, downloading it when it is absent.
+    """Read a monthly landing file after validating integrity, downloading when needed.
+
+    Existing files are reused only when their size and ETag/provenance match the
+    manifest expectation; corrupt, truncated or unprovenanced files are
+    re-downloaded atomically and the provenance metadata is recorded.
 
     Args:
         service: Channel name.
@@ -168,12 +273,65 @@ def load_month_file(service: str, month: str, url: str) -> DataFrame:
 
     Returns:
         The raw monthly frame.
+
+    Raises:
+        RuntimeError: If a reused or freshly downloaded file fails validation.
     """
     local_path: str = f"{LANDING_DIR}/{service}_{month}.parquet"
     relative_path: str = f"Files/_landing/{service}_{month}.parquet"
-    if not (os.path.exists(local_path) and os.path.getsize(local_path) > 0):
-        download(url, local_path)
+    meta_path: str = provenance_path(local_path)
+    expected: dict[str, str] = manifest_expectation(service, month)
+    metadata: dict[str, Any] | None = None
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as handle:
+            metadata = json.load(handle)
+    reuse_ok: bool = False
+    if (
+        os.path.exists(local_path)
+        and os.path.getsize(local_path) > 0
+        and isinstance(metadata, dict)
+    ):
+        size: int = os.path.getsize(local_path)
+        expected_size: int = (
+            int(expected["size"])
+            if expected["size"].isdigit()
+            else int(metadata.get("size", 0))
+        )
+        expected_etag: str = expected["etag"] or str(metadata.get("etag", ""))
+        recorded_etag: str = str(metadata.get("etag", ""))
+        reuse_ok = (
+            str(metadata.get("url", "")) == url
+            and size == expected_size
+            and written_matches(size, expected_size)
+            and (not expected_etag or recorded_etag == expected_etag)
+        )
+    if not reuse_ok:
+        provenance: dict[str, Any] = download(url, local_path)
+        size = os.path.getsize(local_path)
+        if expected["size"].isdigit() and size != int(expected["size"]):
+            raise RuntimeError(
+                f"landing size mismatch for {service} {month}: "
+                f"{size} != {expected['size']}"
+            )
+        if expected["etag"] and str(provenance.get("etag", "")) != expected["etag"]:
+            raise RuntimeError(
+                f"landing etag mismatch for {service} {month}: "
+                f"{provenance.get('etag')} != {expected['etag']}"
+            )
     return spark.read.parquet(relative_path)
+
+
+def written_matches(size: int, expected_size: int) -> bool:
+    """Return whether a recorded size matches the positive expected size.
+
+    Args:
+        size: Actual file size in bytes.
+        expected_size: Expected size in bytes.
+
+    Returns:
+        ``True`` when the expectation is absent or equal.
+    """
+    return expected_size <= 0 or size == expected_size
 
 
 def select_month(
@@ -256,13 +414,12 @@ def prepare_service(service: str) -> dict[str, Any]:
     month_start, month_end = month_bounds(MONTH)
     current_url: str = source_url(service, MONTH)
     local_path: str = f"{LANDING_DIR}/{service}_{MONTH}.parquet"
-    if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
-        size_bytes: int = os.path.getsize(local_path)
-        reused: bool = True
-    else:
-        size_bytes = download(current_url, local_path)
-        reused = False
+    before_mtime: int = int(os.path.getmtime(local_path)) if os.path.exists(local_path) else -1
     raw_current: DataFrame = load_month_file(service, MONTH, current_url)
+    reused: bool = os.path.exists(local_path) and int(os.path.getmtime(local_path)) == before_mtime
+    size_bytes: int = os.path.getsize(local_path)
+    with open(provenance_path(local_path), encoding="utf-8") as handle:
+        provenance: dict[str, Any] = json.load(handle)
     null_pickup: int = raw_current.where(F.col(pickup).isNull()).count()
     frames: list[DataFrame] = [
         select_month(raw_current, pickup, MONTH, month_start, month_end, current_url)
@@ -281,7 +438,7 @@ def prepare_service(service: str) -> dict[str, Any]:
         combined = combined.unionByName(frame, allowMissingColumns=True)
     enriched: DataFrame = (
         combined.withColumn("service", F.lit(service))
-        .withColumn("_etag", F.lit(""))
+        .withColumn("_etag", F.lit(str(provenance.get("etag", ""))))
         .withColumn("_ingested_at", F.lit(datetime.now(timezone.utc).isoformat()))
         .withColumn("_batch_id", F.lit(f"{service}-{MONTH}-{uuid.uuid4().hex[:8]}"))
         .withColumn("slice_label", slot_label(F.col(pickup), SLICE_MINUTES))
@@ -294,6 +451,8 @@ def prepare_service(service: str) -> dict[str, Any]:
         "service": service,
         "source_url": current_url,
         "size_bytes": size_bytes,
+        "etag": provenance.get("etag"),
+        "last_modified": provenance.get("last_modified"),
         "landing_reused": reused,
         "previous_month": previous,
         "previous_url": previous_url,

@@ -922,10 +922,14 @@ reproducibility gate.
 
 ### Rebuild gold only
 
-Gold is a full overwrite, so rerunning it is safe and expected. To iterate on demand/features
-without touching bronze or silver, keep the same commands and reuse `gold_demand_hourly`; the
-builder still scans silver for the selected months (a stage switch is a documented follow-up). For
-a quick smoke test use the subset config in step 7a; for a full rebuild use `conf/gold.json`.
+Gold is a full overwrite of the configured grid and is safe to rebuild because silver and the
+reference data are the source of truth. The builder extends the grid end to the latest
+`year_month` present in silver, so replay-produced months (for example August 2026) are rebuilt
+consistently instead of being wiped by the bulk grid; it also fails before writing when any
+expected service-month is missing from silver (no zero-fill of uncovered coverage). The replay
+keeps `gold_demand_daily` in sync for its affected dates. For a quick smoke test use the subset
+config in step 7a; for a full rebuild use `conf/gold.json`. A stage switch for feature-only
+rebuilds remains a documented follow-up.
 
 ## Quality tooling
 
@@ -1055,8 +1059,10 @@ expressed in Git and must be enabled once:
 - **DST at the gold grain.** Spring-forward 02:00 hours do not exist, so the grid omits the eight
   in-range slots; the daily table records `hour_slots = 23` on those days. Fall-back 01:00 occurs
   twice under the same naive label, so the grid keeps one merged row flagged `is_dst_fold`; metrics
-  must exclude it. The 2026-11-01 fold is checked by the validator's logic test, not by data (the
-  bulk build stops at 2026-07).
+  and training/serving frames exclude flagged synthetic rows. The 2026-11-01 fold is checked by the
+  validator's logic test, not by data (the bulk build stops at 2026-07). The replay slot planner
+  fails fast with a clear error when a requested replay window crosses a DST transition instead of
+  duplicating or skipping UTC instants.
 - **Gold is a full overwrite and is cheap to rebuild.** The expensive part is the one-time hourly
   aggregation over `silver_trips` (~4 minutes for the full critical path); `gold_features` alone is
   a window over the 262k-row hourly table. A future stage switch can rebuild only features from the

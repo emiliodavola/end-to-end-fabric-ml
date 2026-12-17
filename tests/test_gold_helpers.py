@@ -123,3 +123,30 @@ def test_committed_gold_config_is_valid() -> None:
     normalized = gold_helpers.validate_gold_config(config)
     assert normalized["services"] == list(gold_helpers.VALID_SERVICES)
     assert normalized["horizon_hours"] == 168
+
+
+def test_identifier_validators_reject_injection_and_traversal() -> None:
+    """SQL/path identifiers reject quotes, semicolons and traversal."""
+    assert gold_helpers.validate_identifier("silver_trips") == "silver_trips"
+    assert gold_helpers.validate_table_name("ws.lh.dbo.table") == "ws.lh.dbo.table"
+    assert gold_helpers.validate_table_suffix("_replay_test") == "_replay_test"
+    assert gold_helpers.validate_table_suffix("") == ""
+    assert gold_helpers.validate_service("YELLOW") == "yellow"
+    assert gold_helpers.validate_slice_label("2026-08-01T0015") == "2026-08-01T0015"
+    assert gold_helpers.validate_relative_path("Files/_replay") == "Files/_replay"
+    assert gold_helpers.validate_reset_table("bronze_yellow") == "bronze_yellow"
+    assert gold_helpers.validate_reset_table("bronze_ingest_log") == "bronze_ingest_log"
+    for bad in ("gold_x; DROP TABLE gold", "x'", "a b", "a-b"):
+        with pytest.raises(ValueError):
+            gold_helpers.validate_table_name(bad)
+    with pytest.raises(ValueError):
+        gold_helpers.validate_service("yellow' OR 1=1")
+    with pytest.raises(ValueError):
+        gold_helpers.validate_slice_label("2026-08-01 0015")
+    with pytest.raises(ValueError):
+        gold_helpers.validate_table_suffix("; DROP TABLE x")
+    for bad_path in ("../evil", "Files/../../etc", "/absolute", "Files/a\\b", "Files/a;b"):
+        with pytest.raises(ValueError):
+            gold_helpers.validate_relative_path(bad_path)
+    with pytest.raises(ValueError):
+        gold_helpers.validate_reset_table("silver_trips")

@@ -12,6 +12,7 @@ to another time zone.
 
 from __future__ import annotations
 
+import re
 from calendar import monthrange
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
@@ -20,6 +21,165 @@ from typing import Any
 VALID_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 DEFAULT_HORIZON_HOURS: int = 168
 DEFAULT_D_MAX_HOURS: int = 2
+IDENTIFIER_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
+)
+TABLE_SUFFIX_PATTERN: re.Pattern[str] = re.compile(r"^(?:_[A-Za-z0-9_]+)?$")
+SLICE_LABEL_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{4}$")
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+PATH_COMPONENT_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]+$")
+RESET_TABLE_PATTERN: re.Pattern[str] = re.compile(
+    r"^(?:bronze_(?:yellow|green|fhv|fhvhv)(?:_\d{4}_\d{2})?|bronze_ingest_log)$"
+)
+
+
+def validate_identifier(value: str, *, kind: str = "identifier") -> str:
+    """Validate a plain SQL identifier against a strict allowlist pattern.
+
+    Args:
+        value: Candidate identifier.
+        kind: Human-readable identifier kind for error messages.
+
+    Returns:
+        The unchanged identifier.
+
+    Raises:
+        ValueError: If the identifier contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not IDENTIFIER_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid {kind}: {value!r}")
+    return text
+
+
+def validate_table_name(value: str) -> str:
+    """Validate a table reference (plain or schema-qualified identifier).
+
+    Args:
+        value: Candidate table name.
+
+    Returns:
+        The unchanged table name.
+
+    Raises:
+        ValueError: If the table name contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_NAME_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table name: {value!r}")
+    return text
+
+
+def validate_table_suffix(value: str) -> str:
+    """Validate a replay table suffix (empty or underscore-prefixed identifier).
+
+    Args:
+        value: Candidate suffix.
+
+    Returns:
+        The unchanged suffix.
+
+    Raises:
+        ValueError: If the suffix contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_SUFFIX_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table suffix: {value!r}")
+    return text
+
+
+def validate_service(value: str) -> str:
+    """Validate a service/channel name against the known allowlist.
+
+    Args:
+        value: Candidate service name.
+
+    Returns:
+        The lower-cased service name.
+
+    Raises:
+        ValueError: If the service is not one of the four channels.
+    """
+    text: str = str(value).strip().lower()
+    if text not in VALID_SERVICES:
+        raise ValueError(f"invalid service: {value!r}")
+    return text
+
+
+def validate_slice_label(value: str) -> str:
+    """Validate a replay slot label (``YYYY-MM-DDTHHMM``).
+
+    Args:
+        value: Candidate label.
+
+    Returns:
+        The unchanged label.
+
+    Raises:
+        ValueError: If the label is malformed.
+    """
+    text: str = str(value).strip()
+    if not SLICE_LABEL_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid slice label: {value!r}")
+    return text
+
+
+def validate_path_component(value: str) -> str:
+    """Validate one relative lakehouse path component (no traversal/separators).
+
+    Args:
+        value: Candidate component such as a service or slot label.
+
+    Returns:
+        The unchanged component.
+
+    Raises:
+        ValueError: If the component is empty, traverses or contains separators.
+    """
+    text: str = str(value).strip()
+    if text in ("", ".", "..") or not PATH_COMPONENT_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid path component: {value!r}")
+    return text
+
+
+def validate_relative_path(value: str) -> str:
+    """Validate a relative lakehouse path with safe components.
+
+    Args:
+        value: Candidate relative path such as ``Files/_replay``.
+
+    Returns:
+        The unchanged relative path.
+
+    Raises:
+        ValueError: If the path is absolute, contains traversal or unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not text or text.startswith(("/", "\\")) or "\\" in text or ":" in text:
+        raise ValueError(f"invalid relative path: {value!r}")
+    parts: list[str] = text.split("/")
+    for part in parts:
+        validate_path_component(part)
+    return text
+
+
+def validate_reset_table(value: str) -> str:
+    """Validate a table name allowed in ``reset_tables``.
+
+    Args:
+        value: Candidate bronze/log table name.
+
+    Returns:
+        The unchanged table name.
+
+    Raises:
+        ValueError: If the table is not an allowed bronze/log reset target.
+    """
+    text: str = str(value).strip()
+    if not RESET_TABLE_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid reset table: {value!r}")
+    return text
 
 
 def month_range(start: str, end: str) -> list[str]:

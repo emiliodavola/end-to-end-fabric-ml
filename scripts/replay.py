@@ -10,12 +10,43 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from zoneinfo import ZoneInfo
 
 DEFAULT_SLICE_MINUTES: int = 15
 DEFAULT_RETRY_CAP: int = 3
-DEFAULT_LEASE_MINUTES: int = 120
+DEFAULT_LEASE_MINUTES: int = 15
+REPLAY_TIMEZONE: str = "America/New_York"
+
+
+def crosses_dst_transition(
+    start: datetime,
+    end: datetime,
+    timezone: str = REPLAY_TIMEZONE,
+) -> bool:
+    """Return whether a window crosses a DST offset transition.
+
+    Args:
+        start: Window start (timezone-aware).
+        end: Window end (timezone-aware).
+        timezone: IANA timezone for local offset checks.
+
+    Returns:
+        ``True`` when the local UTC offset changes inside the window.
+    """
+    zone: ZoneInfo = ZoneInfo(timezone)
+    start_utc: datetime = start.astimezone(UTC)
+    end_utc: datetime = end.astimezone(UTC)
+    probe: datetime = start_utc
+    previous_offset: timedelta | None = probe.astimezone(zone).utcoffset()
+    while probe < end_utc:
+        probe = probe + timedelta(hours=1)
+        offset: timedelta | None = probe.astimezone(zone).utcoffset()
+        if offset != previous_offset:
+            return True
+        previous_offset = offset
+    return False
 
 
 class ReplayStatus(StrEnum):
@@ -51,6 +82,10 @@ class ReplayPlan:
             raise ValueError("replay_start and replay_end must be timezone-aware")
         if self.replay_end < self.replay_start:
             raise ValueError("replay_end must not be before replay_start")
+        if crosses_dst_transition(self.replay_start, self.replay_end):
+            raise ValueError(
+                "replay window crosses a DST transition; split the window into DST-free ranges"
+            )
         if not self.services:
             raise ValueError("services must not be empty")
         if self.slice_minutes <= 0:
@@ -344,12 +379,15 @@ def summarize(rows: Iterable[LedgerRow]) -> dict[str, int]:
 
 
 def window_complete(rows: Iterable[LedgerRow]) -> bool:
-    """Return whether every row is done or quarantined.
+    """Return whether every row is done.
+
+    A quarantined row keeps the window incomplete so the run never reports full
+    success while a slice is missing.
 
     Args:
         rows: Ledger rows.
 
     Returns:
-        ``True`` when the window has no actionable work left.
+        ``True`` only when every row is done.
     """
-    return all(row.status in (ReplayStatus.DONE, ReplayStatus.QUARANTINED) for row in rows)
+    return all(row.status is ReplayStatus.DONE for row in rows)

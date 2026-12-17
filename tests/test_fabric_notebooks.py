@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import tomllib
 from pathlib import Path
+from typing import Any
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 NOTEBOOKS: list[Path] = sorted((ROOT / "fabric").rglob("notebook-content.py"))
@@ -39,3 +42,80 @@ def test_no_generated_caches_under_fabric() -> None:
     bytecode: list[Path] = list((ROOT / "fabric").rglob("*.pyc"))
     assert not caches, caches
     assert not bytecode, bytecode
+
+
+def test_every_item_has_a_non_zero_logical_id() -> None:
+    """Every Fabric item .platform declares a valid non-zero logicalId."""
+    platforms: list[Path] = sorted((ROOT / "fabric").rglob(".platform"))
+    assert platforms
+    for path in platforms:
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        logical_id: str = str(metadata["config"]["logicalId"])
+        assert logical_id and set(logical_id) != {"0"}, path
+
+
+def test_notebooks_do_not_embed_real_workspace_or_lakehouse_uuids() -> None:
+    """Notebook metadata uses zero placeholders that parameter.yml rewrites."""
+    for path in NOTEBOOKS:
+        text: str = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if any(
+                key in line
+                for key in (
+                    '"default_lakehouse":',
+                    '"default_lakehouse_workspace_id":',
+                    '"environmentId":',
+                    '"workspaceId":',
+                )
+            ):
+                assert '"00000000-0000-0000-0000-000000000000"' in line, (path, line)
+
+
+def test_dataplatform_validation_completeness_and_coverage_gates() -> None:
+    """Ingest/silver/gold fail loudly on missing coverage; rebuild includes replay months."""
+    bronze: str = (
+        ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    silver_build: str = (
+        ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    validate_silver: str = (
+        ROOT / "fabric/dataplatform/ops/Validate_Silver.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    gold_build: str = (
+        ROOT / "fabric/dataplatform/gold/Build_Gold.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    validate_gold: str = (
+        ROOT / "fabric/dataplatform/ops/Validate_Gold.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert "manifest coverage is incomplete" in bronze
+    assert "validate_reset_table" in bronze
+    assert "validate_table_name" in silver_build
+    assert "missing bronze rows for" in silver_build
+    assert "expected_coverage_ok" in validate_silver
+    assert "left_anti" in validate_silver
+    assert "silver coverage is incomplete for gold" in gold_build
+    assert "effective_end_month" in gold_build
+    assert "expected_origins" in validate_gold
+    assert "missing_origins" in validate_gold
+    assert "expected_coverage" in validate_gold
+
+
+def test_dataplatform_parameterization_covers_validate_replay() -> None:
+    """Validate_Replay is in the workspace-name parameterization and uses the source variable."""
+    conf: dict[str, Any] = tomllib.loads(
+        (ROOT / "conf" / "dataplatform.toml").read_text(encoding="utf-8")
+    )
+    items: list[str] = conf["parameterization"]["workspace_name_items"]
+    assert "Validate_Replay" in items
+    validate_replay: str = (
+        ROOT / "fabric/dataplatform/ops/Validate_Replay.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert 'SOURCE_WORKSPACE: str = "ws_dataplatform_dev"' in validate_replay
+    assert (
+        'PROD_GOLD: str = f"{SOURCE_WORKSPACE}.lh_gold.dbo.gold_demand_hourly"' in validate_replay
+    )
+    replay_source: str = (
+        ROOT / "fabric/dataplatform/ops/Replay_Month.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert "LEASE_MINUTES: int = 15" in replay_source
