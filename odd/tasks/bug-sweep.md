@@ -65,3 +65,5 @@ Objective: implement every open GitHub issue labeled `bug` (#95–#155) on one f
 
 - L1 (verbatim user request): `implementá todos los issues de bug`
 - L2: Baseline `uv run pytest -q` → `370 passed`. All 46 open `bug` issues exported locally and mapped to S1–S46.
+- L3: Work unit T1/T3 (ops, CI, scripts, destroy guards) committed as `8a7d233`; dashboard/review/serving work (S13–S20, plus S33/S35/S39-style observability) committed as `fbec700`; forecast library/training/serving/interval/environment (S21–S35) committed as `9097c32`; dataplatform/replay/gold/validation (S36–S46 plus S2/S43) committed as `916ed7e`.
+- L4: Final verification: `uv run pytest -q` → `456 passed`; `uv run ruff check .` clean; `uv run ruff format --check .` clean; `uv run mypy scripts src tests` clean; every `fabric/**/notebook-content.py` parses with `ast.parse`.
