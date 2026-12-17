@@ -468,6 +468,57 @@ def check_dst(grid_start: datetime, grid_end: datetime) -> dict[str, Any]:
     }
 
 
+def origin_bounds(
+    grid_start: datetime,
+    grid_end: datetime,
+    horizon_hours: int,
+    d_max_hours: int,
+) -> tuple[datetime, datetime]:
+    """Return the configured first and last forecast origins for a grid.
+
+    Args:
+        grid_start: First local hour of the grid.
+        grid_end: Last local hour of the grid.
+        horizon_hours: Forecast horizon length.
+        d_max_hours: Counting bound ``D_max`` in hours.
+
+    Returns:
+        The first and last origin as naive local midnights.
+    """
+    warmup_hours: int = horizon_hours + d_max_hours + 1
+    candidate: datetime = grid_start + timedelta(hours=warmup_hours)
+    first: datetime = candidate.replace(hour=0, minute=0, second=0, microsecond=0)
+    if first < candidate:
+        first += timedelta(days=1)
+    latest: datetime = grid_end - timedelta(hours=horizon_hours - 1)
+    last: datetime = latest.replace(hour=0, minute=0, second=0, microsecond=0)
+    if first > last:
+        raise ValueError("demand grid is too short for one forecast origin")
+    return first, last
+
+
+def expected_months(start: str, end: str) -> list[str]:
+    """Return every inclusive ``YYYY-MM`` month between the bounds.
+
+    Args:
+        start: First month.
+        end: Last month.
+
+    Returns:
+        The ordered month list.
+    """
+    start_year, start_number = parse_month(start)
+    end_year, end_number = parse_month(end)
+    months: list[str] = []
+    year, month = start_year, start_number
+    while (year, month) <= (end_year, end_number):
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
 def check_features(
     services: list[str],
     horizon_hours: int,
@@ -493,7 +544,18 @@ def check_features(
     )
     origin_count: int = features.select("origin").distinct().count()
     rows: int = features.count()
-    expected_rows: int = origin_count * len(services) * horizon_hours
+    expected_first, expected_last = origin_bounds(
+        grid_start, grid_end, horizon_hours, d_max_hours
+    )
+    expected_origins: int = int((expected_last - expected_first).total_seconds() // 86400) + 1
+    expected_rows: int = expected_origins * len(services) * horizon_hours
+    present_origins: set[datetime] = {
+        row["origin"] for row in features.select("origin").distinct().collect()
+    }
+    expected_origin_set: set[datetime] = {
+        expected_first + timedelta(days=day) for day in range(expected_origins)
+    }
+    missing_origins: int = len(expected_origin_set - present_origins)
     hour_bounds: Any = features.agg(F.min("h").alias("lo"), F.max("h").alias("hi")).first()
     hour_ok: bool = int(hour_bounds["lo"]) == 0 and int(hour_bounds["hi"]) == horizon_hours - 1
     target_shift_bad: int = features.where(
@@ -580,6 +642,7 @@ def check_features(
     return {
         "ok": (
             rows == expected_rows
+            and missing_origins == 0
             and hour_ok
             and target_shift_bad == 0
             and finalize_bad == 0
@@ -595,6 +658,8 @@ def check_features(
         "rows": rows,
         "expected_rows": expected_rows,
         "origins": origin_count,
+        "expected_origins": expected_origins,
+        "missing_origins": missing_origins,
         "hour_bounds_ok": hour_ok,
         "target_shift_bad": target_shift_bad,
         "finalize_bad": finalize_bad,
@@ -713,7 +778,15 @@ start_month: str = str(config.get("start_month", "2019-02"))
 end_month: str = str(config.get("end_month", "2026-07"))
 grid_start: datetime
 grid_end: datetime
-grid_start, grid_end = month_bounds(start_month, end_month)
+silver_latest_value: Any = (
+    spark.table(SILVER_TABLE).agg(F.max("year_month").alias("latest")).first()["latest"]
+)
+effective_end_month: str = (
+    str(silver_latest_value)
+    if silver_latest_value and str(silver_latest_value) > end_month
+    else end_month
+)
+grid_start, grid_end = month_bounds(start_month, effective_end_month)
 sample_month: str = end_month
 
 result: dict[str, Any] = {}
@@ -739,12 +812,41 @@ try:
     features: dict[str, Any] = check_features(
         services, horizon_hours, d_max_hours, grid_start, grid_end
     )
+    expected_coverage_months: list[str] = expected_months(start_month, end_month)
+    silver_months: set[str] = {
+        str(row["year_month"])
+        for row in spark.table(SILVER_TABLE)
+        .where(F.col("service").isin(services))
+        .select("year_month")
+        .distinct()
+        .collect()
+    }
+    gold_months: set[str] = {
+        str(row["year_month"])
+        for row in spark.table("gold_demand_hourly")
+        .select("year_month")
+        .distinct()
+        .collect()
+    }
+    coverage_missing_silver: list[str] = [
+        month for month in expected_coverage_months if month not in silver_months
+    ]
+    coverage_missing_gold: list[str] = [
+        month for month in expected_coverage_months if month not in gold_months
+    ]
+    coverage: dict[str, Any] = {
+        "ok": not coverage_missing_silver and not coverage_missing_gold,
+        "expected_months": expected_coverage_months,
+        "missing_silver": coverage_missing_silver,
+        "missing_gold": coverage_missing_gold,
+    }
     checks: dict[str, bool] = {
         "dimensions": all(item["ok"] for item in dimensions.values()),
         "hourly": bool(hourly["ok"]),
         "daily": bool(daily["ok"]),
         "dst": bool(dst["ok"]),
         "features": bool(features["ok"]),
+        "expected_coverage": bool(coverage["ok"]),
     }
     status: str = "passed" if all(checks.values()) else "failed"
     result: dict[str, Any] = {
@@ -763,6 +865,7 @@ try:
         "daily": daily,
         "dst": dst,
         "features": features,
+        "coverage": coverage,
     }
     write_result(result)
     print(json.dumps(result, indent=2, default=str))

@@ -8,9 +8,9 @@
 # META   },
 # META   "dependencies": {
 # META     "lakehouse": {
-# META       "default_lakehouse": "452c2ef3-61a6-45dd-971c-299f2d09e09e",
+# META       "default_lakehouse": "00000000-0000-0000-0000-000000000000",
 # META       "default_lakehouse_name": "lh_bronze",
-# META       "default_lakehouse_workspace_id": "a0d89c17-b828-455b-9ecc-efd5a056129a"
+# META       "default_lakehouse_workspace_id": "00000000-0000-0000-0000-000000000000"
 # META     }
 # META   }
 # META }
@@ -20,6 +20,7 @@
 # Generalised bronze ingester: manifest + config driven, resumable.
 import json
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +36,60 @@ LANDING_DIR: str = "/lakehouse/default/Files/_landing"
 RESULT_DIR: str = "/lakehouse/default/Files/_ingest_log"
 LOG_TABLE: str = "bronze_ingest_log"
 
+RESET_TABLE_PATTERN: re.Pattern[str] = re.compile(
+    r"^(?:bronze_(?:yellow|green|fhv|fhvhv)(?:_\d{4}_\d{2})?|bronze_ingest_log)$"
+)
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def validate_reset_table(value: str) -> str:
+    """Validate a table name allowed in ``reset_tables``.
+
+    Args:
+        value: Candidate table name.
+
+    Returns:
+        The unchanged table name.
+
+    Raises:
+        ValueError: If the name is not an allowed reset target.
+    """
+    text: str = str(value).strip()
+    if not RESET_TABLE_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid reset table: {value!r}")
+    return text
+
+
+def expected_months(start: str, end: str) -> list[str]:
+    """Return every inclusive ``YYYY-MM`` month between the bounds.
+
+    Args:
+        start: First month.
+        end: Last month.
+
+    Returns:
+        The ordered month list.
+
+    Raises:
+        ValueError: If a month is malformed or the range is reversed.
+    """
+    for value in (start, end):
+        if not YEAR_MONTH_PATTERN.fullmatch(value):
+            raise ValueError(f"invalid month: {value!r}")
+    first_year, first_month = (int(part) for part in start.split("-"))
+    last_year, last_month = (int(part) for part in end.split("-"))
+    if (first_year, first_month) > (last_year, last_month):
+        raise ValueError(f"start month {start!r} is after {end!r}")
+    months: list[str] = []
+    year, month = first_year, first_month
+    while (year, month) <= (last_year, last_month):
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
 os.makedirs(LANDING_DIR, exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
 
@@ -42,21 +97,55 @@ with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, object] = json.load(config_handle)
 
 services: list[str] = [str(s).strip() for s in config.get("services", []) if str(s).strip()]
-start_month: str = str(config.get("start_month", ""))
-end_month: str = str(config.get("end_month", ""))
+if not services:
+    services = ["yellow", "green", "fhv", "fhvhv"]
+known_services: set[str] = {"yellow", "green", "fhv", "fhvhv"}
+unknown_services: list[str] = [name for name in services if name not in known_services]
+if unknown_services:
+    raise ValueError(f"unknown services: {unknown_services}")
 keep_landing: bool = bool(config.get("keep_landing", False))
-reset_tables: list[str] = [str(name) for name in config.get("reset_tables", [])]
+reset_tables: list[str] = [
+    validate_reset_table(str(name)) for name in config.get("reset_tables", [])
+]
 for table_name in reset_tables:
     spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 manifest: pd.DataFrame = pd.read_csv(MANIFEST_PATH, dtype=str).fillna("")
+required_manifest_columns: set[str] = {"service", "year_month", "status"}
+missing_columns: set[str] = required_manifest_columns - set(manifest.columns)
+if missing_columns:
+    raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
+manifest_start: str = str(config.get("start_month", "") or manifest["year_month"].min())
+manifest_end: str = str(config.get("end_month", "") or manifest["year_month"].max())
+expected_pairs: set[tuple[str, str]] = {
+    (service, month)
+    for service in services
+    for month in expected_months(manifest_start, manifest_end)
+}
+manifest_pairs: dict[tuple[str, str], str] = {
+    (str(row.service), str(row.year_month)): str(row.status)
+    for row in manifest.itertuples(index=False)
+    if str(row.service) in services
+}
+missing_pairs: list[tuple[str, str]] = sorted(
+    pair for pair in expected_pairs if pair not in manifest_pairs
+)
+not_present: list[tuple[str, str, str]] = sorted(
+    (service, month, status)
+    for (service, month), status in manifest_pairs.items()
+    if (service, month) in expected_pairs and status != "present"
+)
+if missing_pairs or not_present:
+    raise RuntimeError(
+        "manifest coverage is incomplete: "
+        f"missing={missing_pairs[:10]} not_present={not_present[:10]}"
+    )
 manifest = manifest[manifest["status"] == "present"]
 if services:
     manifest = manifest[manifest["service"].isin(services)]
-if start_month:
-    manifest = manifest[manifest["year_month"] >= start_month]
-if end_month:
-    manifest = manifest[manifest["year_month"] <= end_month]
+manifest = manifest[
+    (manifest["year_month"] >= manifest_start) & (manifest["year_month"] <= manifest_end)
+]
 manifest = manifest.sort_values(["service", "year_month"]).reset_index(drop=True)
 
 spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")

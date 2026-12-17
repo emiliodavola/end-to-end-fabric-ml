@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import yaml
 from azure.identity import DefaultAzureCredential
 from fabric_cicd import FabricWorkspace, publish_all_items
 
@@ -253,6 +254,47 @@ def parse_types(value: str) -> list[str]:
     return types
 
 
+def validate_parameter_file(path: Path, environment: str) -> None:
+    """Validate that every ``parameter.yml`` rule defines the environment key.
+
+    ``fabric-cicd`` silently skips replacement when the requested environment
+    key is absent, which can publish notebooks with stale ids. This check fails
+    before publishing when any rule lacks the key.
+
+    Args:
+        path: Generated ``parameter.yml`` path.
+        environment: Requested parameterization key (for example ``DEV``).
+
+    Raises:
+        SystemExit: If the key is empty, the YAML is malformed, or any rule is
+            missing the requested environment key.
+    """
+    key: str = environment.strip()
+    if not key:
+        raise SystemExit("--environment must not be empty")
+    try:
+        parsed: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise SystemExit(f"cannot read {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"{path} must be a YAML mapping")
+    rules: Any = parsed.get("find_replace")
+    if not isinstance(rules, list):
+        raise SystemExit(f"{path} must define a `find_replace` list")
+    for index, rule in enumerate(rules, start=1):
+        if not isinstance(rule, dict):
+            raise SystemExit(f"{path} rule {index} must be a mapping")
+        replacements: Any = rule.get("replace_value")
+        if not isinstance(replacements, dict):
+            raise SystemExit(f"{path} rule {index} has no `replace_value` mapping")
+        if key not in replacements:
+            defined: list[str] = sorted(str(name) for name in replacements)
+            raise SystemExit(
+                f"{path} rule {index} does not define environment key {key!r} "
+                f"(defined: {defined}); rerun scripts/bootstrap.py or use a valid --environment"
+            )
+
+
 def workspace_options(
     config: dict[str, Any],
     environment: str,
@@ -271,7 +313,9 @@ def workspace_options(
         Keyword arguments for ``FabricWorkspace``, without the credential.
 
     Raises:
-        SystemExit: If the workspace name is missing or the profile root is absent.
+        SystemExit: If the workspace name is missing, the profile root or
+            parameter file is absent, or the environment key is not defined on
+            every parameter rule.
     """
     root: Path = FABRIC_DIR if fabric_dir is None else fabric_dir
     workspace_name: str = str(config.get("workspace", "")).strip()
@@ -279,8 +323,10 @@ def workspace_options(
         raise SystemExit("the profile TOML has no `workspace`")
     if not root.is_dir():
         raise SystemExit(f"missing item directory: {root}")
-    if not (root / "parameter.yml").is_file():
-        raise SystemExit(f"missing {root / 'parameter.yml'}; run scripts/bootstrap.py first")
+    parameter_path: Path = root / "parameter.yml"
+    if not parameter_path.is_file():
+        raise SystemExit(f"missing {parameter_path}; run scripts/bootstrap.py first")
+    validate_parameter_file(parameter_path, environment)
     return {
         "workspace_name": workspace_name,
         "environment": environment,
@@ -329,8 +375,16 @@ def main(argv: list[str] | None = None) -> int:
     profile: str = str(args.profile)
     fabric_dir: Path = profile_root(profile)
     config: dict[str, Any] = load_config(profile)
-    if str(args.workspace).strip():
-        config["workspace"] = str(args.workspace).strip()
+    configured_workspace: str = str(config.get("workspace", "")).strip()
+    workspace_override: str = str(args.workspace).strip()
+    if workspace_override and workspace_override != configured_workspace:
+        raise SystemExit(
+            f"--workspace {workspace_override!r} conflicts with the {profile} profile "
+            f"({configured_workspace!r}) that generated {fabric_dir / 'parameter.yml'}; "
+            "rerun scripts/bootstrap.py for the target workspace or deploy with its profile"
+        )
+    if workspace_override:
+        config["workspace"] = workspace_override
 
     item_types: list[str] = parse_types(str(args.types))
     options: dict[str, Any] = workspace_options(

@@ -1,7 +1,7 @@
-# Hourly 168-hour forecast — ODD feature
+# Hourly 672-hour forecast — ODD feature
 
-> **Revised 2026-12-08 (D40):** the product horizon is now 672 h (4 weeks). The 168-hour spec
-> below is the original contract; the 672 h retrain ran on 2026-12-15 (see L8).
+> **Revised 2026-12-08 (D40):** the product horizon is now 672 h (4 weeks). The original
+> 168-hour contract was superseded and the 672 h retrain ran on 2026-12-15 (see L8).
 
 Objective: deliver #27 and its open children #29, #30, #31, #32 on top of the #28 contract.
 Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test runner:
@@ -23,8 +23,9 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 - **S5 (#30)** — Modules under `src/fabric_forecast/`: `config`, `horizon`, `series`, `tune`,
   `select`, `reconcile`, `schema`, `job`, `watermark`, `train`.
 - **S6 (#30)** — Horizon alignment: `H` = issuance hour; `f = H - (D_max + 1) = H - 3h`;
-  `raw_steps = D_max + 1 + 168 = 171`; `raw = model.predict(171)`; keep the last 168 rows per
-  series, which are `H+1 ... H+168`; `h = 0..167`; `target_hour_utc = H + 1h + h`.
+  `raw_steps = D_max + 1 + 672 = 675`; the load check is `model.predict(config.raw_steps)`; keep
+  the last 672 rows per series, which are `H+1 ... H+672`; `h = 0..671`;
+  `target_hour_utc = H + 1h + h`.
 - **S7 (#30)** — Model grid is a complete UTC hourly grid (gap-free, DST-safe); calendar features
   derive from New York local time; the fall-back repeated 01:00 is assigned to the first occurrence
   and flagged.
@@ -36,9 +37,9 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 - **S9 (#30)** — Intervals are **conformal** at 85/90, base and reconciled
   (`method="conformal_distribution"` for `mlforecast`, `intervals_method="conformal"` for
   `hierarchicalforecast`), with a reserved held-out calibration window; Bootstrap is out of scope.
-- **S10 (#30)** — Temporal levels: hour 0..167, day 0..6, week 0; day = 7 consecutive 24h blocks
-  from the origin (not calendar days); week = 168h; points coherent (`total = sum channels`,
-  `day = sum 24h`, `week = 168h`); intervals per-node.
+- **S10 (#30)** — Temporal levels: hour 0..671, day 0..27, week 0..3; day = 28 consecutive 24h
+  blocks from the origin (not calendar days); week = 168h (4 blocks); points coherent
+  (`total = sum channels`, `day = sum 24h`, `week = sum 168h`); intervals per-node.
 - **S11 (#30)** — Selection on `val` (2026-06..07), final refit on `train + val`, August
   (2026-08) evaluated once as a walk-forward with `update` and **no refit**; August never used for
   selection or refit.

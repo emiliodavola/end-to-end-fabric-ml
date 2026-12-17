@@ -178,10 +178,11 @@ def load_baseline(version: str) -> pd.DataFrame:
 
 
 def write_monitoring(table: pd.DataFrame) -> None:
-    """Upsert the monitoring windows by series, level and window start.
+    """Append newly evaluated monitoring windows without rewriting history.
 
-    An empty run still creates ``gold_monitoring`` with the documented schema so
-    the table exists before the first window can be computed.
+    Existing rows keep their original alert/decision state; only windows not
+    yet present are inserted. An empty run still creates ``gold_monitoring``
+    with the documented schema so the table exists before the first window.
 
     Args:
         table: Rows from :func:`build_monitoring_table`.
@@ -203,7 +204,6 @@ def write_monitoring(table: pd.DataFrame) -> None:
         "ON target.series = source.series "
         "AND target.level = source.level "
         "AND target.window_start = source.window_start "
-        "WHEN MATCHED THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
 
@@ -273,6 +273,12 @@ def main() -> dict[str, Any]:
         write_summary(empty)
         return empty
     decision: dict[str, object] = retrain_decision(evaluated)
+    latest_evaluated: pd.DataFrame = (
+        evaluated.assign(_order=pd.to_datetime(evaluated["window_start"]))
+        .sort_values(["series", "_order"])
+        .groupby("series", sort=False)
+        .tail(1)
+    )
     summary = {
         "status": "ok" if not baseline.empty else "baseline-missing",
         "serving_version": version,
@@ -281,8 +287,10 @@ def main() -> dict[str, Any]:
         "windows": len(evaluated),
         "windows_written": len(table),
         "monitoring_table": table_exists,
-        "alerts": int(evaluated["alert"].sum()) if not evaluated.empty else 0,
-        "dq_alerts": int(evaluated["dq_alert"].sum()) if not evaluated.empty else 0,
+        "alerts": int(latest_evaluated["alert"].sum()) if not latest_evaluated.empty else 0,
+        "dq_alerts": (
+            int(latest_evaluated["dq_alert"].sum()) if not latest_evaluated.empty else 0
+        ),
         "retrain_requested": bool(decision["requested"]),
         "retrain_context": decision,
         "latest_window": (

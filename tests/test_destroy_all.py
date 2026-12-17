@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -220,20 +222,114 @@ def test_execute_order_and_idempotent_absent(
     assert absent_report["render"]["blueprint_removed"] is False
 
 
+class _FakeResponse:
+    """Minimal urlopen context manager for retry tests."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._raw: bytes = json.dumps(payload).encode("utf-8")
+        self.status: int = 200
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._raw
+
+
 def test_render_failure_stops_before_fabric(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Render API failure prevents any Fabric mutation."""
+    """A Render API failure stops, records the error and preserves the partial report."""
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     events: list[str] = []
     client: FakeRenderClient = _fake_client(events=events, fail_delete=True)
     plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(target="all", render_client=client)
     events.clear()
-    with pytest.raises(destroy_all.RenderApiError):
-        destroy_all.execute(plan, render_client=client, runner=_runner(events))
+    report: dict[str, Any] = destroy_all.execute(plan, render_client=client, runner=_runner(events))
+    assert report["failed_step"] == "render"
+    assert "Render delete failed" in report["error"]
+    assert report["fabric"] == []
     assert not any(event.startswith("fabric:") for event in events)
     assert f"render:disconnect:{BLUEPRINT_ID}" in events
     assert f"render:delete:{SERVICE_ID}" in events
+
+
+def test_fabric_failure_prints_partial_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Fabric step failure stops later steps and still prints the partial report."""
+    monkeypatch.setattr(destroy, "ROOT", tmp_path)
+    events: list[str] = []
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        events.append(f"fabric:{' '.join(cmd[1:])}")
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        if "ws_analytics_dev" in " ".join(cmd):
+            raise destroy_all.fabric_cli.FabricError("fabric rm failed")
+        return _proc({"status": "Success", "result": {}})
+
+    plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(target="fabric")
+    report: dict[str, Any] = destroy_all.execute(plan, runner=run)
+    assert report["failed_step"] == "fabric:analytics"
+    assert report["error"] == "fabric rm failed"
+    assert report["fabric"][-1]["status"] == "failed"
+    assert not any("ws_dataplatform_dev" in event for event in events)
+
+
+def test_render_listing_fails_closed_at_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full page of 100 Render objects is refused instead of silently truncated."""
+    client: destroy_all.RenderClient = destroy_all.RenderClient("token")
+    rows: list[dict[str, Any]] = [{"id": f"srv-{index}", "name": "x"} for index in range(100)]
+    monkeypatch.setattr(client, "_request", lambda method, path: (200, rows))
+    with pytest.raises(destroy_all.RenderApiError):
+        client.list_services()
+    monkeypatch.setattr(client, "_request", lambda method, path: (200, rows[:50]))
+    assert len(client.list_services()) == 50
+
+
+def test_render_get_retries_429_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Idempotent GETs retry transient HTTP 429 and timeout errors."""
+    attempts: list[int] = []
+    responses: list[object] = [
+        destroy_all.urllib.error.HTTPError(
+            "https://api.render.com/v1/services", 429, "slow down", Message(), io.BytesIO(b"")
+        ),
+        TimeoutError("timed out"),
+        _FakeResponse({"services": []}),
+    ]
+
+    def fake_urlopen(request: object, timeout: float = 0.0) -> object:
+        attempts.append(1)
+        item: object = responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(destroy_all.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(destroy_all.time, "sleep", sleeps.append)
+    client: destroy_all.RenderClient = destroy_all.RenderClient("token", retries=3, backoff=0.1)
+    status_code, payload = client._request("GET", "/services")
+    assert status_code == 200 and payload == {"services": []}
+    assert len(attempts) == 3 and len(sleeps) == 2
+    assert all(value <= destroy_all.BACKOFF_MAX_SECONDS for value in sleeps)
+
+
+def test_render_request_reports_exhausted_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persistent timeouts become a clear RenderApiError after the bounded retries."""
+
+    def fake_urlopen(request: object, timeout: float = 0.0) -> object:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(destroy_all.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(destroy_all.time, "sleep", lambda _: None)
+    client: destroy_all.RenderClient = destroy_all.RenderClient("token", retries=2, backoff=0.1)
+    with pytest.raises(destroy_all.RenderApiError):
+        client._request("GET", "/services")
 
 
 def test_clean_params_removes_generated_files(

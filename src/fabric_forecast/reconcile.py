@@ -102,31 +102,35 @@ def build_reconciler(method: str) -> Any:
 
 def reconcile_cross_sectional(
     forecasts: pd.DataFrame,
-    calibration: pd.DataFrame,
+    calibration: pd.DataFrame | None,
     *,
     method: str = "bottom_up",
     levels: Sequence[int] = (85, 90),
-    num_samples: int = 1000,
+    with_intervals: bool = True,
     id_col: str = "unique_id",
     time_col: str = "ds",
     point_col: str = "y_hat",
-) -> tuple[pd.DataFrame, Any, list[str]]:
-    """Reconcile the cross-sectional hierarchy with conformal intervals.
+) -> tuple[pd.DataFrame, Any | None, list[str]]:
+    """Reconcile the cross-sectional hierarchy, optionally without conformal intervals.
+
+    When ``with_intervals`` is false the hierarchy is reconciled for points
+    only: no calibration frame is required and ``HierarchicalReconciliation``
+    is called with ``level=None`` so no conformal sampler is constructed.
 
     Args:
         forecasts: Channel point forecasts (``unique_id``, ``ds``, ``y_hat``).
         calibration: Held-out rows with ``y`` (actual) and ``y_hat`` (fitted),
-            for the same channels; the total is added internally.
+            for the same channels; required when ``with_intervals`` is true.
         method: ``bottom_up`` or ``mint_ols``.
         levels: Confidence levels.
-        num_samples: Conformal samples used for the temporal aggregation.
+        with_intervals: Whether to fit conformal intervals and the sampler.
         id_col: Series identifier column.
         time_col: Timestamp column.
         point_col: Point forecast column.
 
     Returns:
-        The reconciled hourly frame, the fitted conformal sampler and the
-        series order used by the sampler.
+        The reconciled hourly frame, the fitted conformal sampler (``None``
+        for point-only reconciliation) and the series order.
 
     Raises:
         ValueError: If the inputs are missing columns or a series is short.
@@ -134,39 +138,52 @@ def reconcile_cross_sectional(
     from hierarchicalforecast.core import HierarchicalReconciliation
 
     required_forecasts: set[str] = {id_col, time_col, point_col}
-    required_calibration: set[str] = {id_col, time_col, point_col, "y"}
     if not required_forecasts <= set(forecasts.columns):
         raise ValueError(f"forecasts need columns: {sorted(required_forecasts)}")
-    if not required_calibration <= set(calibration.columns):
-        raise ValueError(f"calibration needs columns: {sorted(required_calibration)}")
     _validate_bottom_rows(forecasts, id_col=id_col, time_col=time_col)
-    _validate_bottom_rows(calibration, id_col=id_col, time_col=time_col)
-
     forecast_cs: pd.DataFrame = cross_sectional_frame(
         forecasts[[id_col, time_col, point_col]],
         id_col=id_col,
         time_col=time_col,
         value_cols=(point_col,),
     )
-    calibration_cs: pd.DataFrame = cross_sectional_frame(
-        calibration[[id_col, time_col, "y", point_col]],
-        id_col=id_col,
-        time_col=time_col,
-        value_cols=("y", point_col),
-    )
+    calibration_cs: pd.DataFrame | None = None
+    if with_intervals:
+        if calibration is None:
+            raise ValueError("conformal reconciliation needs calibration rows")
+        required_calibration: set[str] = {id_col, time_col, point_col, "y"}
+        if not required_calibration <= set(calibration.columns):
+            raise ValueError(f"calibration needs columns: {sorted(required_calibration)}")
+        _validate_bottom_rows(calibration, id_col=id_col, time_col=time_col)
+        calibration_cs = cross_sectional_frame(
+            calibration[[id_col, time_col, "y", point_col]],
+            id_col=id_col,
+            time_col=time_col,
+            value_cols=("y", point_col),
+        )
     matrix, tags = summing_matrix()
     hierarchy = HierarchicalReconciliation(reconcilers=[build_reconciler(method)])
-    reconciled: pd.DataFrame = hierarchy.reconcile(
-        Y_hat_df=forecast_cs,
-        Y_df=calibration_cs,
-        S_df=matrix,
-        tags=tags,
-        level=list(levels),
-        intervals_method="conformal",
-    )
-    sampler: Any = hierarchy.reconcilers[0].sampler
-    if sampler is None:
-        raise ValueError("the conformal sampler was not fitted")
+    if with_intervals:
+        reconciled: pd.DataFrame = hierarchy.reconcile(
+            Y_hat_df=forecast_cs,
+            Y_df=calibration_cs,
+            S_df=matrix,
+            tags=tags,
+            level=list(levels),
+            intervals_method="conformal",
+        )
+        sampler: Any | None = hierarchy.reconcilers[0].sampler
+        if sampler is None:
+            raise ValueError("the conformal sampler was not fitted")
+    else:
+        reconciled = hierarchy.reconcile(
+            Y_hat_df=forecast_cs,
+            Y_df=None,
+            S_df=matrix,
+            tags=tags,
+            level=None,
+        )
+        sampler = None
     series_order: list[str] = list(reconciled[id_col].drop_duplicates())
     return reconciled, sampler, series_order
 
@@ -325,7 +342,7 @@ def bootstrap_interval_paths(
 
 def reconcile_cross_temporal(
     forecasts: pd.DataFrame,
-    calibration: pd.DataFrame,
+    calibration: pd.DataFrame | None,
     *,
     method: str = "bottom_up",
     levels: Sequence[int] = (85, 90),
@@ -340,16 +357,21 @@ def reconcile_cross_temporal(
     time_col: str = "ds",
     point_col: str = "y_hat",
 ) -> pd.DataFrame:
-    """Produce the coherent hour/day/week product with conformal intervals.
+    """Produce the coherent hour/day/week product with intervals.
+
+    The ``origin_bootstrap_v1`` method reconciles points without building or
+    fitting the conformal sampler and does not require a calibration frame;
+    its bounds come directly from the committed residual bootstrap.
 
     Args:
         forecasts: Channel point forecasts for the product window.
-        calibration: Held-out rows with ``y`` and ``y_hat``.
+        calibration: Held-out rows with ``y`` and ``y_hat``; required only for
+            the legacy conformal method.
         method: ``bottom_up`` or ``mint_ols``.
         levels: Confidence levels.
         num_samples: Conformal samples for temporal interval aggregation.
         product_horizon: Hourly product length (a multiple of 168).
-        interval_method: ``legacy`` (current) or ``origin_bootstrap_v1``.
+        interval_method: ``legacy`` (conformal) or ``origin_bootstrap_v1``.
         interval_residuals: Long residuals for the origin bootstrap.
         interval_samples: Origin paths drawn for the bootstrap.
         interval_seed: RNG seed for the bootstrap.
@@ -362,44 +384,63 @@ def reconcile_cross_temporal(
         A long frame with ``series``, ``level`` (hour/day/week), ``h``,
         ``y_hat``, ``base_y_hat``, ``lo_85``, ``hi_85``, ``lo_90``, ``hi_90``,
         ``variant`` and ``reconciliation``.
+
+    Raises:
+        ValueError: If the interval method is unknown, a bootstrap run lacks
+            residuals, or the inputs are invalid.
     """
+    if interval_method not in ("legacy", "origin_bootstrap_v1"):
+        raise ValueError(f"unknown interval method: {interval_method}")
+    bootstrap: bool = interval_method == "origin_bootstrap_v1"
+    if bootstrap and interval_residuals is None:
+        raise ValueError("origin_bootstrap_v1 needs interval_residuals")
     reconciled, sampler, series_order = reconcile_cross_sectional(
         forecasts,
         calibration,
         method=method,
         levels=levels,
-        num_samples=num_samples,
+        with_intervals=not bootstrap,
         id_col=id_col,
         time_col=time_col,
         point_col=point_col,
     )
+    active_levels: tuple[int, ...] = () if bootstrap else tuple(levels)
     hourly: pd.DataFrame = _reconciled_hourly(
         reconciled,
         method=method,
-        levels=levels,
+        levels=active_levels,
         id_col=id_col,
         time_col=time_col,
         point_col=point_col,
     )
     if len(hourly) != len(series_order) * product_horizon:
         raise ValueError("the reconciled hourly product has the wrong row count")
-    order: list[int] = _sampler_order(
-        sampler,
-        hourly,
-        series_order,
-        id_col=id_col,
-        time_col=time_col,
-    )
-    samples: np.ndarray = np.asarray(sampler.get_samples(num_samples=num_samples))[order]
-    residuals: np.ndarray = _calibration_residuals(
-        calibration,
-        series_order,
-        id_col=id_col,
-        time_col=time_col,
-    )
+    samples: np.ndarray | None = None
+    residuals: np.ndarray | None = None
+    if not bootstrap:
+        if sampler is None or calibration is None:
+            raise ValueError("the legacy interval method needs the conformal sampler")
+        order: list[int] = _sampler_order(
+            sampler,
+            hourly,
+            series_order,
+            id_col=id_col,
+            time_col=time_col,
+        )
+        samples = np.asarray(sampler.get_samples(num_samples=num_samples))[order]
+        residuals = _calibration_residuals(
+            calibration,
+            series_order,
+            id_col=id_col,
+            time_col=time_col,
+        )
     frames: list[pd.DataFrame] = [hourly]
     for level_name, block_hours in (("day", DAY_HOURS), ("week", WEEK_HOURS)):
-        quantiles = _calibration_quantiles(residuals, block_hours, levels)
+        quantiles = (
+            _calibration_quantiles(residuals, block_hours, active_levels)
+            if residuals is not None
+            else None
+        )
         frames.append(
             _temporal_level(
                 hourly,
@@ -407,7 +448,7 @@ def reconcile_cross_temporal(
                 series_order,
                 level_name=level_name,
                 block_hours=block_hours,
-                levels=levels,
+                levels=active_levels,
                 quantiles=quantiles,
                 id_col=id_col,
                 time_col=time_col,
@@ -417,11 +458,8 @@ def reconcile_cross_temporal(
     product = product.rename(columns={id_col: "series"})
     product["variant"] = "reconciled"
     product["reconciliation"] = method
-    if interval_method not in ("legacy", "origin_bootstrap_v1"):
-        raise ValueError(f"unknown interval method: {interval_method}")
-    if interval_method == "origin_bootstrap_v1":
-        if interval_residuals is None:
-            raise ValueError("origin_bootstrap_v1 needs interval_residuals")
+    if bootstrap:
+        assert interval_residuals is not None
         bounds: pd.DataFrame = bootstrap_interval_paths(
             hourly.loc[:, [id_col, time_col, "y_hat"]].rename(columns={id_col: "series"}),
             interval_residuals,
@@ -436,11 +474,13 @@ def reconcile_cross_temporal(
         bound_columns: list[str] = [
             f"{prefix}_{level}" for prefix in ("lo", "hi") for level in levels
         ]
+        bounded: pd.DataFrame = bounds.loc[:, ["series", "level", "h", *bound_columns]].rename(
+            columns={column: f"{column}_bootstrap" for column in bound_columns}
+        )
         product = product.merge(
-            bounds.loc[:, ["series", "level", "h", *bound_columns]],
+            bounded,
             on=["series", "level", "h"],
             how="left",
-            suffixes=("", "_bootstrap"),
         )
         boot_columns: list[str] = [f"{column}_bootstrap" for column in bound_columns]
         if product[boot_columns].isna().any().any():
@@ -534,16 +574,7 @@ def _reconciled_hourly(
     hourly: pd.DataFrame = reconciled.rename(columns=rename).copy()
     hourly = hourly.sort_values([id_col, time_col]).reset_index(drop=True)
     hourly["_raw_y_hat"] = hourly["y_hat"]
-    hourly["y_hat"] = hourly["y_hat"].clip(lower=0)
-    hourly["base_y_hat"] = hourly["base_y_hat"].clip(lower=0)
-    for level in levels:
-        low: str = f"lo_{level}"
-        high: str = f"hi_{level}"
-        hourly[low] = hourly[[low, "y_hat"]].min(axis=1).clip(lower=0)
-        hourly[high] = hourly[[high, "y_hat"]].max(axis=1).clip(lower=0)
-    if 85 in levels and 90 in levels:
-        hourly["lo_90"] = hourly[["lo_90", "lo_85"]].min(axis=1)
-        hourly["hi_90"] = hourly[["hi_90", "hi_85"]].max(axis=1)
+    hourly = _enforce_hourly_coherence(hourly, id_col=id_col, time_col=time_col, levels=levels)
     hourly["h"] = hourly.groupby(id_col, group_keys=False).cumcount()
     hourly["level"] = "hour"
     hourly["reconciliation"] = method
@@ -561,6 +592,53 @@ def _reconciled_hourly(
             "reconciliation",
         ]
     ]
+
+
+def _enforce_hourly_coherence(
+    hourly: pd.DataFrame,
+    *,
+    id_col: str,
+    time_col: str,
+    levels: Sequence[int],
+) -> pd.DataFrame:
+    """Clip reconciled channels to non-negative and recompute the coherent total.
+
+    Clipping each node independently breaks ``total = sum(channels)``. The
+    bottom channels are clipped first, the total point and base point are
+    recomputed as their sums, and interval bounds are re-ordered around the new
+    points so ``0 <= lo_90 <= lo_85 <= y_hat <= hi_85 <= hi_90`` holds.
+
+    Args:
+        hourly: Renamed reconciled rows with ``y_hat`` and ``base_y_hat``.
+        id_col: Series identifier column.
+        time_col: Timestamp column.
+        levels: Confidence levels.
+
+    Returns:
+        A copy with coherent non-negative points and re-ordered bounds.
+    """
+    result: pd.DataFrame = hourly.copy()
+    is_total: pd.Series = result[id_col].astype(str) == TOTAL
+    for value_col in ("y_hat", "base_y_hat"):
+        result.loc[~is_total, value_col] = result.loc[~is_total, value_col].clip(lower=0.0)
+        totals: pd.Series = (
+            result.loc[~is_total]
+            .groupby(time_col)[value_col]
+            .sum()
+            .reindex(result.loc[is_total, time_col])
+            .to_numpy()
+        )
+        total_rows: pd.Index = result.index[is_total]
+        result.loc[total_rows, value_col] = totals
+    for level in levels:
+        low: str = f"lo_{level}"
+        high: str = f"hi_{level}"
+        result[low] = result[[low, "y_hat"]].min(axis=1).clip(lower=0.0)
+        result[high] = result[[high, "y_hat"]].max(axis=1).clip(lower=0.0)
+    if 85 in levels and 90 in levels:
+        result["lo_90"] = result[["lo_90", "lo_85"]].min(axis=1)
+        result["hi_90"] = result[["hi_90", "hi_85"]].max(axis=1)
+    return result
 
 
 def _sampler_order(
@@ -680,7 +758,7 @@ def _calibration_quantiles(
 
 def _temporal_level(
     hourly: pd.DataFrame,
-    samples: np.ndarray,
+    samples: np.ndarray | None,
     series_order: list[str],
     *,
     level_name: str,
@@ -714,13 +792,14 @@ def _temporal_level(
     Raises:
         ValueError: If the horizon is not a multiple of the block size.
     """
-    horizon: int = int(samples.shape[1])
+    points_frame: pd.DataFrame = hourly.pivot(index=id_col, columns=time_col, values="y_hat")
+    horizon: int = int(points_frame.shape[1])
     if horizon % block_hours != 0:
         raise ValueError("the product horizon is not a multiple of the temporal block")
+    if levels and samples is None:
+        raise ValueError("interval levels require conformal samples")
     blocks: int = horizon // block_hours
-    points: np.ndarray = (
-        hourly.pivot(index=id_col, columns=time_col, values="y_hat").loc[series_order].to_numpy()
-    )
+    points: np.ndarray = points_frame.loc[series_order].to_numpy()
     base: np.ndarray = (
         hourly.pivot(index=id_col, columns=time_col, values="base_y_hat")
         .loc[series_order]
@@ -730,28 +809,29 @@ def _temporal_level(
     point_blocks = np.maximum(0.0, point_blocks)
     base_blocks: np.ndarray = base.reshape(len(series_order), blocks, block_hours).sum(axis=2)
     base_blocks = np.maximum(0.0, base_blocks)
-    sample_blocks: np.ndarray = samples.reshape(
-        len(series_order), blocks, block_hours, samples.shape[2]
-    ).sum(axis=2)
-    offset: np.ndarray = point_blocks - sample_blocks.mean(axis=-1)
     intervals: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    for level in levels:
-        if quantiles is not None and level in quantiles:
-            width: np.ndarray = np.asarray(quantiles[level])
-            low_split: np.ndarray = point_blocks - width[:, None]
-            high_split: np.ndarray = point_blocks + width[:, None]
+    if levels and samples is not None:
+        sample_blocks: np.ndarray = samples.reshape(
+            len(series_order), blocks, block_hours, samples.shape[2]
+        ).sum(axis=2)
+        offset: np.ndarray = point_blocks - sample_blocks.mean(axis=-1)
+        for level in levels:
+            if quantiles is not None and level in quantiles:
+                width: np.ndarray = np.asarray(quantiles[level])
+                low_split: np.ndarray = point_blocks - width[:, None]
+                high_split: np.ndarray = point_blocks + width[:, None]
+                intervals[level] = (
+                    np.maximum(0.0, np.minimum(low_split, point_blocks)),
+                    np.maximum(high_split, point_blocks),
+                )
+                continue
+            alpha: float = (100 - level) / 200
+            low: np.ndarray = np.quantile(sample_blocks, alpha, axis=-1) + offset
+            high: np.ndarray = np.quantile(sample_blocks, 1 - alpha, axis=-1) + offset
             intervals[level] = (
-                np.maximum(0.0, np.minimum(low_split, point_blocks)),
-                np.maximum(high_split, point_blocks),
+                np.maximum(0.0, np.minimum(low, point_blocks)),
+                np.maximum(high, point_blocks),
             )
-            continue
-        alpha: float = (100 - level) / 200
-        low: np.ndarray = np.quantile(sample_blocks, alpha, axis=-1) + offset
-        high: np.ndarray = np.quantile(sample_blocks, 1 - alpha, axis=-1) + offset
-        intervals[level] = (
-            np.maximum(0.0, np.minimum(low, point_blocks)),
-            np.maximum(high, point_blocks),
-        )
     if 85 in intervals and 90 in intervals:
         low85, high85 = intervals[85]
         low90, high90 = intervals[90]

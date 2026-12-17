@@ -135,6 +135,51 @@ def test_workspace_options_requires_workspace() -> None:
         deploy.workspace_options({}, environment="DEV", item_types=["Notebook"])
 
 
+def test_validate_parameter_file_rejects_missing_environment_key(tmp_path: Path) -> None:
+    """A rule without the requested environment key fails before publishing."""
+    path: Path = tmp_path / "parameter.yml"
+    path.write_text(
+        "find_replace:\n  - find_value: abc\n    replace_value:\n      PROD: xyz\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        deploy.validate_parameter_file(path, "DEV")
+    deploy.validate_parameter_file(path, "PROD")
+
+
+def test_main_rejects_workspace_override_conflicting_with_parameter_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A --workspace override that differs from the profile is refused."""
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_test"})
+    published: list[object] = []
+    monkeypatch.setattr(deploy, "publish_all_items", published.append)
+    with pytest.raises(SystemExit):
+        deploy.main(["--workspace", "ws_other"])
+    assert published == []
+
+
+def test_workspace_options_validates_environment_key(tmp_path: Path) -> None:
+    """The workspace options reject a parameter file lacking the environment key."""
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text(
+        "find_replace:\n  - find_value: abc\n    replace_value:\n      PROD: xyz\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        deploy.workspace_options(
+            {"workspace": "ws_test"},
+            environment="DEV",
+            item_types=["Notebook"],
+            fabric_dir=fabric_dir,
+        )
+
+
 def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``main`` builds the workspace and publishes every in-scope item."""
     captured: dict[str, Any] = {}

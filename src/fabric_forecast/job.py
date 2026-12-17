@@ -56,6 +56,7 @@ def run_hourly_job(
     interval_seed: int = 20260801,
     min_origins: int = 60,
     issued_at: datetime | None = None,
+    created_at: datetime | None = None,
     model_uri: str = "",
     run_id: str = "local",
 ) -> HourlyJobResult:
@@ -77,7 +78,8 @@ def run_hourly_job(
         interval_samples: Origin paths drawn by the bootstrap.
         interval_seed: RNG seed for the bootstrap.
         min_origins: Minimum origins before the bootstrap marks ``backoff``.
-        issued_at: Issuance timestamp; defaults to now.
+        issued_at: Issuance timestamp on the effective clock; defaults to now.
+        created_at: Wall-clock row creation timestamp; defaults to ``issued_at``.
         model_uri: MLflow model URI for the audit columns.
         run_id: MLflow run id for the audit columns.
 
@@ -122,13 +124,14 @@ def run_hourly_job(
     )
     product = attach_target_columns(product, origin)
     stamp: datetime = issued_at or datetime.now(UTC)
+    created_stamp: datetime = created_at if created_at is not None else stamp
     product = attach_origin_columns(
         product,
         origin,
         issued_at=stamp,
         model_uri=model_uri,
         run_id=run_id,
-        created_at=stamp,
+        created_at=created_stamp,
     )
     validate_predictions(product, product_horizon=origin.product_horizon)
     return HourlyJobResult(predictions=product, origin=origin)

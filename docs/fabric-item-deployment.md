@@ -153,7 +153,10 @@ publish_all_items(workspace)  # create-or-update every in-scope item
 ```
 
 - `environment` is required for parameter replacement and must match a key in `parameter.yml`.
-  If the key is absent, replacements are skipped silently.
+  `fabric-cicd` skips replacements silently when the key is absent; `scripts/deploy.py` therefore
+  validates that every rule in the generated `parameter.yml` defines the requested key and fails
+  before publishing otherwise. `--workspace` overrides that differ from the profile that generated
+  `parameter.yml` are rejected; rerun `scripts/bootstrap.py` for the target workspace instead.
 - `item_type_in_scope` is the blast radius. Publish the smallest set the step needs; a full
   workspace publish on every run is unnecessary and slows the loop.
 - `token_credential` can be any `azure.identity` credential (`AzureCliCredential` locally, a
@@ -336,7 +339,10 @@ Forecast_Environment.Environment/
         └── fabric_forecast-0.1.0-py3-none-any.whl   # built, gitignored
 ```
 
-`environment.yml` is Fabric's public-library YAML; Python packages go under the `pip:` list:
+`environment.yml` is Fabric's public-library YAML; Python packages go under the `pip:` list.
+It pins the full resolved closure of `conf/forecast-requirements.lock` at the same versions
+(`tests/test_environment_item.py` fails if a locked package is missing, differently pinned, or
+unexpectedly added):
 
 ```yaml
 dependencies:

@@ -8,9 +8,9 @@
 # META   },
 # META   "dependencies": {
 # META     "lakehouse": {
-# META       "default_lakehouse": "e1f95674-32bb-4f65-9245-226ba086599a",
+# META       "default_lakehouse": "00000000-0000-0000-0000-000000000000",
 # META       "default_lakehouse_name": "lh_silver",
-# META       "default_lakehouse_workspace_id": "a0d89c17-b828-455b-9ecc-efd5a056129a"
+# META       "default_lakehouse_workspace_id": "00000000-0000-0000-0000-000000000000"
 # META     }
 # META   }
 # META }
@@ -20,6 +20,7 @@
 # Silver validation: reconciliation, quality gates and the fhvhv total formula.
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -68,10 +69,65 @@ os.makedirs(RESULT_DIR, exist_ok=True)
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, Any] = json.load(config_handle)
 
-target_table: str = str(config.get("target_table", "silver_trips"))
-services: list[str] = [str(s).strip() for s in (config.get("services") or []) if str(s).strip()]
+TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
+)
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def validate_table_name(value: str) -> str:
+    """Validate a plain or schema-qualified SQL table name.
+
+    Args:
+        value: Candidate table name.
+
+    Returns:
+        The unchanged table name.
+
+    Raises:
+        ValueError: If the name contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_NAME_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table name: {value!r}")
+    return text
+
+
+def expected_months(start: str, end: str) -> list[str]:
+    """Return every inclusive ``YYYY-MM`` month between the bounds.
+
+    Args:
+        start: First month.
+        end: Last month.
+
+    Returns:
+        The ordered month list.
+    """
+    for value in (start, end):
+        if not YEAR_MONTH_PATTERN.fullmatch(value):
+            raise ValueError(f"invalid month: {value!r}")
+    first_year, first_month = (int(part) for part in start.split("-"))
+    last_year, last_month = (int(part) for part in end.split("-"))
+    months: list[str] = []
+    year, month = first_year, first_month
+    while (year, month) <= (last_year, last_month):
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
+target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
+services: list[str] = [
+    str(s).strip().lower() for s in (config.get("services") or []) if str(s).strip()
+]
 if not services:
     services = ["yellow", "green", "fhv", "fhvhv"]
+known_services: set[str] = {"yellow", "green", "fhv", "fhvhv"}
+unknown_services: list[str] = [name for name in services if name not in known_services]
+if unknown_services:
+    raise ValueError(f"unknown services: {unknown_services}")
 
 
 def fhvhv_total_expression() -> Column:
@@ -131,10 +187,14 @@ for service in services:
     )
     bronze_counts = counts if bronze_counts is None else bronze_counts.unionByName(counts)
 
-silver_counts: DataFrame = (
+silver_counts_all: DataFrame = (
     silver.groupBy("service", "year_month")
     .count()
     .withColumnRenamed("count", "silver_count")
+)
+bronze_months: DataFrame = bronze_counts.select("service", "year_month").distinct()  # type: ignore[union-attr]
+silver_counts: DataFrame = silver_counts_all.join(
+    bronze_months, ["service", "year_month"], "left_semi"
 )
 joined: DataFrame = bronze_counts.join(  # type: ignore[union-attr]
     silver_counts, ["service", "year_month"], "full_outer"
@@ -144,7 +204,26 @@ mismatch_count: int = mismatches.count()
 mismatch_rows: list[dict[str, Any]] = [
     row.asDict() for row in mismatches.limit(100).collect()
 ]
-row_counts_ok: bool = mismatch_count == 0
+expected_start: str = str(config.get("start_month", ""))
+expected_end: str = str(config.get("end_month", ""))
+expected_month_list: list[str] = (
+    expected_months(expected_start, expected_end) if expected_start and expected_end else []
+)
+expected_pairs_df: DataFrame = spark.createDataFrame(
+    [(service, month) for service in services for month in expected_month_list],
+    "service string, year_month string",
+)
+expected_pairs_df = expected_pairs_df.select("service", "year_month").distinct()
+missing_bronze: int = expected_pairs_df.join(
+    bronze_months, ["service", "year_month"], "left_anti"
+).count()
+missing_silver: int = expected_pairs_df.join(
+    silver_counts_all.select("service", "year_month").distinct(),
+    ["service", "year_month"],
+    "left_anti",
+).count()
+expected_coverage_ok: bool = missing_bronze == 0 and missing_silver == 0
+row_counts_ok: bool = mismatch_count == 0 and expected_coverage_ok
 
 validity: DataFrame = silver.groupBy("service").agg(
     F.count("*").alias("rows"),
@@ -216,6 +295,7 @@ checks: dict[str, bool] = {
     "table_exists": True,
     "schema_ok": schema_ok,
     "row_counts_match": row_counts_ok,
+    "expected_coverage_ok": expected_coverage_ok,
     "cdf_enabled": cdf_enabled,
     "fhvhv_total_formula_ok": fhvhv_total_ok,
 }
@@ -229,6 +309,8 @@ result: dict[str, Any] = {
     "schema": {"missing": schema_missing, "extra": schema_extra},
     "row_counts": {
         "mismatch_count": mismatch_count,
+        "expected_bronze_missing": missing_bronze,
+        "expected_silver_missing": missing_silver,
         "sample": mismatch_rows,
     },
     "validity": validity_rows,

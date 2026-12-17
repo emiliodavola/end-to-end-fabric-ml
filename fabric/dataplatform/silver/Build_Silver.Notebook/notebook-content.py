@@ -8,9 +8,9 @@
 # META   },
 # META   "dependencies": {
 # META     "lakehouse": {
-# META       "default_lakehouse": "e1f95674-32bb-4f65-9245-226ba086599a",
+# META       "default_lakehouse": "00000000-0000-0000-0000-000000000000",
 # META       "default_lakehouse_name": "lh_silver",
-# META       "default_lakehouse_workspace_id": "a0d89c17-b828-455b-9ecc-efd5a056129a"
+# META       "default_lakehouse_workspace_id": "00000000-0000-0000-0000-000000000000"
 # META     }
 # META   }
 # META }
@@ -20,6 +20,7 @@
 # Canonical silver builder: bronze_<service> -> silver_trips, idempotent per (service, month).
 import json
 import os
+import re
 from datetime import datetime, timezone
 from functools import reduce
 from typing import Any
@@ -40,12 +41,41 @@ if not os.path.exists(CONFIG_PATH):
         "(runbook setup step 11)"
     )
 
+TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
+)
+
+
+def validate_table_name(value: str) -> str:
+    """Validate a plain or schema-qualified SQL table name.
+
+    Args:
+        value: Candidate table name.
+
+    Returns:
+        The unchanged table name.
+
+    Raises:
+        ValueError: If the name contains unsafe characters.
+    """
+    text: str = str(value).strip()
+    if not TABLE_NAME_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid table name: {value!r}")
+    return text
+
+
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, Any] = json.load(config_handle)
 
-services: list[str] = [str(s).strip() for s in (config.get("services") or []) if str(s).strip()]
+services: list[str] = [
+    str(s).strip().lower() for s in (config.get("services") or []) if str(s).strip()
+]
 if not services:
     services = ["yellow", "green", "fhv", "fhvhv"]
+known_services: set[str] = {"yellow", "green", "fhv", "fhvhv"}
+unknown_services: list[str] = [name for name in services if name not in known_services]
+if unknown_services:
+    raise ValueError(f"unknown services: {unknown_services}")
 
 missing_tables: list[str] = []
 for service in services:
@@ -59,7 +89,7 @@ if missing_tables:
 
 start_month: str = str(config.get("start_month", "2019-02"))
 end_month: str = str(config.get("end_month", "2026-07"))
-target_table: str = str(config.get("target_table", "silver_trips"))
+target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
 reset_table: bool = bool(config.get("reset_table", False))
 
 if reset_table:
@@ -325,13 +355,17 @@ for month in months:
     write_progress(month)
     try:
         frames: list[DataFrame] = []
+        missing_service_months: list[str] = []
         for service in services:
             table_name: str = f"{BRONZE_PREFIX}.bronze_{service}"
             frame: DataFrame = spark.read.table(table_name).where(F.col("year_month") == month)
+            if frame.limit(1).count() == 0:
+                missing_service_months.append(service)
             frames.append(canonical_frame(frame, service))
-        if not frames:
-            skipped += 1
-            continue
+        if missing_service_months:
+            raise ValueError(
+                f"missing bronze rows for {month}: services={missing_service_months}"
+            )
         union_df: DataFrame = reduce(lambda left, right: left.unionByName(right), frames)
         (
             union_df.write.mode("overwrite")

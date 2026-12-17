@@ -58,3 +58,34 @@ def test_serve_notebook_uses_the_replay_clock() -> None:
     assert "gold_replay_clock" in text
     assert "resolve_clock" in text
     assert "clock_source" in text
+
+
+def test_serve_notebook_uses_the_persisted_reconciliation_winner() -> None:
+    """Serving reads the selected reconciliation method instead of hardcoding bottom_up."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert 'DEFAULT_RECONCILIATION: str = "bottom_up"' in text
+    assert 'champion.get("reconciliation")' in text
+    assert "DEFAULT_RECONCILIATION" in text
+    assert "reconciliation=reconciliation_method" in text
+    assert (
+        "write_predictions(result.predictions, origin.issuance_hour, reconciliation_method)" in text
+    )
+
+
+def test_serve_notebook_skips_calibration_for_origin_bootstrap() -> None:
+    """The bootstrap path does not read forecast_calibration or fit conformal."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert 'if interval_method == "origin_bootstrap_v1":' in text
+    assert 'calibration = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])' in text
+    assert "reconcile_cross_temporal" not in text
+
+
+def test_serve_notebook_claims_the_watermark_atomically() -> None:
+    """The lease claim is a conditional MERGE and the wall clock is persisted."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "def claim_watermark(" in text
+    assert "claim_watermark(running" in text
+    assert "require_owner=True" in text
+    assert "issued_wall_at" in text
+    assert "created_at=wall_now" in text
+    assert "WHEN NOT MATCHED THEN INSERT *" in text

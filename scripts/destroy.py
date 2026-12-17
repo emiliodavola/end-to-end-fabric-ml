@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -22,6 +23,59 @@ ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "dataplatform"
 EXIT_PLAN: int = 2
+PROFILE_PATTERN: re.Pattern[str] = re.compile(r"^[a-z0-9_]+$")
+DISPOSABLE_WORKSPACE_PATTERN: re.Pattern[str] = re.compile(r"(?:^|_)dev(?:_|$)", re.IGNORECASE)
+
+
+def validate_profile(profile: str) -> str:
+    """Validate a workspace profile name before any path access.
+
+    Args:
+        profile: Candidate profile name.
+
+    Returns:
+        The validated profile name.
+
+    Raises:
+        SystemExit: If the name is empty or contains unexpected characters.
+    """
+    if not PROFILE_PATTERN.fullmatch(profile):
+        raise SystemExit(
+            f"invalid profile {profile!r}: expected lowercase letters, digits and underscores"
+        )
+    return profile
+
+
+def _confined_path(base: Path, *parts: str) -> Path:
+    """Resolve a path under ``base`` and refuse escapes.
+
+    Args:
+        base: Allowed root directory.
+        *parts: Relative path components.
+
+    Returns:
+        The resolved path under ``base``.
+
+    Raises:
+        SystemExit: If the resolved path escapes ``base``.
+    """
+    root: Path = base.resolve()
+    candidate: Path = root.joinpath(*parts).resolve()
+    if not candidate.is_relative_to(root):
+        raise SystemExit(f"refusing path outside {root}: {candidate}")
+    return candidate
+
+
+def is_disposable_workspace(workspace: str) -> bool:
+    """Return whether a workspace name looks like a disposable development target.
+
+    Args:
+        workspace: Workspace display name.
+
+    Returns:
+        ``True`` when the name contains a delimited ``dev`` token.
+    """
+    return DISPOSABLE_WORKSPACE_PATTERN.search(workspace) is not None
 
 
 @dataclass(frozen=True)
@@ -68,9 +122,11 @@ def load_workspace(profile: str) -> str:
         The configured workspace display name.
 
     Raises:
-        SystemExit: If the profile TOML has no workspace.
+        SystemExit: If the profile name is invalid or the TOML has no workspace.
     """
-    with (CONFIG_DIR / f"{profile}.toml").open("rb") as handle:
+    validated: str = validate_profile(profile)
+    config_path: Path = _confined_path(CONFIG_DIR, f"{validated}.toml")
+    with config_path.open("rb") as handle:
         config: dict[str, Any] = tomllib.load(handle)
     workspace: str = str(config.get("workspace", "")).strip()
     if not workspace:
@@ -83,35 +139,51 @@ def build_plan(
     profile: str,
     workspace: str,
     allow_unlisted: bool = False,
+    allow_production: bool = False,
     clean_params: bool = False,
 ) -> DestroyPlan:
     """Validate the target and build the teardown plan.
+
+    Deleting a workspace outside the profile TOML requires ``allow_unlisted``
+    and only accepts disposable names containing a ``_dev`` token. A
+    production-looking unlisted name additionally requires the dedicated
+    ``allow_production`` override.
 
     Args:
         profile: Workspace profile name.
         workspace: Exact workspace display name.
         allow_unlisted: Allow a workspace that is not in the profile TOML.
+        allow_production: Explicit override for a non-disposable unlisted name.
         clean_params: Remove the generated parameter file after teardown.
 
     Returns:
         The validated plan.
 
     Raises:
-        SystemExit: If the workspace is empty or does not match the profile.
+        SystemExit: If the profile is invalid, the workspace is empty, or the
+            workspace does not match the profile or unlisted safety guard.
     """
+    validated: str = validate_profile(profile)
     target: str = workspace.strip()
     if not target:
         raise SystemExit("--workspace is required")
-    configured: str = load_workspace(profile)
-    if target != configured and not allow_unlisted:
-        raise SystemExit(
-            f"workspace {target!r} is not the {profile} profile ({configured!r}); "
-            "pass --allow-unlisted for a disposable workspace"
-        )
+    configured: str = load_workspace(validated)
+    if target != configured:
+        if not allow_unlisted:
+            raise SystemExit(
+                f"workspace {target!r} is not the {validated} profile ({configured!r}); "
+                "pass --allow-unlisted for a disposable workspace"
+            )
+        if not is_disposable_workspace(target) and not allow_production:
+            raise SystemExit(
+                f"refusing unlisted production-looking workspace {target!r}: "
+                "unlisted deletion is limited to disposable names containing `_dev`; "
+                "pass --allow-production only for a deliberate non-dev teardown"
+            )
     return DestroyPlan(
-        profile=profile,
+        profile=validated,
         workspace=target,
-        parameter_file=ROOT / "fabric" / profile / "parameter.yml",
+        parameter_file=_confined_path(ROOT / "fabric", validated, "parameter.yml"),
         clean_params=clean_params,
     )
 
@@ -162,7 +234,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--allow-unlisted",
         action="store_true",
-        help="Allow a workspace that is not in the profile TOML",
+        help="Allow a disposable workspace (name containing _dev) not in the profile TOML",
+    )
+    parser.add_argument(
+        "--allow-production",
+        action="store_true",
+        help="Explicitly override the unlisted production-name guard (requires --allow-unlisted)",
     )
     parser.add_argument(
         "--clean-params",
@@ -192,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         profile=str(args.profile),
         workspace=str(args.workspace),
         allow_unlisted=bool(args.allow_unlisted),
+        allow_production=bool(args.allow_production),
         clean_params=bool(args.clean_params),
     )
     print(f"profile: {plan.profile}")

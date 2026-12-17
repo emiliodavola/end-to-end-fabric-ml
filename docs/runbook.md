@@ -379,9 +379,16 @@ Origin-bootstrap intervals (#70): `conf/forecast.json` carries an `interval_cali
 (`method=origin_bootstrap_v1`, 104 weekly origins, refit every 13 weeks, 2000 samples, seed
 20260801, min_origins 60, holdout 0.2). `Train_Forecast` runs the rolling-origin backtest
 (`build_interval_residuals`), writes `forecast_interval_residuals` (partitioned by
-`model_version`/`interval_method`) and `_train_log/interval_report.json`; the report groups
-coverage, width and pinball by `series x level x h x hour_of_day x weekday_iso` and compares with
-the legacy fixed-width baseline. `Serve_Forecast` selects the method from the training summary
+`model_version`/`interval_method`) and `_train_log/interval_report.json` (an object with `gates`
+and `rows`); the report groups coverage, width and pinball by
+`series x level x h x hour_of_day x weekday_iso` and compares with the legacy fixed-width
+baseline. The documented calibration gates (`evaluate_interval_gates`) are enforced before
+promotion: overall coverage 85 in `0.82-0.88`, coverage 90 in `0.87-0.93`, overall pinball 85/90
+at or below the legacy baseline, no `backoff` rows, buckets with `n >= 60` above the
+under-coverage floors, and at least 10 distinct `width_85` values per series x level. The gate
+booleans and failing names are recorded in the report and training summary; a failing gate turns
+a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
+skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
 (legacy fallback until a summary records `interval_method`), loads the residuals of the served
 version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
 marginal per node (not additive); coherence applies to the point forecasts and the simulated
@@ -393,6 +400,15 @@ vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightl
 per origin); no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
 `2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
 `41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
+
+Missing hours: `build_model_series` keeps the complete UTC grid for the public
+forecast shape but flags every filled hour `is_dst_missing` (and the synthetic
+fall-back hour `is_dst_fold`). Training, final refit, interval calibration,
+monitoring and serving updates exclude flagged rows via `filter_for_metrics`;
+the fold hour is never treated as demand. Per-series missing-hour counts are
+logged in the training/serving summaries and `max_missing_hours` in
+`conf/forecast.json` (24) raises a clear error when exceeded instead of
+silently training on zeros.
 
 ## Version manifest
 
@@ -505,6 +521,10 @@ uv run python scripts/schedule_forecast.py --dry-run
 uv run python scripts/schedule_forecast.py
 ```
 
+Re-running the command is idempotent: it lists the item's schedule and updates the existing
+schedule id with `fab job run-update` instead of creating a duplicate. Invalid intervals, reversed
+dates and item/profile mismatches fail before any Fabric call.
+
 The live schedule is `53134f26-9e24-4fd5-9497-efe0832d37e2`, enabled, `interval=60`. Create the
 shortcut once (idempotent with `-f`):
 
@@ -556,8 +576,12 @@ defaults unchanged) and deployed. The previous item and its disabled schedule `7
 removed; recreate the schedule with `--item replay` only when the replay runs again.
 
 **Serving watermark (S4)**: `forecast_watermark` has one row per origin `H = f + 3h`; it records
-`data_through = f`, `issued_at`, `status`, `lag_minutes` and the lease. It makes serving idempotent
-per origin: the next `Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
+`data_through = f`, `issued_at`, `status`, `lag_minutes`, the lease, `clock_source` (`replay` or
+`wall`) and `issued_wall_at` (wall-clock production time; older rows without these columns are
+read as null and the dashboard falls back to `issued_at`). The running claim is a conditional
+Delta MERGE on status/lease ownership and finalization requires the same `run_id`, so concurrent
+runs cannot issue the same origin twice. It makes serving idempotent per origin: the next
+`Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
 As the replay advances, the latest row moves; the final target is origin `2026-09-01 02:00` with
 `data_through 2026-08-31 23:00`. The replay's own `gold_replay_watermark` is per service (the last
 gold hour written) and `gold_replay_clock` is the simulated slot used by serving for lag.
@@ -616,9 +640,11 @@ alert. With no baseline for the serving version, the monitor still writes the wi
 `gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
 `predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,
 `complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
-`(series, level, window_start)` and the upsert preserves older windows. The run also writes
-`lh_analytics/Files/_monitor_log/summary.json` with `alerts`, `dq_alerts`, `retrain_requested` and
-the triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
+`(series, level, window_start)`. The MERGE is insert-only: new windows are appended and historical
+rows are never rewritten with new decisions. `retrain_requested`, `alerts` and `dq_alerts` in the
+summary reflect the latest window per series, so the trigger clears when the latest state is clean.
+The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the decision and the
+triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
 on 2026-12-15.
 
@@ -631,10 +657,20 @@ uv run python scripts/schedule_forecast.py --item monitor
 
 **Guarded auto-promotion (D22)**: `Train_Forecast` keeps the serving champion unless the
 challenger beats it on the unseen August holdout by `delta`, the Diebold-Mariano gain is
-significant and the last promotion is at least 7 days old. The comparison evaluates both models
-with the August walk-forward on the same windows and averages per-channel losses (never sums).
-Smoke runs and runs without a full holdout never promote; the candidate stays in `Staging` and the
-summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
+significant, the last promotion is at least 7 days old, and the interval calibration gates pass.
+The comparison evaluates both models with the August walk-forward on the same windows and
+averages per-channel losses (never sums). The walk-forward keeps the most recent origin for each
+target hour (`keep="last"`); because overlapping origin horizons are collapsed into one target-hour
+series, the DM and `R_k` windows are not independent across overlaps (recorded limitation).
+Selection evaluates every configured `(scheme, family, reconciliation)` on reconciled validation
+outputs, reports `primary_metric` at each configured level and ranks by their mean; the winner's
+configuration is persisted in the summary/model metadata, the final champion is refitted from that
+configuration on `train + val` without tuning again, and serving reads the selected reconciliation
+method (falling back to `bottom_up` when metadata is absent). The old `rolling_origin_mase`
+selection computation was removed. If the training summary is lost while a `Production` model
+exists, bootstrap promotion is refused as `production-without-summary`; it promotes only when the
+registry has no Production model. Smoke runs and runs without a full holdout never promote; the
+candidate stays in `Staging` and the summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
 by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
 three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
 separate alert. Live holdout validation completed on 2026-12-15: the full-budget candidate v4 was
@@ -650,8 +686,9 @@ uv run python scripts/status.py --profile analytics --json
 ```
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
-(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a missing summary is
-reported as unknown.
+(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a genuinely missing
+summary is reported as unknown, while a Fabric/auth query failure or malformed payload exits
+nonzero with the error instead of printing zero runs or an unknown summary.
 
 Teardown is separate from deploy and never runs implicitly. It requires the exact workspace name and
 `--yes`; without `--yes` it prints the plan and exits 2. An absent workspace is a no-op. Destroy the
@@ -663,8 +700,11 @@ uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_de
 uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev --yes
 ```
 
-`--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A workspace not in the
-profile TOML (for example the drill workspace) needs `--allow-unlisted`.
+`--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A disposable workspace
+not in the profile TOML (a name containing a `_dev` token, for example the drill workspace) needs
+`--allow-unlisted`; a production-looking unlisted name (for example `ws_prod`) is refused unless the
+dedicated `--allow-production` override is also passed. Profile names are restricted to
+`[a-z0-9_]+` and profile-derived paths stay under `conf/` and `fabric/`.
 
 Full teardown before the Fabric trial expiration (`scripts/destroy_all.py`, issue #93) covers
 Render and both Fabric workspaces in the safe order: disconnect the Render Blueprint (so it
@@ -714,29 +754,38 @@ uv run streamlit run app/streamlit_app.py
 
 The refreshed dashboard is read-only and keeps the forecast chart as the focal point:
 
-- **Toolbar and layout**: narrow Origin selectbox, Level segmented control and Series pills in
-  one left-aligned row (open space to the right on maximized screens), a compact metadata strip
-  (origin, model, updated) and a Refresh button that clears the cached queries. The theme lives in
+- **Toolbar and layout**: narrow Origin (UTC) selectbox, Level segmented control and Series pills
+  in one left-aligned row, a compact metadata strip (origin, updated wall-clock time and clock
+  source when a watermark is available) and a Refresh button that clears cached queries and
+  disposes the SQLAlchemy pools so a fresh token is fetched per new connection. Engines set
+  `pool_pre_ping=True` and `pool_recycle=1500` seconds. The theme lives in
   `.streamlit/config.toml`.
 - **Forecast view**: hero Altair chart (560 px) with the point line, 85/90 bands, subtle midnight
   rules, unified tooltip and explicit legend; contextual KPI strip (total/peak/trough and 85% band
   width); collapsed data table with formatted values and CSV download. `Compare all series` shows
-  the five series as small multiples. `Compare with another origin` overlays a second recent
-  origin and reports the point delta.
+  the five series as small multiples, each on its own y domain, and overlays the selected
+  comparison origin per series. `Compare with another origin` overlays a second recent origin and
+  reports the point delta.
 - **Actuals and accuracy**: when `FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE` (or the
   primary endpoint) exposes `gold_demand_hourly`, the chart overlays actuals for target windows
   with observed overlap and the `Accuracy` view reports MAE, WAPE, coverage 85/90 and pinball
   85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
-  delta vs a comparison origin. The latest replay origin (`2026-09-01 06:00`) has no future
-  actuals; the app shows that state explicitly instead of failing.
+  delta vs a comparison origin. Actuals failures are classified (missing configuration, endpoint,
+  authentication, missing table, no overlap) with distinct sanitized guidance and a reference id;
+  raw exception text and internal model/run identifiers are never rendered to visitors.
 - **Time alignment**: Fabric stores the timezone-aware `target_start_local`/`target_end_local`
   columns as UTC instants in the SQL endpoint, while `gold_demand_hourly.pickup_hour` is naive
   New York wall time. `scripts/dashboard.py` re-derives local times from
-  `target_start_utc`/`target_end_utc` and aggregates observed local hours; only windows fully
-  covered by observed hours are overlaid (#84).
+  `target_start_utc`/`target_end_utc` and aggregates observed local hours into complete hourly
+  buckets; only windows with every interior hour observed are overlaid. Every timestamp label
+  declares its timezone: origin controls and watermark/monitoring tables use UTC, charts and
+  tooltips use `America/New_York`.
 - **Monitoring view**: reads `gold_monitoring` and `forecast_watermark` from the primary analytics
-  endpoint and shows the latest watermark/lag (lag alert above 90 minutes), R_k windows, alerts
-  and derived `retrain_requested`. Missing tables or endpoints render a clear unavailable state.
+  endpoint. It scopes monitoring rows to the 35-day lookback from the latest window and derives
+  alerts/counts from the latest window per series, shows per-series latest `R_k`/breach/alert/DQ
+  state, and surfaces wall-clock issuance age/staleness independently of the stored replay lag
+  (clock source and replay/legacy labeling included). Missing tables or endpoints render a clear
+  sanitized unavailable state with a server-log reference.
 - **Navigation and links**: `Forecast` (default), `Accuracy` and `Monitoring`; state is shareable
   through query parameters `origin`, `level`, `series`, `view` and optional `origin2`, with safe
   fallbacks for invalid values.
@@ -873,10 +922,14 @@ reproducibility gate.
 
 ### Rebuild gold only
 
-Gold is a full overwrite, so rerunning it is safe and expected. To iterate on demand/features
-without touching bronze or silver, keep the same commands and reuse `gold_demand_hourly`; the
-builder still scans silver for the selected months (a stage switch is a documented follow-up). For
-a quick smoke test use the subset config in step 7a; for a full rebuild use `conf/gold.json`.
+Gold is a full overwrite of the configured grid and is safe to rebuild because silver and the
+reference data are the source of truth. The builder extends the grid end to the latest
+`year_month` present in silver, so replay-produced months (for example August 2026) are rebuilt
+consistently instead of being wiped by the bulk grid; it also fails before writing when any
+expected service-month is missing from silver (no zero-fill of uncovered coverage). The replay
+keeps `gold_demand_daily` in sync for its affected dates. For a quick smoke test use the subset
+config in step 7a; for a full rebuild use `conf/gold.json`. A stage switch for feature-only
+rebuilds remains a documented follow-up.
 
 ## Quality tooling
 
@@ -1006,8 +1059,10 @@ expressed in Git and must be enabled once:
 - **DST at the gold grain.** Spring-forward 02:00 hours do not exist, so the grid omits the eight
   in-range slots; the daily table records `hour_slots = 23` on those days. Fall-back 01:00 occurs
   twice under the same naive label, so the grid keeps one merged row flagged `is_dst_fold`; metrics
-  must exclude it. The 2026-11-01 fold is checked by the validator's logic test, not by data (the
-  bulk build stops at 2026-07).
+  and training/serving frames exclude flagged synthetic rows. The 2026-11-01 fold is checked by the
+  validator's logic test, not by data (the bulk build stops at 2026-07). The replay slot planner
+  fails fast with a clear error when a requested replay window crosses a DST transition instead of
+  duplicating or skipping UTC instants.
 - **Gold is a full overwrite and is cheap to rebuild.** The expensive part is the one-time hourly
   aggregation over `silver_trips` (~4 minutes for the full critical path); `gold_features` alone is
   a window over the 262k-row hourly table. A future stage switch can rebuild only features from the

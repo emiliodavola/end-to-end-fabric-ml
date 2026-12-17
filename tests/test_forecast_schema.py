@@ -29,22 +29,31 @@ def test_level_max_h_for_four_weeks() -> None:
 
 
 def valid_frame() -> pd.DataFrame:
-    """Build a complete, valid prediction frame."""
+    """Build a complete, coherent valid prediction frame."""
+    channel_base: dict[str, float] = {
+        "yellow": 10.0,
+        "green": 5.0,
+        "fhv": 2.0,
+        "fhvhv": 1.0,
+    }
+    bases: dict[str, float] = {**channel_base, "total": sum(channel_base.values())}
     rows: list[dict[str, object]] = []
     for series in SERIES:
-        for level, count in (("hour", 168), ("day", 7), ("week", 1)):
+        base: float = bases[series]
+        for level, count, block in (("hour", 168, 1), ("day", 7, 24), ("week", 1, 168)):
             for h in range(count):
+                point: float = base * block
                 rows.append(
                     {
                         "series": series,
                         "level": level,
                         "h": h,
-                        "y_hat": 10.0,
-                        "base_y_hat": 11.0,
-                        "lo_85": 8.0,
-                        "hi_85": 12.0,
-                        "lo_90": 7.0,
-                        "hi_90": 13.0,
+                        "y_hat": point,
+                        "base_y_hat": point,
+                        "lo_85": point * 0.8,
+                        "hi_85": point * 1.2,
+                        "lo_90": point * 0.7,
+                        "hi_90": point * 1.3,
                         "variant": "reconciled",
                         "reconciliation": "bottom_up",
                     }
@@ -115,5 +124,53 @@ def test_non_finite_interval_values_are_rejected() -> None:
         validate_predictions(frame)
     frame = valid_frame()
     frame.loc[0, "hi_90"] = float("inf")
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+
+
+def test_negative_interval_bounds_are_rejected() -> None:
+    """Negative lower bounds are invalid."""
+    frame = valid_frame()
+    frame.loc[0, "lo_85"] = -1.0
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+
+
+def test_cross_interval_ordering_is_enforced() -> None:
+    """lo_90 must be <= lo_85 and hi_85 must be <= hi_90."""
+    frame = valid_frame()
+    row = frame.index[(frame["series"] == "yellow") & (frame["level"] == "hour")][0]
+    frame.loc[row, "lo_90"] = float(frame.loc[row, "lo_85"]) + 1.0
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+    frame = valid_frame()
+    frame.loc[row, "hi_85"] = float(frame.loc[row, "hi_90"]) + 1.0
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+
+
+def test_cross_series_coherence_is_enforced() -> None:
+    """The total point must equal the sum of the service channels."""
+    frame = valid_frame()
+    row = frame.index[
+        (frame["series"] == "total") & (frame["level"] == "hour") & (frame["h"] == 0)
+    ][0]
+    frame.loc[row, "y_hat"] = float(frame.loc[row, "y_hat"]) + 1.0
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+
+
+def test_temporal_coherence_is_enforced() -> None:
+    """Day and week points must equal the sums of hourly points."""
+    frame = valid_frame()
+    day_row = frame.index[
+        (frame["series"] == "yellow") & (frame["level"] == "day") & (frame["h"] == 0)
+    ][0]
+    frame.loc[day_row, "y_hat"] = float(frame.loc[day_row, "y_hat"]) + 1.0
+    with pytest.raises(ValueError):
+        validate_predictions(frame)
+    frame = valid_frame()
+    week_row = frame.index[(frame["series"] == "green") & (frame["level"] == "week")][0]
+    frame.loc[week_row, "y_hat"] = float(frame.loc[week_row, "y_hat"]) + 1.0
     with pytest.raises(ValueError):
         validate_predictions(frame)

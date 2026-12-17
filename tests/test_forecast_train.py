@@ -216,6 +216,20 @@ def test_august_walk_forward_updates_without_refitting() -> None:
     assert len(forecast.updates) >= 3
 
 
+def test_august_walk_forward_keeps_the_latest_refreshed_origin() -> None:
+    """A target hour covered by several origins uses the most recent origin's forecast."""
+    train_val = channel_frame("2026-07-01", 24 * 31)
+    august = channel_frame("2026-08-01", 24 * 12)
+    forecast = FakeWindowForecast(train_val["ds"].max())
+    result = august_walk_forward(forecast, train_val, august, CONFIG_168, model_name="family")
+    target: pd.Timestamp = pd.Timestamp("2026-08-03 03:00:00", tz="UTC")
+    yellow = result.predictions.loc[
+        (result.predictions["unique_id"] == "yellow") & (result.predictions["ds"] == target)
+    ]
+    assert len(yellow) == 1
+    assert float(yellow["y_hat"].iloc[0]) == 13.0
+
+
 def test_full_product_window_requires_168_future_hours() -> None:
     """A partial August does not count as a full walk-forward window."""
     train_val = channel_frame("2026-07-01", 24 * 31)

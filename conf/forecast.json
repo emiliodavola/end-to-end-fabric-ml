@@ -5,6 +5,7 @@
   "d_max_hours": 2,
   "raw_steps": 675,
   "product_horizon": 672,
+  "max_missing_hours": 24,
   "intervals": [85, 90],
   "interval_calibration": {
     "method": "origin_bootstrap_v1",

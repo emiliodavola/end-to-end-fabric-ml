@@ -12,9 +12,11 @@ from fabric_forecast.watermark import (
     Watermark,
     build_watermark,
     can_start,
+    claim_allowed,
     lag_minutes,
     new_lease,
     next_origin,
+    owns_watermark,
     resolve_clock,
     watermark_decision,
 )
@@ -146,3 +148,52 @@ def test_resolve_clock_rejects_a_naive_wall_clock() -> None:
     """The wall clock must be aware."""
     with pytest.raises(ValueError):
         resolve_clock(datetime(2026, 12, 9), None, None)
+
+
+def test_watermark_records_wall_clock_and_clock_source() -> None:
+    """The watermark separates effective issuance from wall-clock production time."""
+    origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    replay_now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    wall_now = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    watermark: Watermark = build_watermark(
+        origin,
+        issued_at=replay_now,
+        now=replay_now,
+        status="issued",
+        run_id="run-1",
+        clock_source="replay",
+        issued_wall_at=wall_now,
+    )
+    assert watermark.clock_source == "replay"
+    assert watermark.issued_at == replay_now
+    assert watermark.issued_wall_at == wall_now
+    default: Watermark = build_watermark(
+        origin, issued_at=wall_now, now=wall_now, status="issued", run_id="run-2"
+    )
+    assert default.clock_source == "wall"
+    assert default.issued_wall_at == wall_now
+
+
+def test_claim_predicates_simulate_two_concurrent_runs() -> None:
+    """Only one run can claim an active lease; an expired lease can be reclaimed."""
+    origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    running: Watermark = build_watermark(
+        origin,
+        issued_at=now,
+        now=now,
+        status="running",
+        run_id="run-a",
+        lease=new_lease("run-a", now, minutes=30),
+    )
+    assert claim_allowed(None, run_id="run-a", now=now) is True
+    assert claim_allowed(running, run_id="run-b", now=now) is False
+    assert claim_allowed(running, run_id="run-a", now=now) is True
+    assert claim_allowed(running, run_id="run-b", now=now + timedelta(minutes=31)) is True
+    issued: Watermark = build_watermark(
+        origin, issued_at=now, now=now, status="issued", run_id="run-a"
+    )
+    assert claim_allowed(issued, run_id="run-b", now=now) is False
+    assert owns_watermark(issued, "run-a") is True
+    assert owns_watermark(issued, "run-b") is False
+    assert owns_watermark(None, "run-a") is False

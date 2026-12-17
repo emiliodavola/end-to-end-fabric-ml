@@ -12,6 +12,7 @@ from fabric_forecast.monitoring import (
     PromotionPolicy,
     aggregate_r_k,
     attach_lag7_baseline,
+    bootstrap_promotion_guard,
     build_monitoring_table,
     calibration_r0,
     data_quality_alert,
@@ -175,6 +176,26 @@ def test_alert_uses_the_calibrated_r0_not_the_first_window() -> None:
         AlertPolicy(delta=0.20, consecutive=3),
     )
     assert bool(evaluated["alert"].iloc[-1])
+
+
+def test_retrain_decision_clears_when_latest_window_is_clean() -> None:
+    """A historical alert streak does not keep retraining requested after a clean window."""
+    windows = pd.DataFrame(
+        {
+            "series": ["yellow"] * 5,
+            "level": ["hour"] * 5,
+            "window_start": pd.date_range("2026-08-01", periods=5, freq="D", tz="UTC"),
+            "r_k": [2.5, 2.5, 2.5, 1.0, 1.0],
+            "complete": [True] * 5,
+        }
+    )
+    evaluated: pd.DataFrame = evaluate_windows(
+        windows, pd.DataFrame({"series": ["yellow"], "r0": [1.0]}), AlertPolicy()
+    )
+    assert bool(evaluated["alert"].iloc[2]) is True
+    decision: dict[str, object] = retrain_decision(evaluated)
+    assert decision["requested"] is False
+    assert decision["series"] == []
 
 
 def test_transient_dip_does_not_trigger_retraining() -> None:
@@ -351,6 +372,86 @@ def test_diebold_mariano_is_small_when_the_challenger_always_wins() -> None:
     champion: list[float] = [2.0, 2.4, 1.7, 2.3, 1.8, 2.1, 2.2, 1.9, 2.4, 1.8]
     assert diebold_mariano(challenger, champion) < 0.05
     assert diebold_mariano(champion, champion) == pytest.approx(1.0)
+
+
+def test_diebold_mariano_zero_variance_strict_improvement_is_significant() -> None:
+    """An identical improvement in every window is a deterministic improvement."""
+    assert diebold_mariano([0.5, 0.5, 0.5], [1.0, 1.0, 1.0]) == 0.0
+    assert diebold_mariano([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]) == 1.0
+    assert diebold_mariano([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]) == 1.0
+    assert diebold_mariano([0.5], [1.0]) == 1.0
+
+
+def test_zero_variance_challenger_promotes_unless_other_gates_block() -> None:
+    """A deterministic improvement promotes when margin/cooldown/holdout pass."""
+    now: datetime = datetime(2026, 9, 1, tzinfo=UTC)
+    policy: PromotionPolicy = PromotionPolicy(delta=0.20, dm_alpha=0.05, min_days=7)
+    pvalue: float = diebold_mariano([0.5, 0.5, 0.5], [1.0, 1.0, 1.0])
+    assert (
+        promotion_decision(0.70, 1.00, policy=policy, dm_pvalue=pvalue, now=now).action == "promote"
+    )
+    assert (
+        promotion_decision(0.90, 1.00, policy=policy, dm_pvalue=pvalue, now=now).reason == "margin"
+    )
+    assert (
+        promotion_decision(
+            0.70,
+            1.00,
+            policy=policy,
+            dm_pvalue=pvalue,
+            now=now,
+            last_promoted_at=now - timedelta(days=1),
+        ).reason
+        == "rate-limit"
+    )
+    assert (
+        promotion_decision(
+            0.70,
+            1.00,
+            policy=policy,
+            dm_pvalue=pvalue,
+            now=now,
+            holdout_available=False,
+        ).reason
+        == "holdout-unavailable"
+    )
+
+
+def test_bootstrap_promotion_requires_no_existing_production_model() -> None:
+    """A lost summary promotes only when the registry has no Production model."""
+    promote = bootstrap_promotion_guard(
+        smoke=False, serving_uri="", holdout_available=True, production_exists=False
+    )
+    assert promote is not None
+    assert promote.action == "promote"
+    assert promote.reason == "bootstrap"
+    retain = bootstrap_promotion_guard(
+        smoke=False, serving_uri="", holdout_available=True, production_exists=True
+    )
+    assert retain is not None
+    assert retain.action == "retain"
+    assert retain.reason == "production-without-summary"
+    assert (
+        bootstrap_promotion_guard(
+            smoke=False,
+            serving_uri="models:/demand/Production",
+            holdout_available=True,
+            production_exists=True,
+        )
+        is None
+    )
+    assert (
+        bootstrap_promotion_guard(
+            smoke=True, serving_uri="", holdout_available=True, production_exists=False
+        )
+        is None
+    )
+    assert (
+        bootstrap_promotion_guard(
+            smoke=False, serving_uri="", holdout_available=False, production_exists=False
+        )
+        is None
+    )
 
 
 def test_promotion_requires_the_margin() -> None:

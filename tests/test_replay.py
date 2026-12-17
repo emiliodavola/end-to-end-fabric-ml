@@ -104,8 +104,8 @@ def test_next_actionable_blocks_on_a_live_lease_and_retries_a_stale_one() -> Non
     rows = replay.initial_ledger(_plan())
     running = replay.mark_running(rows[0], run_id="run-1", now=START)
     rows = replay.apply_row(rows, running)
-    assert replay.next_actionable(rows, now=START + timedelta(minutes=30)) is None
-    assert replay.next_actionable(rows, now=START + timedelta(minutes=121)) == running
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=10)) is None
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=16)) == running
 
 
 def test_failed_below_the_cap_is_retried_and_at_the_cap_is_skipped() -> None:
@@ -145,14 +145,30 @@ def test_quarantined_rows_are_terminal_and_counted() -> None:
     assert counts[replay.ReplayStatus.PENDING.value] == len(rows) - 1
 
 
-def test_window_is_complete_only_when_every_row_is_terminal() -> None:
-    """Done and quarantined are terminal; anything else keeps the window open."""
+def test_window_is_complete_only_when_every_row_is_done() -> None:
+    """A quarantined or pending row keeps the window incomplete."""
     rows = replay.initial_ledger(_plan())
     assert not replay.window_complete(rows)
     terminal = [replay.mark_done(row, now=START) for row in rows]
     assert replay.window_complete(terminal)
     mixed = [replay.quarantine(rows[0]), *rows[1:]]
     assert not replay.window_complete(mixed)
+
+
+def test_dst_transition_windows_are_rejected_and_august_is_allowed() -> None:
+    """Spring-forward and fall-back windows fail fast with a clear error."""
+    spring_start = datetime(2026, 3, 8, 0, 0, tzinfo=UTC)
+    fall_start = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    with pytest.raises(ValueError):
+        _plan(start=spring_start, end=spring_start + timedelta(hours=12))
+    with pytest.raises(ValueError):
+        _plan(start=fall_start, end=fall_start + timedelta(hours=12))
+    august = _plan(
+        start=datetime(2026, 8, 1, 0, 0, tzinfo=UTC),
+        end=datetime(2026, 8, 2, 0, 0, tzinfo=UTC),
+    )
+    assert august.slot_count() > 1
+    assert replay.DEFAULT_LEASE_MINUTES == 15
 
 
 def test_apply_row_replaces_in_place() -> None:

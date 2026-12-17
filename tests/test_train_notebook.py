@@ -42,13 +42,26 @@ def test_train_notebook_overwrites_the_calibration_schema() -> None:
 
 
 def test_train_notebook_writes_interval_residuals_and_report() -> None:
-    """The backtest persists the residuals and the per-combination report."""
+    """The backtest persists the residuals, report and enforced gate results."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_interval_residuals" in text
     assert "build_interval_residuals" in text
     assert "build_interval_report" in text
+    assert "evaluate_interval_gates" in text
+    assert "promotion_with_interval_gates" in text
+    assert "interval_gates_passed" in text
     assert "interval_report.json" in text
     assert "interval_method" in text
+
+
+def test_train_notebook_records_selection_winner_and_refit_source() -> None:
+    """The training summary persists the selected configuration and refit source."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "selection_ranking" in text
+    assert "evaluate_reconciliation_levels" in text
+    assert '"reconciliation": best_reconciliation' in text
+    assert '"selected_configuration": best_selected' in text
+    assert '"final_refit_source": "selected_configuration"' in text
 
 
 def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
@@ -60,3 +73,10 @@ def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
     assert "champion_prev" in text
     assert '"Staging"' in text
     assert "calibration_written" in text
+
+
+def test_train_notebook_load_check_uses_the_configured_horizon() -> None:
+    """The load check predicts config.raw_steps, not a stale hardcoded horizon."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "loaded.predict(config.raw_steps)" in text
+    assert "loaded.predict(171)" not in text

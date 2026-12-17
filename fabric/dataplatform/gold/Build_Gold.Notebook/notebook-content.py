@@ -542,9 +542,81 @@ def write_summary(payload: dict[str, Any]) -> None:
 
 config: dict[str, Any] = normalize_config(load_config())
 services: list[str] = config["services"]
+def month_list(start_month: str, end_month: str) -> list[str]:
+    """Return every inclusive ``YYYY-MM`` month between the bounds.
+
+    Args:
+        start_month: First month.
+        end_month: Last month.
+
+    Returns:
+        The ordered month list.
+    """
+    start_year, start_number = parse_month(start_month)
+    end_year, end_number = parse_month(end_month)
+    months: list[str] = []
+    year, month = start_year, start_number
+    while (year, month) <= (end_year, end_number):
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
+def assert_silver_coverage(
+    services: list[str], start_month: str, effective_end_month: str
+) -> None:
+    """Fail when any expected service-month is missing from silver.
+
+    Args:
+        services: Channels in scope.
+        start_month: First expected month.
+        effective_end_month: Last expected month (including replay months).
+
+    Raises:
+        RuntimeError: If any expected service-month has no silver rows.
+    """
+    silver_pairs: DataFrame = (
+        spark.table(SILVER_TABLE)
+        .where(F.col("service").isin(services))
+        .select("service", "year_month")
+        .distinct()
+    )
+    expected: list[tuple[str, str]] = [
+        (service, month)
+        for service in services
+        for month in month_list(start_month, effective_end_month)
+    ]
+    expected_df: DataFrame = spark.createDataFrame(
+        expected, "service string, year_month string"
+    )
+    missing: list[dict[str, Any]] = [
+        row.asDict()
+        for row in expected_df.join(silver_pairs, ["service", "year_month"], "left_anti")
+        .orderBy("year_month", "service")
+        .limit(50)
+        .collect()
+    ]
+    if missing:
+        raise RuntimeError(f"silver coverage is incomplete for gold: {missing}")
+
+
 grid_start: datetime
 grid_end: datetime
-grid_start, grid_end = month_bounds(config["start_month"], config["end_month"])
+silver_latest: Any = (
+    spark.table(SILVER_TABLE)
+    .where(F.col("service").isin(services))
+    .agg(F.max("year_month").alias("latest"))
+    .first()["latest"]
+)
+effective_end_month: str = (
+    str(silver_latest) if silver_latest and str(silver_latest) > config["end_month"]
+    else str(config["end_month"])
+)
+assert_silver_coverage(services, str(config["start_month"]), effective_end_month)
+grid_start, grid_end = month_bounds(str(config["start_month"]), effective_end_month)
+config["end_month"] = effective_end_month
 horizon_hours: int = config["horizon_hours"]
 d_max_hours: int = config["d_max_hours"]
 
@@ -575,6 +647,7 @@ try:
         "status": "ok",
         "config": config,
         "grid": {"start": grid_start.isoformat(), "end": grid_end.isoformat()},
+        "effective_end_month": effective_end_month,
         "origins": {"first": first_origin.isoformat(), "last": last_origin.isoformat()},
         "tables": counts,
         "finished_at": datetime.now(timezone.utc).isoformat(),

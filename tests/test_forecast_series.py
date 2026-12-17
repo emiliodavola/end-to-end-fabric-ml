@@ -6,9 +6,11 @@ import pandas as pd
 import pytest
 
 from fabric_forecast.series import (
+    assert_missing_hours,
     build_model_series,
     common_last_finalized,
     filter_for_metrics,
+    missing_hour_counts,
 )
 
 
@@ -57,6 +59,29 @@ def test_generic_gap_is_filled_and_flagged() -> None:
     assert int(series["is_dst_missing"].sum()) == 1
     assert float(series.loc[series["is_dst_missing"], "y"].iloc[0]) == 0.0
     assert len(filter_for_metrics(series)) == 2
+
+
+def test_missing_hour_counts_and_threshold_are_explicit() -> None:
+    """Interior gaps are counted and can fail the configured threshold."""
+    frame: pd.DataFrame = frame_from_local_hours(["2026-01-01 00:00", "2026-01-01 03:00"])
+    series: pd.DataFrame = build_model_series(frame)
+    assert int(missing_hour_counts(series)["yellow"]) == 2
+    assert assert_missing_hours(series, max_missing_hours=2) == {"yellow": 2}
+    with pytest.raises(ValueError):
+        assert_missing_hours(series, max_missing_hours=1)
+    assert len(filter_for_metrics(series)) == 2
+
+
+def test_fold_hour_is_excluded_without_counting_as_missing() -> None:
+    """The synthetic fall-back hour is excluded from training frames and missing counts."""
+    local: list[str] = [f"2026-11-01 {hour:02d}:00" for hour in range(24)]
+    series: pd.DataFrame = build_model_series(frame_from_local_hours(local))
+    assert int(series["is_dst_fold"].sum()) == 1
+    assert int(missing_hour_counts(series)["yellow"]) == 0
+    observed: pd.DataFrame = filter_for_metrics(series)
+    assert len(observed) == 24
+    assert not observed["is_dst_fold"].any()
+    assert float(observed["y"].sum()) == 24.0
 
 
 def test_local_calendar_features_come_from_new_york() -> None:

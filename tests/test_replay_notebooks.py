@@ -197,3 +197,47 @@ def test_replay_notebook_publishes_progress_and_periodic_clock() -> None:
     assert "PROGRESS_EVERY_ROWS" in source
 
     assert "blocked.json" in source
+
+
+def test_replay_and_prepare_validate_identifiers_and_integrity() -> None:
+    """Replay identifiers, DST windows, landing provenance and daily updates are guarded."""
+    replay_source: str = text("Replay_Month")
+    for token in (
+        "validate_service",
+        "validate_slice_label",
+        "validate_table_suffix",
+        "validate_relative_path",
+        "assert_dst_free_window",
+        "def mark_missing(",
+        "gold_demand_daily",
+        "def write_daily(",
+        "unfinished_horizon",
+        "source.last_hour >= target.last_hour",
+        "source.simulated_now >= target.simulated_now",
+        "validate_replay_window",
+        "post_run_validation",
+        "quarantined",
+        "target.run_id = source.run_id",
+    ):
+        assert token in replay_source, token
+    prepare_source: str = text("Prepare_Replay")
+    for token in (
+        "def manifest_expectation(",
+        "def provenance_path(",
+        "os.replace(temporary, destination)",
+        "provenance.json",
+        "etag",
+        "size_bytes",
+        "reused",
+    ):
+        assert token in prepare_source, token
+
+
+def test_validate_replay_compares_canonical_rows_without_rounding() -> None:
+    """Replay silver validation is row-level on all canonical columns."""
+    source: str = text("Validate_Replay")
+    assert "def silver_rows(" in source
+    assert "exceptAll" in source
+    assert "silver_aggregate" not in source
+    assert "validate_table_suffix" in source
+    assert "SOURCE_WORKSPACE" in source

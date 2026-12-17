@@ -897,10 +897,14 @@ Measured on the full critical path: 262,816 hourly rows, 10,952 daily rows, 1,83
 spring-gap rows.
 
 Idempotency: every table is a full overwrite. Rebuilding gold is expected and safe because silver
-and the reference data are the source of truth. The full build measured ~4 minutes on the trial
-capacity; the expensive part is the one-time hourly aggregation over silver. Feature-only iteration
-can later add a stage switch that rebuilds `gold_features` from the persisted `gold_demand_hourly`;
-the initial contract keeps one single-pass notebook.
+and the reference data are the source of truth: the builder extends the configured grid to the
+latest `year_month` in silver so replay-produced months are rebuilt consistently, and it fails
+before writing when any expected service-month is missing (no silent zero-fill of uncovered
+coverage). The replay path updates both `gold_demand_hourly` and `gold_demand_daily`; replay
+windows crossing a DST transition are refused explicitly. The full build measured ~4 minutes on
+the trial capacity; the expensive part is the one-time hourly aggregation over silver.
+Feature-only iteration can later add a stage switch that rebuilds `gold_features` from the
+persisted `gold_demand_hourly`; the initial contract keeps one single-pass notebook.
 
 Holiday and UNGA-week features are not in this contract: there is no committed holiday calendar
 yet, and adding one is a reference-data decision. The calendar fields currently shipped are

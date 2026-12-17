@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
@@ -62,7 +63,7 @@ MONITORING_COLUMNS: tuple[str, ...] = (
     "run_id",
     "created_at",
 )
-WATERMARK_COLUMNS: tuple[str, ...] = (
+WATERMARK_REQUIRED_COLUMNS: tuple[str, ...] = (
     "origin",
     "data_through",
     "issued_at",
@@ -72,10 +73,14 @@ WATERMARK_COLUMNS: tuple[str, ...] = (
     "lease_owner",
     "lease_until",
 )
+WATERMARK_OPTIONAL_COLUMNS: tuple[str, ...] = ("clock_source", "issued_wall_at")
+WATERMARK_COLUMNS: tuple[str, ...] = WATERMARK_REQUIRED_COLUMNS + WATERMARK_OPTIONAL_COLUMNS
 LEVELS: tuple[str, ...] = ("hour", "day", "week")
 VIEWS: tuple[str, ...] = ("Forecast", "Accuracy", "Monitoring")
 SERIES_ORDER: tuple[str, ...] = ("total", "yellow", "green", "fhv", "fhvhv")
 LAG_ALERT_MINUTES: int = 90
+WALL_STALE_MINUTES: int = 90
+MONITORING_LOOKBACK_DAYS: int = 35
 ACCURACY_COLUMNS: tuple[str, ...] = (
     "y",
     "y_hat",
@@ -117,8 +122,11 @@ _ACTUAL_ROWS_TEMPLATE = """
     WHERE pickup_hour >= :start_local AND pickup_hour < :end_local
     ORDER BY pickup_hour, service
 """
-_MONITORING_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY window_end"
-_WATERMARK_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY origin DESC"
+_MONITORING_LATEST_TEMPLATE = "SELECT MAX(window_end) FROM {table}"
+_MONITORING_WINDOWED_TEMPLATE = (
+    "SELECT {columns} FROM {table} WHERE window_end >= :cutoff ORDER BY window_end"
+)
+_WATERMARK_TEMPLATE = "SELECT * FROM {table} ORDER BY origin DESC"
 
 
 def qualified_table(name: str, schema: str = DEFAULT_SCHEMA) -> str:
@@ -194,7 +202,7 @@ def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCH
     return [row[0] for row in rows[:limit]]
 
 
-def _to_new_york_naive(values: pd.Series) -> pd.Series:
+def to_new_york_naive(values: pd.Series) -> pd.Series:
     """Convert UTC timestamps to naive New York wall time.
 
     Args:
@@ -205,6 +213,18 @@ def _to_new_york_naive(values: pd.Series) -> pd.Series:
     """
     stamps: pd.Series = pd.to_datetime(values, utc=True, errors="coerce")
     return stamps.dt.tz_convert(NEW_YORK_TIMEZONE).dt.tz_localize(None)
+
+
+def _to_new_york_naive(values: pd.Series) -> pd.Series:
+    """Backward-compatible private alias for :func:`to_new_york_naive`.
+
+    Args:
+        values: UTC timestamp-like values.
+
+    Returns:
+        Naive New York timestamps.
+    """
+    return to_new_york_naive(values)
 
 
 def _localize_prediction_times(frame: pd.DataFrame) -> pd.DataFrame:
@@ -347,11 +367,12 @@ def load_actuals(
     actuals = actuals.dropna(subset=["pickup_hour", "trips"])
     if actuals.empty:
         return empty
+    actuals["hour_bucket"] = actuals["pickup_hour"].dt.floor("h")
     actuals_by_series: dict[str, pd.Series] = {
-        "total": actuals.groupby("pickup_hour")["trips"].sum().sort_index()
+        "total": actuals.groupby("hour_bucket")["trips"].sum().sort_index()
     }
     for service, group in actuals.groupby("service", sort=False):
-        actuals_by_series[str(service)] = group.groupby("pickup_hour")["trips"].sum().sort_index()
+        actuals_by_series[str(service)] = group.groupby("hour_bucket")["trips"].sum().sort_index()
     outputs: list[pd.DataFrame] = []
     for series_name, group in windows.groupby("series", sort=False):
         hourly: pd.Series | None = actuals_by_series.get(str(series_name))
@@ -364,8 +385,14 @@ def load_actuals(
         sums = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
         observed_start: pd.Timestamp = index.min()
         observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
-        covered: pd.Series = (group["start_local"] >= observed_start) & (
-            group["end_local"] <= observed_end
+        expected_hours: pd.Series = (
+            (group["end_local"] - group["start_local"]).dt.total_seconds() // 3600
+        ).astype(int)
+        present_hours: pd.Series = pd.Series(right - left, index=group.index, dtype="int64")
+        covered: pd.Series = (
+            (group["start_local"] >= observed_start)
+            & (group["end_local"] <= observed_end)
+            & (present_hours == expected_hours)
         )
         selected: pd.DataFrame = group.loc[covered, ["origin", "series", "level", "h"]].copy()
         selected["y"] = sums[covered.to_numpy()]
@@ -408,27 +435,40 @@ def attach_actuals(predictions: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataF
     return merged
 
 
-def load_monitoring(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
-    """Load the persisted monitoring windows.
+def load_monitoring(
+    engine: Engine,
+    *,
+    schema: str = DEFAULT_SCHEMA,
+    lookback_days: int = MONITORING_LOOKBACK_DAYS,
+) -> pd.DataFrame:
+    """Load monitoring windows inside the current lookback from the latest window.
 
     Args:
         engine: SQLAlchemy engine that exposes ``gold_monitoring``.
         schema: Schema that holds the table.
+        lookback_days: Days before the latest window to include.
 
     Returns:
-        The monitoring rows in stable column order; empty when there are none.
+        The scoped monitoring rows in stable column order; empty when none.
 
     Raises:
-        ValueError: If the schema is invalid or a required column is missing.
+        ValueError: If the schema or lookback is invalid or a required column is missing.
     """
-    query = text(
-        _MONITORING_TEMPLATE.format(
-            columns=", ".join(MONITORING_COLUMNS),
-            table=qualified_table(MONITORING_TABLE, schema),
-        )
-    )
+    if lookback_days < 1:
+        raise ValueError("lookback_days must be at least 1")
+    table: str = qualified_table(MONITORING_TABLE, schema)
+    columns: str = ", ".join(MONITORING_COLUMNS)
     with engine.connect() as connection:
-        frame: pd.DataFrame = pd.read_sql(query, connection)
+        latest: Any = connection.execute(
+            text(_MONITORING_LATEST_TEMPLATE.format(table=table))
+        ).scalar()
+        if latest is None:
+            return pd.DataFrame(columns=list(MONITORING_COLUMNS))
+        cutoff: pd.Timestamp = pd.to_datetime(latest) - pd.Timedelta(lookback_days, unit="D")
+        query = text(_MONITORING_WINDOWED_TEMPLATE.format(columns=columns, table=table))
+        frame: pd.DataFrame = pd.read_sql(
+            query, connection, params={"cutoff": cutoff.strftime("%Y-%m-%d %H:%M:%S")}
+        )
     if frame.empty:
         return pd.DataFrame(columns=list(MONITORING_COLUMNS))
     missing: set[str] = set(MONITORING_COLUMNS) - set(frame.columns)
@@ -440,6 +480,10 @@ def load_monitoring(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataF
 def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
     """Load the serving watermark rows, newest origin first.
 
+    Older rows or tables created before the wall-clock metadata columns existed
+    are returned with ``clock_source`` and ``issued_wall_at`` as ``None`` so the
+    UI can degrade gracefully.
+
     Args:
         engine: SQLAlchemy engine that exposes ``forecast_watermark``.
         schema: Schema that holds the table.
@@ -448,21 +492,19 @@ def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFr
         The watermark rows in stable column order; empty when there are none.
 
     Raises:
-        ValueError: If the schema is invalid or a required column is missing.
+        ValueError: If the schema is invalid or a required base column is missing.
     """
-    query = text(
-        _WATERMARK_TEMPLATE.format(
-            columns=", ".join(WATERMARK_COLUMNS),
-            table=qualified_table(WATERMARK_TABLE, schema),
-        )
-    )
+    table: str = qualified_table(WATERMARK_TABLE, schema)
     with engine.connect() as connection:
-        frame: pd.DataFrame = pd.read_sql(query, connection)
+        frame: pd.DataFrame = pd.read_sql(text(_WATERMARK_TEMPLATE.format(table=table)), connection)
     if frame.empty:
         return pd.DataFrame(columns=list(WATERMARK_COLUMNS))
-    missing: set[str] = set(WATERMARK_COLUMNS) - set(frame.columns)
+    missing: set[str] = set(WATERMARK_REQUIRED_COLUMNS) - set(frame.columns)
     if missing:
         raise ValueError(f"missing watermark columns: {sorted(missing)}")
+    for column in WATERMARK_OPTIONAL_COLUMNS:
+        if column not in frame.columns:
+            frame[column] = None
     return frame.loc[:, list(WATERMARK_COLUMNS)].reset_index(drop=True)
 
 
@@ -689,14 +731,37 @@ def query_params_for_state(state: Mapping[str, Any]) -> dict[str, str]:
     return params
 
 
-def summarize_monitoring(frame: pd.DataFrame) -> dict[str, Any]:
-    """Summarize a monitoring window table for the dashboard panel.
+def latest_monitoring(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return the latest monitoring window per series.
 
     Args:
         frame: Rows from :func:`load_monitoring`.
 
     Returns:
-        Window count, alert and data-quality counts, derived
+        One row per series (the latest by ``window_end``/``window_start``),
+        ordered by series.
+    """
+    if frame.empty:
+        return frame.copy()
+    order_column: str = "window_end" if "window_end" in frame.columns else "window_start"
+    ordered: pd.DataFrame = frame.assign(
+        _order=pd.to_datetime(frame[order_column], errors="coerce")
+    ).sort_values(["series", "_order"], kind="mergesort")
+    latest: pd.DataFrame = ordered.groupby("series", sort=False).tail(1)
+    return latest.drop(columns=["_order"]).reset_index(drop=True)
+
+
+def summarize_monitoring(frame: pd.DataFrame) -> dict[str, Any]:
+    """Summarize the current monitoring state for the dashboard panel.
+
+    Alert and data-quality counts reflect only the latest state per series, not
+    any historical breach retained in the lookback.
+
+    Args:
+        frame: Rows from :func:`load_monitoring`, already scoped to the lookback.
+
+    Returns:
+        Window count, latest-state alert and data-quality counts, derived
         ``retrain_requested`` and the latest window end.
     """
     if frame.empty:
@@ -707,8 +772,13 @@ def summarize_monitoring(frame: pd.DataFrame) -> dict[str, Any]:
             "retrain_requested": False,
             "latest_window": None,
         }
-    alerts: pd.Series = frame.get("alert", pd.Series(False, index=frame.index)).fillna(False)
-    dq_alerts: pd.Series = frame.get("dq_alert", pd.Series(False, index=frame.index)).fillna(False)
+    latest_rows: pd.DataFrame = latest_monitoring(frame)
+    alerts: pd.Series = latest_rows.get("alert", pd.Series(False, index=latest_rows.index)).fillna(
+        False
+    )
+    dq_alerts: pd.Series = latest_rows.get(
+        "dq_alert", pd.Series(False, index=latest_rows.index)
+    ).fillna(False)
     end_column: str = "window_end" if "window_end" in frame.columns else "window_start"
     latest: Any = pd.to_datetime(frame[end_column]).max()
     return {
@@ -717,6 +787,76 @@ def summarize_monitoring(frame: pd.DataFrame) -> dict[str, Any]:
         "dq_alerts": int(dq_alerts.astype(bool).sum()),
         "retrain_requested": bool(alerts.astype(bool).any()),
         "latest_window": None if pd.isna(latest) else latest.isoformat(),
+    }
+
+
+def _utc_timestamp(value: Any) -> pd.Timestamp | None:
+    """Parse a watermark timestamp as UTC-aware, returning ``None`` if absent.
+
+    Args:
+        value: Timestamp-like scalar or ``None``.
+
+    Returns:
+        The UTC-aware timestamp, or ``None`` when missing or unparseable.
+    """
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    parsed: pd.Timestamp = pd.to_datetime(value, errors="coerce", utc=True)
+    return None if pd.isna(parsed) else parsed
+
+
+def watermark_freshness(
+    latest: Mapping[str, Any] | None,
+    *,
+    now: datetime | pd.Timestamp | None = None,
+) -> dict[str, Any]:
+    """Compute wall-clock freshness and replay-clock metadata from a watermark row.
+
+    The stored ``lag_minutes`` measures the replay-relative lag; staleness here
+    is independent wall-clock age since the forecast was actually produced.
+    Rows from before the schema extension fall back to ``issued_at`` and are
+    flagged ``legacy`` so the UI degrades gracefully.
+
+    Args:
+        latest: Latest watermark row as a mapping, or ``None`` when unavailable.
+        now: Current wall-clock instant; defaults to the current UTC time.
+
+    Returns:
+        Mapping with ``clock_source``, ``wall_issued_at`` (ISO string or None),
+        ``age_minutes`` (float or None), ``stale`` and ``legacy``.
+    """
+    clock_source: str = "unknown"
+    wall_issued: pd.Timestamp | None = None
+    legacy: bool = False
+    if latest is not None:
+        source_value: Any = latest.get("clock_source")
+        if isinstance(source_value, str) and source_value.strip():
+            clock_source = source_value.strip()
+        wall_issued = _utc_timestamp(latest.get("issued_wall_at"))
+        if wall_issued is None:
+            wall_issued = _utc_timestamp(latest.get("issued_at"))
+            legacy = wall_issued is not None
+    current_raw: pd.Timestamp = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+    current: pd.Timestamp = (
+        current_raw.tz_localize("UTC")
+        if current_raw.tzinfo is None
+        else current_raw.tz_convert("UTC")
+    )
+    age_minutes: float | None = None
+    if wall_issued is not None:
+        age_minutes = max(0.0, float((current - wall_issued).total_seconds() / 60.0))
+    stale: bool = True if age_minutes is None else age_minutes > WALL_STALE_MINUTES
+    return {
+        "clock_source": clock_source,
+        "wall_issued_at": None if wall_issued is None else wall_issued.isoformat(),
+        "age_minutes": age_minutes,
+        "stale": stale,
+        "legacy": legacy,
     }
 
 

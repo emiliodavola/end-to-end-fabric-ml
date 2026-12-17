@@ -45,7 +45,7 @@ Closes #
 - [ ] `uv run ruff format --check .`
 - [ ] `uv run mypy scripts src tests`
 - [ ] `uv run pytest`
-- [ ] `uv run pip-audit`
+- [ ] `uv run pip-audit` covers the full installed environment (forecast and app dependency groups)
 - [ ] `uv run pre-commit run --all-files` (includes gitleaks)
 - [ ] No secrets, tokens, or connection strings in the diff.
 - [ ] Commits are on a feature branch (never `main`) and are reviewable work units.

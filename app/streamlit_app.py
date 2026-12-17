@@ -23,12 +23,15 @@ The app authenticates with ``DefaultAzureCredential`` and a
 from __future__ import annotations
 
 import html
+import logging
 import os
 import struct
 import sys
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote_plus
 
 import altair as alt
 import pandas as pd
@@ -45,6 +48,11 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
 SCHEMA: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
+TOKEN_SCOPE: str = "https://database.windows.net/.default"
+POOL_RECYCLE_SECONDS: int = 1500
+LOCAL_TIMEZONE_LABEL: str = dashboard.NEW_YORK_TIMEZONE
+UTC_LABEL: str = "UTC"
+LOGGER: logging.Logger = logging.getLogger("fabric_forecast.dashboard")
 LEVELS: tuple[str, ...] = dashboard.LEVELS
 VIEWS: tuple[str, ...] = dashboard.VIEWS
 NUMERIC_COLUMNS: tuple[str, ...] = (
@@ -76,31 +84,107 @@ EURO_LABEL_EXPR: str = (
 )
 
 
-def _build_engine(server: str, database: str) -> Engine:
+@st.cache_resource
+def _credential() -> Any:
+    """Return the cached Azure credential used for SQL connections.
+
+    Returns:
+        The ``DefaultAzureCredential`` instance.
+    """
+    from azure.identity import DefaultAzureCredential
+
+    return DefaultAzureCredential()
+
+
+def _token_attrs(token: str) -> dict[int, bytes]:
+    """Build the ``attrs_before`` mapping that passes a SQL access token to ODBC.
+
+    Args:
+        token: Entra ID access token for the Fabric SQL endpoint.
+
+    Returns:
+        The pyodbc ``attrs_before`` mapping.
+    """
+    encoded: bytes = token.encode("utf-16-le")
+    return {1256: struct.pack(f"<I{len(encoded)}s", len(encoded), encoded)}
+
+
+def _connection_creator(connection_string: str, credential: Any) -> Any:
+    """Return a SQLAlchemy creator that refreshes the access token per connection.
+
+    Args:
+        connection_string: ODBC connection string without credentials.
+        credential: Cached Azure credential object.
+
+    Returns:
+        A zero-argument callable opening a DBAPI connection.
+    """
+
+    def create_connection() -> Any:
+        token: str = str(credential.get_token(TOKEN_SCOPE).token)
+        return _open_connection(connection_string, token)
+
+    return create_connection
+
+
+def _open_connection(connection_string: str, token: str) -> Any:
+    """Open a pyodbc connection with a fresh access token.
+
+    Args:
+        connection_string: ODBC connection string.
+        token: Fresh access token.
+
+    Returns:
+        The pyodbc connection.
+    """
+    import pyodbc
+
+    return pyodbc.connect(connection_string, attrs_before=_token_attrs(token))
+
+
+def _build_engine(
+    server: str,
+    database: str,
+    *,
+    credential: Any | None = None,
+) -> Engine:
     """Build a SQLAlchemy engine for a Fabric SQL endpoint.
+
+    The token is fetched inside the SQLAlchemy ``creator`` hook, so every new
+    pooled connection gets a fresh token while the credential object itself is
+    cached. ``pool_pre_ping`` and ``pool_recycle`` avoid stale connections.
 
     Args:
         server: Endpoint host.
         database: Lakehouse database name.
+        credential: Optional credential object; defaults to the cached one.
 
     Returns:
         The engine.
     """
-    from azure.identity import DefaultAzureCredential
     from sqlalchemy import create_engine
 
     driver: str = os.environ.get("FABRIC_SQL_DRIVER", "ODBC Driver 18 for SQL Server")
-    token: str = DefaultAzureCredential().get_token("https://database.windows.net/.default").token
-    encoded: bytes = token.encode("utf-16-le")
-    attrs: dict[int, bytes] = {1256: struct.pack(f"<I{len(encoded)}s", len(encoded), encoded)}
     connection_string: str = (
         f"DRIVER={{{driver}}};SERVER={server};DATABASE={database};"
         "Encrypt=yes;TrustServerCertificate=no"
     )
+    credential_object: Any = credential if credential is not None else _credential()
     return create_engine(
-        f"mssql+pyodbc:///?odbc_connect={quote_plus(connection_string)}",
-        connect_args={"attrs_before": attrs},
+        "mssql+pyodbc://",
+        creator=_connection_creator(connection_string, credential_object),
+        pool_pre_ping=True,
+        pool_recycle=POOL_RECYCLE_SECONDS,
     )
+
+
+def dispose_engines() -> None:
+    """Dispose the cached engine pools so the next query opens fresh connections."""
+    for getter in (engine, gold_engine):
+        try:
+            getter().dispose()
+        except Exception:
+            continue
 
 
 def fabric_engine() -> Engine:
@@ -252,20 +336,183 @@ def format_percent(value: float) -> str:
 
 
 def format_timestamp(value: Any) -> str:
-    """Format a timestamp for metadata and monitoring display.
+    """Format a timestamp as an explicitly labeled UTC value.
 
     Args:
-        value: Timestamp-like scalar.
+        value: Timestamp-like scalar (naive values are interpreted as UTC).
 
     Returns:
-        A compact UTC string or ``-``.
+        A compact ``YYYY-MM-DD HH:MM UTC`` string or ``-``.
     """
-    if value is None or pd.isna(value):
+    if value is None:
         return "-"
-    parsed: pd.Timestamp = pd.to_datetime(value, errors="coerce")
+    try:
+        if pd.isna(value):
+            return "-"
+    except (TypeError, ValueError):
+        return "-"
+    parsed: pd.Timestamp = pd.to_datetime(value, errors="coerce", utc=True)
     if pd.isna(parsed):
         return "-"
-    return parsed.strftime("%Y-%m-%d %H:%M UTC")
+    return parsed.tz_convert(UTC_LABEL).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def format_local_timestamp(value: Any) -> str:
+    """Format a UTC timestamp in America/New_York with an explicit label.
+
+    Args:
+        value: UTC timestamp-like scalar.
+
+    Returns:
+        A compact labeled local timestamp or ``-``.
+    """
+    if value is None:
+        return "-"
+    try:
+        if pd.isna(value):
+            return "-"
+    except (TypeError, ValueError):
+        return "-"
+    parsed: pd.Timestamp = pd.to_datetime(value, errors="coerce", utc=True)
+    if pd.isna(parsed):
+        return "-"
+    return parsed.tz_convert(LOCAL_TIMEZONE_LABEL).strftime("%Y-%m-%d %H:%M %Z")
+
+
+@dataclass(frozen=True)
+class DashboardError:
+    """A sanitized user-facing error with a server-log correlation reference.
+
+    Attributes:
+        category: Failure category (``configuration``, ``missing_table``,
+            ``authentication``, ``endpoint`` or ``unknown``).
+        message: Sanitized guidance safe to render publicly.
+        reference: Correlation identifier also logged server-side.
+    """
+
+    category: str
+    message: str
+    reference: str
+
+
+_CATEGORY_MESSAGES: dict[str, str] = {
+    "configuration": (
+        "The SQL endpoint is not configured. Set FABRIC_SQL_SERVER and "
+        "FABRIC_SQL_DATABASE (and the optional FABRIC_GOLD_SQL_* variables), "
+        "then reload the page."
+    ),
+    "missing_table": (
+        "The configured SQL endpoint does not expose a required forecast table. "
+        "Verify the SQL database, schema and that the gold tables are published."
+    ),
+    "authentication": (
+        "Authentication to the SQL endpoint failed. Check the service principal "
+        "credentials and workspace permissions."
+    ),
+    "endpoint": (
+        "The SQL endpoint could not be reached. Check the Fabric SQL server host "
+        "and network connectivity, then try Refresh data."
+    ),
+    "unknown": "The request could not be completed. Try Refresh data in a moment.",
+}
+
+
+def classify_exception(exc: BaseException) -> str:
+    """Classify an exception into a user-facing failure category.
+
+    Args:
+        exc: The caught exception (inspected server-side only).
+
+    Returns:
+        One of ``configuration``, ``missing_table``, ``authentication``,
+        ``endpoint`` or ``unknown``.
+    """
+    if isinstance(exc, KeyError):
+        return "configuration"
+    text: str = str(exc).lower()
+    if any(
+        marker in text
+        for marker in (
+            "invalid object name",
+            "does not exist",
+            "no such table",
+            "42s02",
+        )
+    ):
+        return "missing_table"
+    if any(
+        marker in text
+        for marker in (
+            "login failed",
+            "aadsts",
+            "authentication",
+            "failed to retrieve a token",
+            "invalid client secret",
+            "invalid_client",
+            "unauthorized",
+            "401",
+            "credentials",
+        )
+    ):
+        return "authentication"
+    if any(
+        marker in text
+        for marker in (
+            "timed out",
+            "timeout",
+            "could not connect",
+            "unable to connect",
+            "couldn't connect",
+            "server not found",
+            "name or service",
+            "can't open",
+            "cannot open",
+            "08001",
+            "hyt00",
+            "connection",
+            "network",
+        )
+    ):
+        return "endpoint"
+    return "unknown"
+
+
+def safe_error(exc: BaseException, *, context: str) -> DashboardError:
+    """Log an exception server-side and return sanitized user guidance.
+
+    Args:
+        exc: Caught exception.
+        context: Short internal description of the failed operation.
+
+    Returns:
+        The sanitized :class:`DashboardError` with a correlation reference.
+    """
+    reference: str = uuid.uuid4().hex[:12]
+    category: str = classify_exception(exc)
+    LOGGER.error(
+        "dashboard error reference=%s category=%s context=%s",
+        reference,
+        category,
+        context,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    message: str = f"{_CATEGORY_MESSAGES[category]} Reference: {reference}."
+    return DashboardError(category=category, message=message, reference=reference)
+
+
+def _no_overlap_message(origin: Any) -> str:
+    """Build the no-overlap actuals message without hardcoded replay dates.
+
+    Args:
+        origin: Selected origin timestamp.
+
+    Returns:
+        The dynamic user-facing message.
+    """
+    return (
+        f"No overlapping actuals for origin {format_timestamp(origin)} yet. "
+        "Actuals appear when gold_demand_hourly finalizes the forecast window."
+    )
 
 
 def render_chips(items: list[tuple[str, str]]) -> None:
@@ -350,6 +597,73 @@ def _display_frame(rows: pd.DataFrame) -> pd.DataFrame:
     return display
 
 
+def series_y_domain(rows: pd.DataFrame) -> tuple[float, float]:
+    """Compute a readable per-series y domain from forecast, bounds and actuals.
+
+    Args:
+        rows: Rows for one series at one level.
+
+    Returns:
+        ``(low, high)`` covering all displayed numeric columns.
+    """
+    values: list[float] = []
+    for column in ("lo_90", "lo_85", "y_hat", "hi_85", "hi_90", "y_hat_compare", "y"):
+        if column not in rows.columns:
+            continue
+        numeric: pd.Series = pd.to_numeric(rows[column], errors="coerce").dropna()
+        values.extend(float(value) for value in numeric.tolist())
+    if not values:
+        return 0.0, 1.0
+    low: float = min(0.0, min(values))
+    high: float = max(values)
+    if high <= low:
+        high = low + 1.0
+    return low, high
+
+
+def series_rows_for_display(
+    level_frame: pd.DataFrame,
+    *,
+    series_name: str,
+    level: str,
+    actuals_frame: pd.DataFrame | None,
+    secondary_frame: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Prepare one series' rows for a small multiple with actuals and comparison.
+
+    Args:
+        level_frame: Primary-origin rows at the selected level.
+        series_name: Series to select.
+        level: Selected level.
+        actuals_frame: Optional actuals frame.
+        secondary_frame: Optional comparison-origin predictions.
+
+    Returns:
+        Rows sorted by horizon with optional ``y``, ``y_hat_compare`` and
+        ``delta`` columns.
+    """
+    rows: pd.DataFrame = (
+        level_frame.loc[level_frame["series"] == series_name]
+        .sort_values("h")
+        .reset_index(drop=True)
+    )
+    if actuals_frame is not None:
+        rows = dashboard.attach_actuals(rows, actuals_frame)
+    else:
+        rows = rows.assign(y=float("nan"))
+    if secondary_frame is not None:
+        secondary: pd.DataFrame = (
+            secondary_frame.loc[
+                (secondary_frame["series"] == series_name) & (secondary_frame["level"] == level)
+            ]
+            .sort_values("h")
+            .reset_index(drop=True)
+        )
+        if not secondary.empty:
+            rows = dashboard.compare_origins(rows, secondary, keys=["h"])
+    return rows
+
+
 def _y_channel(
     field: str, *, title: str, axis: alt.Axis, y_domain: tuple[float, float] | None
 ) -> Any:
@@ -399,7 +713,11 @@ def build_forecast_chart(
     x_axis: alt.Axis = alt.Axis(format=x_format, labelAngle=-30, tickCount=14, title=x_title)
     x: alt.X = alt.X("target_start_local:T", title=x_title, axis=x_axis)
     tooltip: list[alt.Tooltip] = [
-        alt.Tooltip("target_start_local:T", title="Local time", format="%d %b %H:%M"),
+        alt.Tooltip(
+            "target_start_local:T",
+            title=f"{LOCAL_TIMEZONE_LABEL} time",
+            format="%d %b %H:%M",
+        ),
         alt.Tooltip("h:Q", title="h", format="d"),
         alt.Tooltip("y_hat_label:N", title="Forecast"),
         alt.Tooltip("lo_85_label:N", title="85% low"),
@@ -599,32 +917,20 @@ def render_forecast_table(
         )
 
 
-def _safe_actuals(origin: object) -> tuple[pd.DataFrame | None, str | None]:
+def _safe_actuals(origin: object) -> tuple[pd.DataFrame | None, DashboardError | None]:
     """Load actuals for one origin without breaking the page.
 
     Args:
         origin: Selected origin.
 
     Returns:
-        ``(frame, error)``; ``frame`` is ``None`` when the query failed.
+        ``(frame, error)``; ``frame`` is ``None`` when the query failed and
+        ``error`` carries the sanitized failure classification.
     """
     try:
         return load_actuals(origin), None
     except Exception as exc:
-        return None, str(exc)
-
-
-def _actual_rows_error() -> str:
-    """Return the guidance shown when the actuals endpoint is unavailable.
-
-    Returns:
-        The guidance text.
-    """
-    return (
-        "Actuals are unavailable on this connection. Configure "
-        "`FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE` (for example the `lh_gold` "
-        "endpoint) to enable the overlay, accuracy metrics and comparison metrics."
-    )
+        return None, safe_error(exc, context="load actuals")
 
 
 def _sync_query_params(
@@ -671,23 +977,26 @@ def _compare_origin_select(
     Returns:
         The selected comparison origin, or ``None``.
     """
-    options: list[str] = [str(origin) for origin in origins if str(origin) != str(selected_origin)]
+    options: list[object] = [origin for origin in origins if str(origin) != str(selected_origin)]
     if not options:
         st.caption("Only one origin is available to compare.")
         return None
-    labels: list[str] = ["None", *options]
-    default_label: str = str(state.get("origin2")) if state.get("origin2") is not None else "None"
-    if default_label not in labels:
-        default_label = "None"
-    selected_label: str = st.selectbox(
+    choices: list[object | None] = [None, *options]
+    default_value: object | None = state.get("origin2")
+    default_index: int = 0
+    if default_value is not None:
+        for index, option in enumerate(choices):
+            if option is not None and str(option) == str(default_value):
+                default_index = index
+                break
+    selected: object | None = st.selectbox(
         "Second origin",
-        labels,
-        index=labels.index(default_label),
+        choices,
+        index=default_index,
+        format_func=lambda value: "None" if value is None else format_timestamp(value),
         key="compare_origin_select",
     )
-    if selected_label == "None":
-        return None
-    return next((origin for origin in origins if str(origin) == selected_label), None)
+    return selected
 
 
 def render_forecast_view(
@@ -749,59 +1058,66 @@ def render_forecast_view(
     )
     chart_rows: pd.DataFrame = rows_with_actual.copy()
     has_compare: bool = False
+    secondary_frame: pd.DataFrame | None = None
     if compare_origin is not None:
         try:
-            secondary_frame: pd.DataFrame = load(compare_origin)
+            secondary_data: pd.DataFrame = load(compare_origin)
         except Exception as exc:
-            st.warning(f"Cannot load comparison origin {compare_origin}: {exc}")
+            st.warning(safe_error(exc, context="load comparison origin").message)
         else:
+            secondary_frame = secondary_data
             secondary: pd.DataFrame = (
-                secondary_frame.loc[
-                    (secondary_frame["series"] == active_series)
-                    & (secondary_frame["level"] == selected_level)
+                secondary_data.loc[
+                    (secondary_data["series"] == active_series)
+                    & (secondary_data["level"] == selected_level)
                 ]
                 .sort_values("h")
                 .reset_index(drop=True)
             )
             if secondary.empty:
                 st.info(
-                    f"Comparison origin {compare_origin} has no {active_series} "
-                    f"{selected_level} rows."
+                    f"Comparison origin {format_timestamp(compare_origin)} has no "
+                    f"{active_series} {selected_level} rows."
                 )
             else:
                 chart_rows = dashboard.compare_origins(chart_rows, secondary, keys=["h"])
                 has_compare = bool(chart_rows["y_hat_compare"].notna().any())
 
+    axis_timezone_title: str = (
+        f"{LOCAL_TIMEZONE_LABEL} time"
+        if selected_level == "hour"
+        else f"{LOCAL_TIMEZONE_LABEL} date"
+    )
     render_kpis(rows, selected_level)
     if actuals_frame is None:
-        st.caption(_actual_rows_error())
+        st.caption(
+            _actuals_error.message if _actuals_error is not None else _CATEGORY_MESSAGES["unknown"]
+        )
     elif not rows_with_actual["y"].notna().any():
-        st.caption("No actuals yet for this origin (the replay clock ends at 2026-09-01).")
+        st.caption(_no_overlap_message(selected_origin))
 
     if show_all_series:
-        render_legend(has_actual=actuals_frame is not None, has_compare=False)
-        global_max: float = float(level_frame["hi_90"].max())
-        y_domain: tuple[float, float] = (0.0, global_max if pd.notna(global_max) else 1.0)
+        has_compare_all: bool = secondary_frame is not None
+        render_legend(has_actual=actuals_frame is not None, has_compare=has_compare_all)
         columns: list[Any] = list(st.columns(2, gap="medium"))
         for index, series_name in enumerate(series_available):
-            series_rows: pd.DataFrame = (
-                level_frame.loc[level_frame["series"] == series_name]
-                .sort_values("h")
-                .reset_index(drop=True)
+            series_rows: pd.DataFrame = series_rows_for_display(
+                level_frame,
+                series_name=series_name,
+                level=selected_level,
+                actuals_frame=actuals_frame,
+                secondary_frame=secondary_frame,
             )
-            if actuals_frame is not None:
-                series_rows = dashboard.attach_actuals(series_rows, actuals_frame)
-            else:
-                series_rows = series_rows.assign(y=float("nan"))
+            series_domain: tuple[float, float] = series_y_domain(series_rows)
             with columns[index % 2]:
                 chart = build_forecast_chart(
                     series_rows,
                     series=series_name,
-                    x_title="Local time" if selected_level == "hour" else "Local date",
+                    x_title=axis_timezone_title,
                     x_format="%H:%M" if selected_level == "hour" else "%d %b",
                     day_rules=selected_level == "hour",
                     height=SMALL_CHART_HEIGHT,
-                    y_domain=y_domain,
+                    y_domain=series_domain,
                 )
                 st.altair_chart(chart, width="stretch", key=f"small_chart_{series_name}")
     else:
@@ -809,7 +1125,7 @@ def render_forecast_view(
         chart = build_forecast_chart(
             chart_rows,
             series=active_series,
-            x_title="Local time" if selected_level == "hour" else "Local date",
+            x_title=axis_timezone_title,
             x_format="%H:%M" if selected_level == "hour" else "%d %b",
             day_rules=selected_level == "hour",
         )
@@ -818,7 +1134,7 @@ def render_forecast_view(
             deltas: pd.Series = chart_rows["delta"].dropna()
             if not deltas.empty:
                 st.caption(
-                    f"Comparison vs origin {compare_origin}: total delta "
+                    f"Comparison vs origin {format_timestamp(compare_origin)}: total delta "
                     f"{format_number(float(deltas.sum()))} · mean delta "
                     f"{format_number(float(deltas.mean()))} · max abs delta "
                     f"{format_number(float(deltas.abs().max()))} (comparison minus current)."
@@ -886,15 +1202,12 @@ def render_accuracy_view(
     )
     actuals_frame, actuals_error = _safe_actuals(selected_origin)
     if actuals_frame is None:
-        st.info(_actual_rows_error())
-        if actuals_error:
-            st.caption(f"Details: {actuals_error}")
+        st.info(
+            actuals_error.message if actuals_error is not None else _CATEGORY_MESSAGES["unknown"]
+        )
         return
     if actuals_frame.empty:
-        st.info(
-            "No overlapping actuals for this origin. The latest replay origin "
-            "(`2026-09-01 06:00`) has no future actuals yet."
-        )
+        st.info(_no_overlap_message(selected_origin))
         return
     joined: pd.DataFrame = dashboard.attach_actuals(rows, actuals_frame)
     joined = joined.dropna(subset=["y"])
@@ -925,7 +1238,7 @@ def render_accuracy_view(
 
     compare_origin: object | None = state.get("origin2")
     if compare_origin is not None:
-        st.markdown(f"**Delta vs origin {compare_origin}**")
+        st.markdown(f"**Delta vs origin {format_timestamp(compare_origin)}**")
         try:
             compare_frame: pd.DataFrame = load(compare_origin)
             compare_actuals: pd.DataFrame = load_actuals(compare_origin)
@@ -940,7 +1253,7 @@ def render_accuracy_view(
             compare_joined: pd.DataFrame = dashboard.attach_actuals(compare_rows, compare_actuals)
             compare_joined = compare_joined.dropna(subset=["y"])
         except Exception as exc:
-            st.info(f"Cannot evaluate comparison origin {compare_origin}: {exc}")
+            st.info(safe_error(exc, context="evaluate comparison origin").message)
         else:
             if compare_joined.empty:
                 st.info("The comparison origin has no overlapping actuals for this slice.")
@@ -981,6 +1294,58 @@ def render_accuracy_view(
         st.caption("Select a second origin in the Forecast view to compare metric deltas here.")
 
 
+def _render_metric_grid(items: list[tuple[str, str]], *, per_row: int = 5) -> None:
+    """Render metric cards in wrapped rows of ``per_row`` columns.
+
+    Args:
+        items: Label/value pairs.
+        per_row: Number of cards per row.
+    """
+    for start in range(0, len(items), per_row):
+        columns: list[Any] = list(st.columns(per_row, gap="small"))
+        for column, (label, value) in zip(columns, items[start : start + per_row], strict=False):
+            with column, st.container(border=True):
+                st.metric(label, value)
+
+
+def monitoring_latest_display(monitoring: pd.DataFrame) -> pd.DataFrame:
+    """Build the per-series latest monitoring table with UTC labels.
+
+    Args:
+        monitoring: Rows from ``dashboard.load_monitoring``.
+
+    Returns:
+        One display row per series with the current R_k, breach, alert and
+        data-quality status, excluding internal model/run identifiers.
+    """
+    latest: pd.DataFrame = dashboard.latest_monitoring(monitoring)
+    columns: list[str] = [
+        column
+        for column in (
+            "series",
+            "window_start",
+            "window_end",
+            "r_k",
+            "threshold",
+            "breach",
+            "alert",
+            "dq_alert",
+            "dq_reason",
+        )
+        if column in latest.columns
+    ]
+    display: pd.DataFrame = latest.loc[:, columns].copy()
+    for column in ("window_start", "window_end"):
+        if column in display.columns:
+            display[column] = pd.to_datetime(display[column]).dt.tz_localize("UTC")
+            display[column] = display[column].dt.strftime("%Y-%m-%d %H:%M UTC")
+    renames: dict[str, str] = {
+        "window_start": "window_start (UTC)",
+        "window_end": "window_end (UTC)",
+    }
+    return display.rename(columns=renames).reset_index(drop=True)
+
+
 def render_monitoring_view() -> None:
     """Render the Monitoring view."""
     st.subheader("Serving watermark")
@@ -988,62 +1353,94 @@ def render_monitoring_view() -> None:
         watermark: pd.DataFrame = load_watermark()
     except Exception as exc:
         watermark = pd.DataFrame(columns=list(dashboard.WATERMARK_COLUMNS))
-        watermark_error: str = str(exc)
+        watermark_error: DashboardError | None = safe_error(exc, context="load watermark")
     else:
-        watermark_error = ""
+        watermark_error = None
     if watermark.empty:
         st.info("`forecast_watermark` is unavailable or empty on this connection.")
-        if watermark_error:
-            st.caption(f"Details: {watermark_error}")
+        if watermark_error is not None:
+            st.caption(watermark_error.message)
     else:
         latest = watermark.iloc[0]
+        latest_mapping: Mapping[str, Any] = {str(key): value for key, value in latest.items()}
+        freshness: dict[str, Any] = dashboard.watermark_freshness(latest_mapping)
         lag: float = (
             float(latest["lag_minutes"]) if pd.notna(latest["lag_minutes"]) else float("nan")
         )
         lag_alert: bool = bool(pd.notna(lag) and lag > dashboard.LAG_ALERT_MINUTES)
-        columns: list[Any] = list(st.columns(5, gap="small"))
-        values: tuple[tuple[str, str], ...] = (
-            ("Origin", format_timestamp(latest["origin"])),
-            ("Data through", format_timestamp(latest["data_through"])),
+        age: float | None = freshness["age_minutes"]
+        values: list[tuple[str, str]] = [
+            ("Origin (UTC)", format_timestamp(latest["origin"])),
+            ("Data through (UTC)", format_timestamp(latest["data_through"])),
             ("Status", str(latest["status"])),
-            ("Lag (minutes)", format_decimal(lag, 0)),
-            ("Lag alert", "Yes" if lag_alert else "No"),
-        )
-        for column, (label, value) in zip(columns, values, strict=True):
-            with column, st.container(border=True):
-                st.metric(label, value)
+            ("Clock source", str(freshness["clock_source"])),
+            ("Wall issued (UTC)", format_timestamp(latest_mapping.get("issued_wall_at"))),
+            ("Wall age (minutes)", "-" if age is None else format_decimal(age, 0)),
+            ("Wall stale", "Yes" if freshness["stale"] else "No"),
+            ("Replay lag (minutes)", format_decimal(lag, 0)),
+            ("Replay lag alert", "Yes" if lag_alert else "No"),
+        ]
+        _render_metric_grid(values)
+        if freshness["stale"]:
+            st.warning(
+                "The serving watermark is stale by wall clock: no forecast has been issued "
+                "recently."
+            )
+        if freshness["legacy"]:
+            st.caption(
+                "This watermark row predates the wall-clock metadata columns; issued_at is "
+                "used as a fallback."
+            )
+        if str(freshness["clock_source"]).lower() == "replay":
+            st.info(
+                "Replay clock active: the issuance timestamps above reflect the simulated "
+                "replay slot, while wall-clock staleness is computed independently."
+            )
 
     st.subheader("Monitoring windows")
     try:
         monitoring: pd.DataFrame = load_monitoring()
     except Exception as exc:
         monitoring = pd.DataFrame(columns=list(dashboard.MONITORING_COLUMNS))
-        monitoring_error: str = str(exc)
+        monitoring_error: DashboardError | None = safe_error(exc, context="load monitoring")
     else:
-        monitoring_error = ""
+        monitoring_error = None
     if monitoring.empty:
         st.info("`gold_monitoring` is unavailable or empty on this connection.")
-        if monitoring_error:
-            st.caption(f"Details: {monitoring_error}")
+        if monitoring_error is not None:
+            st.caption(monitoring_error.message)
         return
     summary: dict[str, Any] = dashboard.summarize_monitoring(monitoring)
-    columns = list(st.columns(5, gap="small"))
-    values = (
+    values = [
         ("Windows", format_decimal(summary["windows"], 0)),
-        ("Alerts", format_decimal(summary["alerts"], 0)),
-        ("DQ alerts", format_decimal(summary["dq_alerts"], 0)),
+        ("Current alerts", format_decimal(summary["alerts"], 0)),
+        ("Current DQ alerts", format_decimal(summary["dq_alerts"], 0)),
         ("Retrain requested", "Yes" if summary["retrain_requested"] else "No"),
-        ("Latest window", format_timestamp(summary["latest_window"])),
-    )
-    for column, (label, value) in zip(columns, values, strict=True):
-        with column, st.container(border=True):
-            st.metric(label, value)
+        ("Latest window (UTC)", format_timestamp(summary["latest_window"])),
+    ]
+    _render_metric_grid(values)
     if summary["retrain_requested"]:
         st.warning("At least one series has an active monitoring alert; retraining is requested.")
-    display: pd.DataFrame = monitoring.sort_values("window_end", ascending=False).head(100).copy()
+    st.markdown("**Latest state by series**")
+    st.dataframe(monitoring_latest_display(monitoring), width="stretch", height=240)
+    display: pd.DataFrame = (
+        monitoring.sort_values("window_end", ascending=False)
+        .drop(columns=["model_uri", "run_id"], errors="ignore")
+        .head(100)
+        .copy()
+    )
     for column in ("window_start", "window_end", "created_at"):
         if column in display.columns:
-            display[column] = pd.to_datetime(display[column]).dt.strftime("%Y-%m-%d %H:%M")
+            display[column] = pd.to_datetime(display[column], utc=True).dt.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+    display = display.rename(
+        columns={
+            "window_start": "window_start (UTC)",
+            "window_end": "window_end (UTC)",
+            "created_at": "created_at (UTC)",
+        }
+    )
     st.dataframe(display, width="stretch", height=380)
 
 
@@ -1053,7 +1450,7 @@ def main() -> None:
     try:
         origins: list[object] = load_origins()
     except Exception as exc:
-        st.error(f"Cannot read the SQL endpoint: {exc}")
+        st.error(safe_error(exc, context="read origins from the SQL endpoint").message)
         st.stop()
         return
     if not origins:
@@ -1086,10 +1483,10 @@ def main() -> None:
             origin_labels.index(default_origin) if default_origin in origin_labels else 0
         )
         selected_origin: object = st.selectbox(
-            "Origin",
+            "Origin (UTC)",
             origins,
             index=origin_index,
-            format_func=str,
+            format_func=format_timestamp,
             key="origin_select",
         )
     with level_column:
@@ -1120,26 +1517,51 @@ def main() -> None:
     with refresh_column:
         if st.button("Refresh data", width="stretch", key="refresh_button"):
             st.cache_data.clear()
+            dispose_engines()
             st.rerun()
 
     try:
         frame: pd.DataFrame = load(selected_origin)
     except Exception as exc:
-        st.error(f"Cannot read the SQL endpoint: {exc}")
+        st.error(safe_error(exc, context="load predictions from the SQL endpoint").message)
         st.stop()
         return
     if frame.empty:
         st.warning("No reconciled rows in gold_predictions for this origin.")
         st.stop()
         return
-    updated_at: Any = pd.to_datetime(frame["created_at"], errors="coerce").max()
-    render_chips(
-        [
-            ("Origin", str(selected_origin)),
-            ("Model", str(frame["model_uri"].iloc[0])),
-            ("Updated", format_timestamp(updated_at)),
-        ]
+    updated_at: Any = pd.to_datetime(frame["created_at"], errors="coerce", utc=True).max()
+    latest_watermark: Mapping[str, Any] | None = None
+    try:
+        watermark_rows: pd.DataFrame = load_watermark()
+    except Exception as exc:
+        safe_error(exc, context="load watermark")
+        watermark_rows = pd.DataFrame(columns=list(dashboard.WATERMARK_COLUMNS))
+    if not watermark_rows.empty:
+        latest_watermark = {str(key): value for key, value in watermark_rows.iloc[0].items()}
+    freshness: dict[str, Any] = dashboard.watermark_freshness(latest_watermark)
+    updated_value: Any = (
+        freshness["wall_issued_at"] if freshness["wall_issued_at"] is not None else updated_at
     )
+    chip_items: list[tuple[str, str]] = [
+        ("Origin (UTC)", format_timestamp(selected_origin)),
+        ("Updated (UTC)", format_timestamp(updated_value)),
+    ]
+    if latest_watermark is not None:
+        chip_items.append(("Clock", str(freshness["clock_source"])))
+    render_chips(chip_items)
+    if freshness["stale"]:
+        age: float | None = freshness["age_minutes"]
+        st.warning(
+            "The latest forecast is stale by wall clock"
+            + (
+                f" (last issued {format_decimal(age, 0)} minutes ago)."
+                if age is not None
+                else " (no issuance timestamp available)."
+            )
+        )
+    if str(freshness["clock_source"]).lower() == "replay":
+        st.caption("Replay clock active; timestamps reflect the simulated replay slot.")
     _sync_query_params(
         origin=selected_origin,
         level=selected_level,

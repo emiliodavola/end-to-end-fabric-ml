@@ -39,6 +39,7 @@ from fabric_forecast.monitoring import (
     PromotionPolicy,
     aggregate_r_k,
     attach_lag7_baseline,
+    bootstrap_promotion_guard,
     calibration_r0,
     diebold_mariano,
     promotion_decision,
@@ -47,19 +48,22 @@ from fabric_forecast.monitoring import (
     window_relative_error,
 )
 from fabric_forecast.reconcile import cross_sectional_frame
-from fabric_forecast.series import build_model_series, filter_for_metrics
+from fabric_forecast.select import evaluate_reconciliation_levels, selection_ranking
+from fabric_forecast.series import assert_missing_hours, build_model_series, filter_for_metrics
 from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
     build_interval_report,
     build_interval_residuals,
     evaluate_base,
+    evaluate_interval_gates,
     fit_final,
     fit_selection,
     fit_weekly_lag_candidate,
     has_full_product_window,
     predict_window,
-    rolling_origin_mase,
+    promotion_with_interval_gates,
+    reconcile_validation_predictions,
     weekly_lag_present,
     window_frame,
 )
@@ -171,6 +175,29 @@ def tag_version(client: MlflowClient, version: int | str, key: str, value: str) 
         return
 
 
+def production_model_exists(client: MlflowClient) -> bool:
+    """Return whether a Production model version exists, failing closed on errors.
+
+    Args:
+        client: MLflow client.
+
+    Returns:
+        ``True`` when a Production version is found or the registry cannot be queried.
+    """
+    try:
+        versions = client.get_latest_versions(REGISTERED_MODEL, stages=["Production"])
+        return len(versions) > 0
+    except Exception:
+        try:
+            versions = client.search_model_versions(f"name='{REGISTERED_MODEL}'")
+            return any(
+                str(getattr(item, "current_stage", "")).lower() == "production"
+                for item in versions
+            )
+        except Exception:
+            return True
+
+
 def write_baseline(rows: pd.DataFrame) -> None:
     """Upsert the monitoring baseline by version, series and level.
 
@@ -208,18 +235,23 @@ def main() -> dict[str, Any]:
         .toPandas()
     )
     raw_series: pd.DataFrame = build_model_series(gold)
+    missing_counts: dict[str, int] = assert_missing_hours(
+        raw_series, max_missing_hours=config.max_missing_hours
+    )
+    print(f"missing hours by series: {missing_counts}")
     history: pd.DataFrame = filter_for_metrics(raw_series)
     history = cross_sectional_frame(
         history.loc[:, ["unique_id", "ds", "y"]], value_cols=("y",)
     ).rename(columns={"unique_id": "series"})
     baseline_source: pd.DataFrame = attach_lag7_baseline(history)
     val_predictions: dict[tuple[str, str], pd.DataFrame] = {}
+    selected_configs: dict[tuple[str, str], dict[str, Any]] = {}
     mlflow.set_experiment(EXPERIMENT)
 
     rows: list[dict[str, Any]] = []
     for scheme_name in config.selection.schemes:
         scheme = config.splits[scheme_name]
-        train = window_frame(scheme, raw_series, "train")[MODEL_COLUMNS]
+        train = filter_for_metrics(window_frame(scheme, raw_series, "train"))[MODEL_COLUMNS]
         val = filter_for_metrics(window_frame(scheme, raw_series, "val"))[MODEL_COLUMNS]
         auto = fit_selection(train, config, budget)
         selected = selected_configuration(auto)
@@ -228,58 +260,71 @@ def main() -> dict[str, Any]:
             metrics: dict[str, float] = evaluate_base(
                 fitted, val, train, model_name=model_name
             )
-            val_predictions[(scheme_name, family)] = predict_window(
-                fitted, val, model_name=model_name
-            )
-            rolling: float = rolling_origin_mase(
-                fitted,
-                train,
-                config,
-                model_name=model_name,
-                n_windows=budget.n_windows,
-            )
+            base_predictions = predict_window(fitted, val, model_name=model_name)
+            val_predictions[(scheme_name, family)] = base_predictions
+            selected_configs[(scheme_name, family)] = dict(selected.get(family, {}))
             weekly: bool = weekly_lag_present({family: selected.get(family, {})})
-            row: dict[str, Any] = {
-                "scheme": scheme_name,
-                "family": family,
-                "model": model_name,
-                "rolling_mase": rolling,
-                "weekly_lag": weekly,
-                **metrics,
-            }
-            rows.append(row)
-            with mlflow.start_run(run_name=f"select-{scheme_name}-{family}"):
-                mlflow.log_params(
-                    {
-                        "scheme": scheme_name,
-                        "family": family,
-                        "model": model_name,
-                        "smoke": str(SMOKE),
-                        "season_length": config.season_length,
-                        "raw_steps": config.raw_steps,
-                        "selected_config": json.dumps(
-                            selected.get(family, {}), default=str
-                        ),
-                    }
+            for reconciliation in config.selection.reconciliation:
+                reconciled = reconcile_validation_predictions(
+                    base_predictions, method=reconciliation
                 )
-                mlflow.log_metric("rolling_mase", rolling)
-                mlflow.log_metric("weekly_lag", float(weekly))
-                mlflow.log_metrics(
-                    {
-                        key: float(value)
-                        for key, value in metrics.items()
-                        if isinstance(value, (int, float))
-                    }
+                level_metrics: dict[str, float] = evaluate_reconciliation_levels(
+                    val[["unique_id", "ds", "y"]],
+                    reconciled,
+                    train,
+                    levels=config.selection.levels,
+                    primary_metric=config.selection.primary_metric,
                 )
-                mlflow.set_tag("stage", "selection")
+                row: dict[str, Any] = {
+                    "scheme": scheme_name,
+                    "family": family,
+                    "reconciliation": reconciliation,
+                    "model": model_name,
+                    "weekly_lag": weekly,
+                    **metrics,
+                    **level_metrics,
+                }
+                rows.append(row)
+                with mlflow.start_run(
+                    run_name=f"select-{scheme_name}-{family}-{reconciliation}"
+                ):
+                    mlflow.log_params(
+                        {
+                            "scheme": scheme_name,
+                            "family": family,
+                            "reconciliation": reconciliation,
+                            "model": model_name,
+                            "smoke": str(SMOKE),
+                            "season_length": config.season_length,
+                            "raw_steps": config.raw_steps,
+                            "selected_config": json.dumps(
+                                selected.get(family, {}), default=str
+                            ),
+                        }
+                    )
+                    mlflow.log_metric("weekly_lag", float(weekly))
+                    mlflow.log_metrics(
+                        {
+                            key: float(value)
+                            for key, value in {**metrics, **level_metrics}.items()
+                            if isinstance(value, (int, float))
+                        }
+                    )
+                    mlflow.set_tag("stage", "selection")
 
-    report: pd.DataFrame = pd.DataFrame(rows).sort_values("mase_mean").reset_index(drop=True)
+    report: pd.DataFrame = selection_ranking(
+        pd.DataFrame(rows),
+        primary_metric=config.selection.primary_metric,
+        levels=config.selection.levels,
+    )
     display(report)
     best: dict[str, Any] = report.iloc[0].to_dict()
     best_scheme_name: str = str(best["scheme"])
     best_family: str = str(best["family"])
+    best_reconciliation: str = str(best["reconciliation"])
+    best_selected: dict[str, Any] = selected_configs[(best_scheme_name, best_family)]
     best_scheme = config.splits[best_scheme_name]
-    train = window_frame(best_scheme, raw_series, "train")[MODEL_COLUMNS]
+    train = filter_for_metrics(window_frame(best_scheme, raw_series, "train"))[MODEL_COLUMNS]
     val = filter_for_metrics(window_frame(best_scheme, raw_series, "val"))[MODEL_COLUMNS]
     train_and_val = pd.concat([train, val], ignore_index=True)
 
@@ -287,11 +332,13 @@ def main() -> dict[str, Any]:
         train_and_val,
         config,
         budget,
-        models={best_family: default_models()[best_family]},
+        family=best_family,
+        selected=best_selected,
+        models=default_models(),
     )
-    champion = final.models_[best_family]
+    champion = final
     champion_name: str = next(iter(champion.models_))
-    final_selected = selected_configuration(final)
+    final_selected: dict[str, dict[str, Any]] = {best_family: best_selected}
     weekly = weekly_lag_present({best_family: final_selected.get(best_family, {})})
     candidate_used: bool = False
     if not weekly:
@@ -322,13 +369,17 @@ def main() -> dict[str, Any]:
                 "product_horizon": config.product_horizon,
                 "weekly_lag": str(weekly),
                 "candidate_used": str(candidate_used),
+                "reconciliation": best_reconciliation,
+                "final_refit_source": "selected_configuration",
                 "selected_config": json.dumps(
                     final_selected.get(best_family, {}), default=str
                 ),
             }
         )
+        mlflow.set_tag("reconciliation", best_reconciliation)
+        mlflow.set_tag("final_refit_source", "selected_configuration")
         mlflow.log_metric("val_mase_mean", float(best["mase_mean"]))
-        mlflow.log_metric("val_rolling_mase", float(best["rolling_mase"]))
+        mlflow.log_metric("selection_score", float(best["selection_score"]))
         model_info = mlforecast_flavor.log_model(
             model=champion,
             artifact_path="model",
@@ -340,8 +391,10 @@ def main() -> dict[str, Any]:
             versions = client.search_model_versions(f"name='{REGISTERED_MODEL}'")
             version = max(int(item.version) for item in versions)
         candidate_uri: str = f"models:/{REGISTERED_MODEL}/{version}"
+        tag_version(client, version, "reconciliation", best_reconciliation)
+        tag_version(client, version, "final_refit_source", "selected_configuration")
         loaded = mlforecast_flavor.load_model(model_uri=candidate_uri)
-        load_check = loaded.predict(171)
+        load_check = loaded.predict(config.raw_steps)
         mlflow.log_metric("load_check_rows", float(len(load_check)))
         mlflow.set_tag("candidate_uri", candidate_uri)
         calibration = build_calibration_frame(
@@ -351,9 +404,10 @@ def main() -> dict[str, Any]:
         run_id: str = run.info.run_id
 
     best_val = filter_for_metrics(window_frame(best_scheme, raw_series, "val"))
-    val_windows = monitoring_windows(
-        val_predictions[(best_scheme_name, best_family)], best_val, baseline_source
+    best_val_predictions = reconcile_validation_predictions(
+        val_predictions[(best_scheme_name, best_family)], method=best_reconciliation
     )
+    val_windows = monitoring_windows(best_val_predictions, best_val, baseline_source)
     baseline: pd.DataFrame = calibration_r0(val_windows)
     candidate_r: float = aggregate_r_k(val_windows)
     baseline_rows: pd.DataFrame = baseline.assign(
@@ -435,9 +489,37 @@ def main() -> dict[str, Any]:
             mlflow.set_tag("stage", "august-walk-forward")
             mlflow.set_tag("model_uri", candidate_uri)
 
+    interval_method: str = config.interval_calibration.method
+    candidate_interval_residuals: pd.DataFrame | None = None
+    candidate_interval_report: pd.DataFrame | None = None
+    interval_gates: dict[str, Any] | None = None
+    if interval_method != "legacy":
+        calibration_settings = config.interval_calibration
+        backtest_origins: int = 8 if SMOKE else calibration_settings.origins
+        candidate_interval_residuals = build_interval_residuals(
+            champion,
+            train_and_val,
+            config,
+            model_name=champion_name,
+            model_version=str(version),
+            interval_method=interval_method,
+            origins=backtest_origins,
+            refit_weeks=calibration_settings.refit_weeks,
+            run_id=run_id,
+        )
+        candidate_interval_report = build_interval_report(candidate_interval_residuals, config)
+        interval_gates = evaluate_interval_gates(candidate_interval_report)
+        print(f"interval calibration gates: {json.dumps(interval_gates, default=str)}")
+
     now: datetime = datetime.now(timezone.utc)
-    if not SMOKE and not serving_block.get("model_uri") and holdout_available:
-        decision: PromotionDecision = PromotionDecision("promote", "bootstrap")
+    bootstrap_decision: PromotionDecision | None = bootstrap_promotion_guard(
+        smoke=SMOKE,
+        serving_uri=str(serving_block.get("model_uri") or ""),
+        holdout_available=holdout_available,
+        production_exists=production_model_exists(client),
+    )
+    if bootstrap_decision is not None:
+        decision: PromotionDecision = bootstrap_decision
     else:
         decision = promotion_decision(
             challenger_r,
@@ -449,11 +531,15 @@ def main() -> dict[str, Any]:
             smoke=SMOKE,
             holdout_available=holdout_available,
         )
+    decision = promotion_with_interval_gates(decision, interval_gates)
 
     serving_uri = str(serving_block.get("model_uri") or "")
     candidate_block: dict[str, Any] = {
         "scheme": best_scheme_name,
         "family": best_family,
+        "reconciliation": best_reconciliation,
+        "selected_configuration": best_selected,
+        "final_refit_source": "selected_configuration",
         "model": champion_name,
         "weekly_lag": weekly,
         "candidate_used": candidate_used,
@@ -510,48 +596,31 @@ def main() -> dict[str, Any]:
             "alias_supported": alias_supported,
         }
 
-    interval_method: str = config.interval_calibration.method
     interval_residuals_written: bool = False
     interval_residual_rows: int = 0
     interval_report_rows: int = 0
     interval_calibration_version: str | None = None
+    interval_gates_passed: bool = True
     if interval_method != "legacy":
-        calibration_settings = config.interval_calibration
-        serving_version: str = str(champion_block.get("registered_version") or version)
-        serving_uri_for_intervals: str = str(
-            champion_block.get("model_uri") or candidate_uri
+        if candidate_interval_residuals is None or candidate_interval_report is None:
+            raise ValueError("the interval calibration report was not computed")
+        interval_residual_rows = len(candidate_interval_residuals)
+        interval_report_rows = len(candidate_interval_report)
+        interval_calibration_version = str(version)
+        interval_gates_passed = bool(
+            interval_gates is not None and interval_gates.get("passed", False)
         )
-        if str(version) == serving_version:
-            backtest_model = champion
-            backtest_model_name: str = champion_name
-        else:
-            backtest_model = mlforecast_flavor.load_model(
-                model_uri=serving_uri_for_intervals
-            )
-            backtest_model_name = next(iter(backtest_model.models_))
-        backtest_origins: int = 8 if SMOKE else calibration_settings.origins
-        residuals: pd.DataFrame = build_interval_residuals(
-            backtest_model,
-            train_and_val,
-            config,
-            model_name=backtest_model_name,
-            model_version=serving_version,
-            interval_method=interval_method,
-            origins=backtest_origins,
-            refit_weeks=calibration_settings.refit_weeks,
-            run_id=run_id,
-        )
-        interval_report: pd.DataFrame = build_interval_report(residuals, config)
-        interval_residual_rows = len(residuals)
-        interval_report_rows = len(interval_report)
-        interval_calibration_version = serving_version
         spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        spark.createDataFrame(residuals).write.mode("overwrite").partitionBy(
+        spark.createDataFrame(candidate_interval_residuals).write.mode("overwrite").partitionBy(
             "model_version", "interval_method"
         ).format("delta").saveAsTable("forecast_interval_residuals")
         interval_residuals_written = True
+        report_payload: dict[str, Any] = {
+            "gates": interval_gates,
+            "rows": candidate_interval_report.to_dict(orient="records"),
+        }
         with open(f"{RESULT_DIR}/interval_report.json", "w", encoding="utf-8") as handle:
-            json.dump(interval_report.to_dict(orient="records"), handle, indent=2, default=str)
+            json.dump(report_payload, handle, indent=2, default=str)
 
     summary: dict[str, Any] = {
         "status": "ok",
@@ -560,7 +629,14 @@ def main() -> dict[str, Any]:
             "smoke": SMOKE,
             "raw_steps": config.raw_steps,
             "product_horizon": config.product_horizon,
+            "primary_metric": config.selection.primary_metric,
+            "levels": list(config.selection.levels),
+            "reconciliation": list(config.selection.reconciliation),
         },
+        "selection_score": float(best["selection_score"]),
+        "selected_configuration": best_selected,
+        "final_refit_source": "selected_configuration",
+        "reconciliation": best_reconciliation,
         "report": report.to_dict(orient="records"),
         "champion": champion_block,
         "candidate": candidate_block,
@@ -568,10 +644,13 @@ def main() -> dict[str, Any]:
         "promotion": promotion,
         "august": august_metrics,
         "load_check_rows": len(load_check),
+        "missing_hours": missing_counts,
         "calibration_rows": len(calibration),
         "calibration_written": calibration_written,
         "baseline_rows": len(baseline_rows),
         "interval_method": interval_method,
+        "interval_gates": interval_gates,
+        "interval_gates_passed": interval_gates_passed,
         "interval_residuals_written": interval_residuals_written,
         "interval_residual_rows": interval_residual_rows,
         "interval_report_rows": interval_report_rows,

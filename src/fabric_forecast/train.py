@@ -26,12 +26,38 @@ from fabric_forecast.reconcile import (
     TOTAL,
     WEEK_HOURS,
     bootstrap_interval_paths,
+    reconcile_cross_sectional,
 )
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import mase_by_series, wape
-from fabric_forecast.tune import AutomlFactory, build_automlforecast, prediction_intervals
+from fabric_forecast.tune import (
+    AutomlFactory,
+    build_automlforecast,
+    default_models,
+    prediction_intervals,
+)
 
 WINDOW_KINDS: tuple[str, ...] = ("train", "val", "test")
+_AUTOML_ONLY_FIT_KEYS: frozenset[str] = frozenset(
+    {
+        "n_windows",
+        "h",
+        "num_samples",
+        "optimize_kwargs",
+        "optimize",
+        "step_size",
+        "refit",
+        "input_size",
+        "loss",
+        "cv_splits",
+        "fitted",
+        "prediction_intervals",
+        "id_col",
+        "time_col",
+        "target_col",
+        "weight_col",
+    }
+)
 
 
 def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.DataFrame:
@@ -410,6 +436,12 @@ def august_walk_forward(
 ) -> WalkForwardResult:
     """Evaluate the final champion on August with ``update`` and no refit.
 
+    Refreshed forecasts are kept: when several origins cover a target hour, the
+    most recent origin's forecast wins (``keep="last"``). The retained path is a
+    target-hour series that mixes origins, so the later Diebold-Mariano and
+    ``R_k`` windows are not independent across overlapping origin horizons; the
+    overlap is documented in ``docs/runbook.md`` rather than adjusted here.
+
     Args:
         champion: Model fitted on ``train + val``.
         train_val: Rows used for the final fit.
@@ -460,7 +492,7 @@ def august_walk_forward(
         )
         frames.append(merged)
     predictions: pd.DataFrame = pd.concat(frames, ignore_index=True).drop_duplicates(
-        subset=["unique_id", "ds"], keep="first"
+        subset=["unique_id", "ds"], keep="last"
     )
     by_series: pd.DataFrame = mase_by_series(predictions, predictions, train_val)
     metrics: dict[str, float] = {"august_mase_mean": float(by_series["mase"].mean())}
@@ -646,6 +678,131 @@ REPORT_COLUMNS: tuple[str, ...] = (
     "pinball_legacy_90",
     "backoff",
 )
+# Documented calibration gates (docs/interval-calibration.md).
+INTERVAL_GATE_COVERAGE_85_BAND: tuple[float, float] = (0.82, 0.88)
+INTERVAL_GATE_COVERAGE_90_BAND: tuple[float, float] = (0.87, 0.93)
+INTERVAL_GATE_BUCKET_MIN_N: int = 60
+INTERVAL_GATE_MIN_DISTINCT_WIDTHS: int = 10
+
+
+def evaluate_interval_gates(
+    report: pd.DataFrame,
+    *,
+    coverage_85_band: tuple[float, float] = INTERVAL_GATE_COVERAGE_85_BAND,
+    coverage_90_band: tuple[float, float] = INTERVAL_GATE_COVERAGE_90_BAND,
+    min_bucket_n: int = INTERVAL_GATE_BUCKET_MIN_N,
+    min_distinct_widths: int = INTERVAL_GATE_MIN_DISTINCT_WIDTHS,
+) -> dict[str, Any]:
+    """Evaluate the documented interval calibration gates on a holdout report.
+
+    Gates: overall coverage 85 in ``[0.82, 0.88]`` and coverage 90 in
+    ``[0.87, 0.93]``; overall pinball 85/90 no worse than the legacy baseline;
+    no ``backoff`` rows; buckets with ``n >= 60`` no lower than the overall
+    coverage lower bounds (conservative over-coverage is allowed); and at least
+    ten distinct ``width_85`` values per series x level.
+
+    Args:
+        report: Rows from :func:`build_interval_report`.
+        coverage_85_band: Inclusive coverage band for the 85% interval.
+        coverage_90_band: Inclusive coverage band for the 90% interval.
+        min_bucket_n: Minimum bucket size for the per-bucket floor gates.
+        min_distinct_widths: Minimum distinct ``width_85`` per series x level.
+
+    Returns:
+        Mapping with ``passed``, ``gates`` (booleans by gate name), ``failing``
+        (names of failed gates) and the weighted overall metrics.
+
+    Raises:
+        ValueError: If the report is empty or lacks required columns.
+    """
+    required: set[str] = {
+        "series",
+        "level",
+        "n",
+        "width_85",
+        "coverage_85",
+        "coverage_90",
+        "pinball_85",
+        "pinball_90",
+        "pinball_legacy_85",
+        "pinball_legacy_90",
+        "backoff",
+    }
+    missing: set[str] = required - set(report.columns)
+    if missing:
+        raise ValueError(f"interval report is missing columns: {sorted(missing)}")
+    if report.empty:
+        raise ValueError("the interval report is empty")
+    weights: np.ndarray = report["n"].astype(float).to_numpy()
+    if not bool((weights > 0).all()):
+        raise ValueError("interval report rows must have positive n")
+    overall: dict[str, float] = {
+        column: float(np.average(report[column].astype(float), weights=weights))
+        for column in (
+            "coverage_85",
+            "coverage_90",
+            "pinball_85",
+            "pinball_90",
+            "pinball_legacy_85",
+            "pinball_legacy_90",
+        )
+    }
+    buckets: pd.DataFrame = report.loc[report["n"] >= min_bucket_n]
+    width_counts: pd.Series = report.groupby(["series", "level"])["width_85"].apply(
+        lambda values: int(pd.Series(values).round(9).nunique())
+    )
+    gates: dict[str, bool] = {
+        "overall_coverage_85": bool(
+            coverage_85_band[0] <= overall["coverage_85"] <= coverage_85_band[1]
+        ),
+        "overall_coverage_90": bool(
+            coverage_90_band[0] <= overall["coverage_90"] <= coverage_90_band[1]
+        ),
+        "pinball_85_le_legacy": bool(overall["pinball_85"] <= overall["pinball_legacy_85"]),
+        "pinball_90_le_legacy": bool(overall["pinball_90"] <= overall["pinball_legacy_90"]),
+        "no_backoff": not bool(report["backoff"].fillna(False).astype(bool).any()),
+        "bucket_coverage_85_floor": bool(
+            buckets["coverage_85"].astype(float).ge(coverage_85_band[0]).all()
+        ),
+        "bucket_coverage_90_floor": bool(
+            buckets["coverage_90"].astype(float).ge(coverage_90_band[0]).all()
+        ),
+        "width_variation": bool(
+            width_counts.empty or int(width_counts.min()) >= min_distinct_widths
+        ),
+    }
+    failing: list[str] = [name for name, passed in gates.items() if not passed]
+    return {
+        "passed": not failing,
+        "gates": gates,
+        "failing": failing,
+        "overall": overall,
+        "thresholds": {
+            "coverage_85_band": list(coverage_85_band),
+            "coverage_90_band": list(coverage_90_band),
+            "min_bucket_n": min_bucket_n,
+            "min_distinct_widths": min_distinct_widths,
+        },
+    }
+
+
+def promotion_with_interval_gates(decision: Any, interval_gates: Mapping[str, Any] | None) -> Any:
+    """Apply the interval calibration gate to a promotion decision.
+
+    Args:
+        decision: Existing promotion decision (``action``/``reason``).
+        interval_gates: Result of :func:`evaluate_interval_gates`, or ``None``
+            when the legacy interval method has no calibration gates.
+
+    Returns:
+        The original decision when gates pass or are absent; otherwise a
+        ``retain`` decision with reason ``interval-gates``.
+    """
+    if interval_gates is None or bool(interval_gates.get("passed", True)):
+        return decision
+    if getattr(decision, "action", None) == "promote":
+        return type(decision)("retain", "interval-gates")
+    return decision
 
 
 def _legacy_widths(
@@ -948,27 +1105,123 @@ def fit_selection(
     return _fit(train, config, budget, models=models, factory=factory)
 
 
+def reconcile_validation_predictions(
+    predictions: pd.DataFrame,
+    *,
+    method: str = "bottom_up",
+    id_col: str = "unique_id",
+    time_col: str = "ds",
+    point_col: str = "y_hat",
+) -> pd.DataFrame:
+    """Reconcile hourly channel validation forecasts for a selection method.
+
+    Point-only reconciliation runs without conformal intervals or calibration
+    and returns the reconciled channel and total rows with a ``y_hat`` column.
+
+    Args:
+        predictions: Channel forecasts with ``unique_id``, ``ds`` and ``y_hat``.
+        method: ``bottom_up`` or ``mint_ols``.
+        id_col: Series identifier column.
+        time_col: Timestamp column.
+        point_col: Point forecast column.
+
+    Returns:
+        Reconciled rows with ``id_col``, ``time_col`` and ``y_hat``.
+
+    Raises:
+        ValueError: If the reconciler output does not expose a single point column.
+    """
+    reconciled, _, _ = reconcile_cross_sectional(
+        predictions.loc[:, [id_col, time_col, point_col]],
+        None,
+        method=method,
+        levels=(),
+        with_intervals=False,
+        id_col=id_col,
+        time_col=time_col,
+        point_col=point_col,
+    )
+    candidates: list[str] = [
+        column
+        for column in reconciled.columns
+        if column.startswith(f"{point_col}/")
+        and "-lo-" not in column
+        and "-hi-" not in column
+        and "-sample-" not in column
+    ]
+    if len(candidates) != 1:
+        raise ValueError(f"could not identify the reconciled point column: {candidates}")
+    result: pd.DataFrame = reconciled.rename(columns={candidates[0]: "y_hat"})
+    return (
+        result.loc[:, [id_col, time_col, "y_hat"]]
+        .sort_values([id_col, time_col])
+        .reset_index(drop=True)
+    )
+
+
 def fit_final(
     train_and_val: pd.DataFrame,
     config: ForecastConfig,
     budget: TuningBudget,
     *,
+    family: str,
+    selected: Mapping[str, Any],
     models: Mapping[str, Any] | None = None,
-    factory: AutomlFactory | None = None,
+    mlforecast_factory: Any | None = None,
 ) -> Any:
-    """Refit the chosen scheme/family on ``train + val``.
+    """Refit the selected tuned configuration on ``train + val`` without tuning.
+
+    The selected Optuna configuration is reconstructed deterministically: the
+    family estimator is cloned from the candidate template, the selected
+    ``model_params`` are applied, an ``MLForecast`` is built with the selected
+    ``mlf_init_params`` and fit on ``train + val`` with the selected
+    ``mlf_fit_params``. No ``AutoMLForecast``/Optuna search is invoked, so
+    validation stays the selection holdout.
 
     Args:
         train_and_val: Train plus validation rows; never August.
         config: Forecast configuration.
-        budget: Tuning budget.
-        models: The chosen family only, or the full candidate set.
-        factory: Constructor override for tests.
+        budget: Tuning budget supplying the conformal prediction-interval config.
+        family: Selected model family name.
+        selected: Selected configuration mapping with ``model_params``,
+            ``mlf_init_params`` and ``mlf_fit_params``.
+        models: Candidate family mapping; defaults to :func:`default_models`.
+        mlforecast_factory: Optional ``MLForecast`` constructor override for tests.
 
     Returns:
-        The fitted ``AutoMLForecast`` for the final champion.
+        The fitted ``MLForecast`` for the final champion.
+
+    Raises:
+        ValueError: If the selected family is not available.
     """
-    return _fit(train_and_val, config, budget, models=models, factory=factory)
+    from sklearn.base import clone
+
+    forecast_factory: Any = mlforecast_factory
+    if forecast_factory is None:
+        from mlforecast import MLForecast
+
+        forecast_factory = MLForecast
+    candidates: Mapping[str, Any] = models if models is not None else default_models()
+    if family not in candidates:
+        raise ValueError(f"selected family {family!r} is not available: {sorted(candidates)}")
+    template: Any = candidates[family]
+    template = getattr(template, "model", template)
+    estimator: Any = clone(template)
+    model_params: Mapping[str, Any] = dict(selected.get("model_params") or {})
+    if model_params:
+        estimator.set_params(**model_params)
+    init_params: dict[str, Any] = dict(selected.get("mlf_init_params") or {})
+    init_params.pop("freq", None)
+    fit_params: dict[str, Any] = {
+        key: value
+        for key, value in dict(selected.get("mlf_fit_params") or {}).items()
+        if key not in _AUTOML_ONLY_FIT_KEYS
+    }
+    fit_params["fitted"] = True
+    fit_params["prediction_intervals"] = prediction_intervals(budget.n_windows, config.raw_steps)
+    forecast: Any = forecast_factory(models={family: estimator}, freq=config.freq, **init_params)
+    forecast.fit(train_and_val, **fit_params)
+    return forecast
 
 
 def scheme_window(scheme: SplitScheme, frame: pd.DataFrame) -> pd.DataFrame:

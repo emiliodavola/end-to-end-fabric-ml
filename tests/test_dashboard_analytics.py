@@ -517,3 +517,160 @@ def test_series_options_use_canonical_order() -> None:
     assert dashboard.series_options(pd.DataFrame(columns=["series"])) == list(
         dashboard.SERIES_ORDER
     )
+
+
+def test_load_actuals_rejects_an_interior_hour_gap(tmp_path: Path) -> None:
+    """A window with a missing interior hour is not treated as fully covered."""
+    engine: Engine = create_engine(f"sqlite:///{tmp_path / 'interior_gap.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(PREDICTIONS_DDL))
+        connection.execute(text(DEMAND_DDL))
+        _insert_prediction(
+            connection,
+            series="yellow",
+            level="hour",
+            h=0,
+            start="2026-08-01 00:00:00",
+            end="2026-08-01 03:00:00",
+            start_utc="2026-08-01 04:00:00",
+            end_utc="2026-08-01 07:00:00",
+        )
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 1},
+                {"service": "yellow", "pickup_hour": "2026-08-01 02:00:00", "trips": 3},
+            ],
+        )
+    gap: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
+    assert gap.empty
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [{"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 2}],
+        )
+    complete: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
+    assert len(complete) == 1
+    assert float(complete["y"].iloc[0]) == 6.0
+
+
+def test_load_watermark_tolerates_legacy_columns(tmp_path: Path) -> None:
+    """Legacy watermark tables without wall-clock columns load with nulls."""
+    engine: Engine = _analytics_engine(tmp_path)
+    watermark: pd.DataFrame = dashboard.load_watermark(engine, schema="")
+    assert list(watermark.columns) == list(dashboard.WATERMARK_COLUMNS)
+    assert watermark["clock_source"].isna().all()
+    assert watermark["issued_wall_at"].isna().all()
+
+
+def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
+    """Freshness uses wall-clock issuance and labels the clock source."""
+    now = pd.Timestamp("2026-12-17 12:00:00", tz="UTC")
+    fresh = dashboard.watermark_freshness(
+        {
+            "clock_source": "wall",
+            "issued_at": "2026-12-17 11:55:00",
+            "issued_wall_at": "2026-12-17 11:55:00",
+        },
+        now=now,
+    )
+    assert fresh["stale"] is False
+    assert fresh["age_minutes"] == pytest.approx(5.0)
+    assert fresh["clock_source"] == "wall"
+    stale = dashboard.watermark_freshness(
+        {
+            "clock_source": "replay",
+            "issued_at": "2026-08-01 03:00:00",
+            "issued_wall_at": "2026-12-17 08:00:00",
+        },
+        now=now,
+    )
+    assert stale["stale"] is True
+    assert stale["age_minutes"] == pytest.approx(240.0)
+    assert stale["clock_source"] == "replay"
+    legacy = dashboard.watermark_freshness({"issued_at": "2026-12-17 11:50:00"}, now=now)
+    assert legacy["legacy"] is True
+    assert legacy["stale"] is False
+    missing = dashboard.watermark_freshness(None, now=now)
+    assert missing["clock_source"] == "unknown"
+    assert missing["stale"] is True
+
+
+def test_dashboard_local_conversion_handles_dst_boundaries() -> None:
+    """UTC instants convert to naive New York wall time across DST changes."""
+    converted: pd.Series = dashboard._to_new_york_naive(
+        pd.Series(
+            [
+                "2026-03-08 06:30:00",
+                "2026-03-08 07:30:00",
+                "2026-11-01 05:30:00",
+                "2026-11-01 06:30:00",
+            ]
+        )
+    )
+    assert [str(value) for value in converted] == [
+        "2026-03-08 01:30:00",
+        "2026-03-08 03:30:00",
+        "2026-11-01 01:30:00",
+        "2026-11-01 01:30:00",
+    ]
+
+
+def test_summarize_monitoring_uses_latest_state_not_history() -> None:
+    """An old breach does not keep retrain_requested true when the latest window is clean."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "green"],
+            "window_start": ["2026-08-01", "2026-08-02", "2026-08-02"],
+            "window_end": ["2026-08-02", "2026-08-03", "2026-08-03"],
+            "alert": [True, False, False],
+            "dq_alert": [False, False, True],
+        }
+    )
+    summary: dict[str, Any] = dashboard.summarize_monitoring(frame)
+    assert summary["alerts"] == 0
+    assert summary["retrain_requested"] is False
+    assert summary["dq_alerts"] == 1
+
+
+def test_load_monitoring_scopes_to_the_lookback_window(tmp_path: Path) -> None:
+    """An old alert outside the 35-day lookback is excluded."""
+    engine: Engine = _analytics_engine(tmp_path)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO gold_monitoring VALUES ("
+                ":series, :level, :window_start, :window_end, :hours, :actual, :predicted, "
+                ":baseline, :r_k, :r0, :threshold, :breach, :consecutive_breaches, :alert, "
+                ":complete, :dq_alert, :dq_reason, :model_uri, :run_id, :created_at)"
+            ),
+            [
+                {
+                    "series": "green",
+                    "level": "hour",
+                    "window_start": "2026-01-01 00:00:00",
+                    "window_end": "2026-01-02 00:00:00",
+                    "hours": 24,
+                    "actual": 100.0,
+                    "predicted": 90.0,
+                    "baseline": 80.0,
+                    "r_k": 0.5,
+                    "r0": 0.4,
+                    "threshold": 0.48,
+                    "breach": 1,
+                    "consecutive_breaches": 3,
+                    "alert": 1,
+                    "complete": 1,
+                    "dq_alert": 0,
+                    "dq_reason": "",
+                    "model_uri": "models:/demand/Production",
+                    "run_id": "run-old",
+                    "created_at": "2026-01-02 01:00:00",
+                }
+            ],
+        )
+    monitoring: pd.DataFrame = dashboard.load_monitoring(engine, schema="")
+    assert monitoring["window_start"].min().startswith("2026-08-01")
+    latest: pd.DataFrame = dashboard.latest_monitoring(monitoring)
+    assert set(latest["series"]) == {"yellow"}
+    assert bool(latest["alert"].iloc[0]) is True
