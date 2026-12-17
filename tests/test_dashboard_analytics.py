@@ -1,0 +1,477 @@
+"""Tests for the dashboard analytical helpers and extended data loaders."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import dashboard
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+from fabric_forecast.intervals import interval_metrics
+
+PREDICTIONS_DDL: str = """
+CREATE TABLE gold_predictions (
+    origin TEXT,
+    origin_local TEXT,
+    series TEXT,
+    level TEXT,
+    h INTEGER,
+    target_start_local TEXT,
+    target_end_local TEXT,
+    y_hat REAL,
+    lo_85 REAL,
+    hi_85 REAL,
+    lo_90 REAL,
+    hi_90 REAL,
+    base_y_hat REAL,
+    variant TEXT,
+    reconciliation TEXT,
+    model_uri TEXT,
+    run_id TEXT,
+    created_at TEXT
+)
+"""
+
+DEMAND_DDL: str = """
+CREATE TABLE gold_demand_hourly (
+    service TEXT,
+    pickup_hour TEXT,
+    trips INTEGER
+)
+"""
+
+MONITORING_DDL: str = """
+CREATE TABLE gold_monitoring (
+    series TEXT,
+    level TEXT,
+    window_start TEXT,
+    window_end TEXT,
+    hours INTEGER,
+    actual REAL,
+    predicted REAL,
+    baseline REAL,
+    r_k REAL,
+    r0 REAL,
+    threshold REAL,
+    breach INTEGER,
+    consecutive_breaches INTEGER,
+    alert INTEGER,
+    complete INTEGER,
+    dq_alert INTEGER,
+    dq_reason TEXT,
+    model_uri TEXT,
+    run_id TEXT,
+    created_at TEXT
+)
+"""
+
+WATERMARK_DDL: str = """
+CREATE TABLE forecast_watermark (
+    origin TEXT,
+    data_through TEXT,
+    issued_at TEXT,
+    status TEXT,
+    lag_minutes INTEGER,
+    run_id TEXT,
+    lease_owner TEXT,
+    lease_until TEXT
+)
+"""
+
+ORIGIN: str = "2026-08-01 00:00:00"
+
+
+def _insert_prediction(
+    connection: Any,
+    *,
+    series: str,
+    level: str,
+    h: int,
+    start: str,
+    end: str,
+    origin: str = ORIGIN,
+    y_hat: float = 10.0,
+    variant: str = "reconciled",
+) -> None:
+    """Insert one prediction row into the fixture database.
+
+    Args:
+        connection: SQLAlchemy connection.
+        series: Series name.
+        level: Level name.
+        h: Horizon index.
+        start: Target start timestamp.
+        end: Target end timestamp.
+        origin: Issuance origin.
+        y_hat: Point forecast.
+        variant: Row variant.
+    """
+    values: dict[str, Any] = {
+        "origin": origin,
+        "origin_local": origin,
+        "series": series,
+        "level": level,
+        "h": h,
+        "target_start_local": start,
+        "target_end_local": end,
+        "y_hat": y_hat,
+        "lo_85": y_hat - 1.0,
+        "hi_85": y_hat + 1.0,
+        "lo_90": y_hat - 2.0,
+        "hi_90": y_hat + 2.0,
+        "base_y_hat": y_hat,
+        "variant": variant,
+        "reconciliation": "bottom_up",
+        "model_uri": "models:/demand/Production",
+        "run_id": "run-1",
+        "created_at": "2026-08-01T02:00:00",
+    }
+    names: str = ", ".join(values)
+    placeholders: str = ", ".join(f":{name}" for name in values)
+    connection.execute(
+        text(f"INSERT INTO gold_predictions ({names}) VALUES ({placeholders})"), values
+    )
+
+
+def _analytics_engine(tmp_path: Path) -> Engine:
+    """Build a SQLite fixture with predictions, actuals, monitoring and watermark.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        The engine.
+    """
+    engine: Engine = create_engine(f"sqlite:///{tmp_path / 'dashboard_analytics.db'}")
+    with engine.begin() as connection:
+        for statement in (PREDICTIONS_DDL, DEMAND_DDL, MONITORING_DDL, WATERMARK_DDL):
+            connection.execute(text(statement))
+        hour_zero_end: str = "2026-08-01 01:00:00"
+        hour_one_start: str = "2026-08-01 01:00:00"
+        hour_one_end: str = "2026-08-01 02:00:00"
+        for series in ("yellow", "green", "total"):
+            _insert_prediction(
+                connection,
+                series=series,
+                level="hour",
+                h=0,
+                start=ORIGIN,
+                end=hour_zero_end,
+            )
+            _insert_prediction(
+                connection,
+                series=series,
+                level="hour",
+                h=1,
+                start=hour_one_start,
+                end=hour_one_end,
+            )
+            _insert_prediction(
+                connection,
+                series=series,
+                level="day",
+                h=0,
+                start=ORIGIN,
+                end="2026-08-02 00:00:00",
+                variant="base",
+            )
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:30:00", "trips": 5},
+                {"service": "green", "pickup_hour": "2026-08-01 00:00:00", "trips": 3},
+                {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 7},
+                {"service": "green", "pickup_hour": "2026-08-01 01:00:00", "trips": 2},
+            ],
+        )
+        connection.execute(
+            text(
+                "INSERT INTO gold_monitoring VALUES ("
+                ":series, :level, :window_start, :window_end, :hours, :actual, :predicted, "
+                ":baseline, :r_k, :r0, :threshold, :breach, :consecutive_breaches, :alert, "
+                ":complete, :dq_alert, :dq_reason, :model_uri, :run_id, :created_at)"
+            ),
+            [
+                {
+                    "series": "yellow",
+                    "level": "hour",
+                    "window_start": "2026-08-01 00:00:00",
+                    "window_end": "2026-08-02 00:00:00",
+                    "hours": 24,
+                    "actual": 100.0,
+                    "predicted": 90.0,
+                    "baseline": 80.0,
+                    "r_k": 0.5,
+                    "r0": 0.4,
+                    "threshold": 0.48,
+                    "breach": 1,
+                    "consecutive_breaches": 1,
+                    "alert": 0,
+                    "complete": 1,
+                    "dq_alert": 0,
+                    "dq_reason": "",
+                    "model_uri": "models:/demand/Production",
+                    "run_id": "run-1",
+                    "created_at": "2026-08-02 01:00:00",
+                },
+                {
+                    "series": "yellow",
+                    "level": "hour",
+                    "window_start": "2026-08-02 00:00:00",
+                    "window_end": "2026-08-03 00:00:00",
+                    "hours": 24,
+                    "actual": 120.0,
+                    "predicted": 90.0,
+                    "baseline": 80.0,
+                    "r_k": 0.9,
+                    "r0": 0.4,
+                    "threshold": 0.48,
+                    "breach": 1,
+                    "consecutive_breaches": 3,
+                    "alert": 1,
+                    "complete": 1,
+                    "dq_alert": 0,
+                    "dq_reason": "",
+                    "model_uri": "models:/demand/Production",
+                    "run_id": "run-2",
+                    "created_at": "2026-08-03 01:00:00",
+                },
+            ],
+        )
+        connection.execute(
+            text(
+                "INSERT INTO forecast_watermark VALUES (:origin, :data_through, "
+                ":issued_at, :status, :lag_minutes, :run_id, :lease_owner, :lease_until)"
+            ),
+            [
+                {
+                    "origin": "2026-09-01 06:00:00",
+                    "data_through": "2026-09-01 03:00:00",
+                    "issued_at": "2026-09-01 06:45:00",
+                    "status": "issued",
+                    "lag_minutes": 45,
+                    "run_id": "run-2",
+                    "lease_owner": None,
+                    "lease_until": None,
+                },
+                {
+                    "origin": "2026-09-01 02:00:00",
+                    "data_through": "2026-08-31 23:00:00",
+                    "issued_at": "2026-08-31 23:45:00",
+                    "status": "issued",
+                    "lag_minutes": 10,
+                    "run_id": "run-1",
+                    "lease_owner": None,
+                    "lease_until": None,
+                },
+            ],
+        )
+    return engine
+
+
+def test_load_actuals_aligns_windows_and_sums_channels(tmp_path: Path) -> None:
+    """Actuals aggregate demand per target window and channel mapping."""
+    engine: Engine = _analytics_engine(tmp_path)
+    frame: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
+    assert list(frame.columns) == list(dashboard.ACTUAL_COLUMNS)
+    values: dict[tuple[str, int], float] = {
+        (str(row.series), int(row.h)): float(row.y) for row in frame.itertuples()
+    }
+    assert values[("yellow", 0)] == 15.0
+    assert values[("green", 0)] == 3.0
+    assert values[("total", 0)] == 18.0
+    assert values[("yellow", 1)] == 7.0
+    assert values[("total", 1)] == 9.0
+    yellow: pd.DataFrame = dashboard.load_actuals(
+        engine, origin=ORIGIN, series="yellow", level="hour", schema=""
+    )
+    assert len(yellow) == 2
+    empty: pd.DataFrame = dashboard.load_actuals(
+        engine, origin="2026-08-01 00:00:00", level="day", schema=""
+    )
+    assert empty.empty
+    assert list(empty.columns) == list(dashboard.ACTUAL_COLUMNS)
+
+
+def test_attach_actuals_keeps_rows_without_overlap(tmp_path: Path) -> None:
+    """Unobserved prediction rows remain with a NaN actual value."""
+    engine: Engine = _analytics_engine(tmp_path)
+    predictions: pd.DataFrame = dashboard.load_predictions(engine, origin=ORIGIN, schema="")
+    predictions = predictions.loc[
+        (predictions["series"] == "yellow") & (predictions["level"] == "hour")
+    ]
+    actuals: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
+    joined: pd.DataFrame = dashboard.attach_actuals(predictions, actuals)
+    assert len(joined) == 2
+    assert float(joined.loc[joined["h"] == 0, "y"].iloc[0]) == 15.0
+    assert float(joined.loc[joined["h"] == 1, "y"].iloc[0]) == 7.0
+    left_only: pd.DataFrame = dashboard.attach_actuals(
+        predictions, actuals.assign(y=float("nan")).iloc[0:0]
+    )
+    assert left_only["y"].isna().all()
+
+
+def test_accuracy_metrics_match_interval_definition() -> None:
+    """Dashboard metrics match fabric_forecast.intervals and add MAE/WAPE."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "y": [10.0, 20.0, 12.0],
+            "y_hat": [9.0, 18.0, 13.0],
+            "lo_85": [7.0, 16.0, 10.0],
+            "hi_85": [11.0, 20.0, 15.0],
+            "lo_90": [6.0, 15.0, 9.0],
+            "hi_90": [12.0, 21.0, 16.0],
+        }
+    )
+    metrics: dict[str, float] = dashboard.accuracy_metrics(frame)
+    baseline: dict[str, float] = interval_metrics(frame)
+    for key in ("coverage_85", "width_85", "pinball_85", "coverage_90", "width_90", "pinball_90"):
+        assert metrics[key] == pytest.approx(baseline[key])
+    assert metrics["n"] == 3.0
+    assert metrics["mae"] == pytest.approx((1.0 + 2.0 + 1.0) / 3.0)
+    assert metrics["wape"] == pytest.approx(4.0 / 42.0)
+    with pytest.raises(ValueError):
+        dashboard.accuracy_metrics(frame.assign(y=[None, None, None]))
+
+
+def test_accuracy_by_groups_series() -> None:
+    """Accuracy groups return one row per series with all metrics."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "green"],
+            "y": [10.0, 20.0, 5.0],
+            "y_hat": [9.0, 21.0, 4.0],
+            "lo_85": [8.0, 19.0, 3.0],
+            "hi_85": [11.0, 22.0, 6.0],
+            "lo_90": [7.0, 18.0, 2.0],
+            "hi_90": [12.0, 23.0, 7.0],
+        }
+    )
+    grouped: pd.DataFrame = dashboard.accuracy_by(frame, ("series",))
+    assert set(grouped["series"]) == {"yellow", "green"}
+    yellow_rows: pd.DataFrame = grouped.loc[grouped["series"] == "yellow"]
+    assert int(yellow_rows["n"].iloc[0]) == 2
+    with pytest.raises(ValueError):
+        dashboard.accuracy_by(frame, ())
+
+
+def test_forecast_kpis_are_contextual_to_the_level() -> None:
+    """KPI windows follow the selected level and compute band width."""
+    count: int = 30
+    hour_rows: pd.DataFrame = pd.DataFrame(
+        {
+            "h": list(range(count)),
+            "y_hat": [10.0 + index for index in range(count)],
+            "lo_85": [9.0 + index for index in range(count)],
+            "hi_85": [11.0 + index for index in range(count)],
+        }
+    )
+    hour_kpis: dict[str, float] = dashboard.forecast_kpis(hour_rows, "hour")
+    assert hour_kpis["window"] == 24.0
+    assert hour_kpis["total"] == pytest.approx(sum(10.0 + index for index in range(24)))
+    assert hour_kpis["peak"] == 33.0
+    assert hour_kpis["trough"] == 10.0
+    assert hour_kpis["band_width_85"] == pytest.approx(
+        sum(2.0 / (10.0 + index) for index in range(24)) / 24.0
+    )
+    assert dashboard.forecast_kpis(hour_rows, "day")["window"] == 7.0
+    assert dashboard.forecast_kpis(hour_rows, "week")["window"] == 30.0
+    with pytest.raises(ValueError):
+        dashboard.forecast_kpis(hour_rows, "month")
+    with pytest.raises(ValueError):
+        dashboard.forecast_kpis(hour_rows.iloc[0:0], "hour")
+
+
+def test_compare_origins_adds_delta() -> None:
+    """Origin comparison outer-joins point forecasts and computes delta."""
+    primary: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow"],
+            "level": ["hour", "hour"],
+            "h": [0, 1],
+            "y_hat": [10.0, 20.0],
+        }
+    )
+    secondary: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow"],
+            "level": ["hour", "hour"],
+            "h": [0, 2],
+            "y_hat": [12.0, 30.0],
+        }
+    )
+    compared: pd.DataFrame = dashboard.compare_origins(primary, secondary)
+    assert len(compared) == 3
+    row_zero: pd.Series = compared.loc[compared["h"] == 0].iloc[0]
+    assert float(row_zero["delta"]) == 2.0
+    assert pd.isna(compared.loc[compared["h"] == 1, "delta"].iloc[0])
+    with pytest.raises(ValueError):
+        dashboard.compare_origins(primary, secondary, keys=())
+
+
+def test_parse_query_state_and_serialize_roundtrip() -> None:
+    """Query state validates values, falls back safely and serializes."""
+    origins: list[str] = ["2026-09-01 06:00:00", "2026-08-01 00:00:00"]
+    params: dict[str, Any] = {
+        "origin": ["2026-08-01 00:00:00"],
+        "level": "DAY",
+        "series": "yellow",
+        "view": "accuracy",
+        "origin2": "2026-09-01 06:00:00",
+    }
+    state: dict[str, Any] = dashboard.parse_query_state(params, origins=origins)
+    assert state == {
+        "origin": "2026-08-01 00:00:00",
+        "level": "day",
+        "series": "yellow",
+        "view": "Accuracy",
+        "origin2": "2026-09-01 06:00:00",
+    }
+    serialized: dict[str, str] = dashboard.query_params_for_state(state)
+    assert serialized["origin"] == "2026-08-01 00:00:00"
+    assert serialized["origin2"] == "2026-09-01 06:00:00"
+    fallback: dict[str, Any] = dashboard.parse_query_state(
+        {"origin": "missing", "level": "month", "series": "unknown", "view": "Nope"},
+        origins=origins,
+    )
+    assert fallback["origin"] == origins[0]
+    assert fallback["level"] == "hour"
+    assert fallback["series"] == "total"
+    assert fallback["view"] == "Forecast"
+    assert fallback["origin2"] is None
+    same_origin: dict[str, Any] = dashboard.parse_query_state(
+        {"origin": origins[0], "origin2": origins[0]}, origins=origins
+    )
+    assert same_origin["origin2"] is None
+    assert "origin2" not in dashboard.query_params_for_state({"origin": origins[0]})
+
+
+def test_monitoring_and_watermark_loaders(tmp_path: Path) -> None:
+    """Monitoring and watermark loaders return stable columns and summaries."""
+    engine: Engine = _analytics_engine(tmp_path)
+    monitoring: pd.DataFrame = dashboard.load_monitoring(engine, schema="")
+    assert list(monitoring.columns) == list(dashboard.MONITORING_COLUMNS)
+    summary: dict[str, Any] = dashboard.summarize_monitoring(monitoring)
+    assert summary["windows"] == 2
+    assert summary["alerts"] == 1
+    assert summary["dq_alerts"] == 0
+    assert summary["retrain_requested"] is True
+    assert str(summary["latest_window"]).startswith("2026-08-03")
+    watermark: pd.DataFrame = dashboard.load_watermark(engine, schema="")
+    assert list(watermark.columns) == list(dashboard.WATERMARK_COLUMNS)
+    assert watermark["origin"].iloc[0] == "2026-09-01 06:00:00"
+    assert int(watermark["lag_minutes"].iloc[0]) == 45
+
+
+def test_series_options_use_canonical_order() -> None:
+    """Series options follow the product order and include unknown extras."""
+    frame: pd.DataFrame = pd.DataFrame({"series": ["fhvhv", "yellow", "total", "extra"]})
+    assert dashboard.series_options(frame) == ["total", "yellow", "fhvhv", "extra"]
+    assert dashboard.series_options(pd.DataFrame(columns=["series"])) == list(
+        dashboard.SERIES_ORDER
+    )

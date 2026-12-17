@@ -32,7 +32,10 @@ prints the plan by default; add `--yes` to execute it (it is separate from deplo
 
 Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (it reads the
 lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
-`FABRIC_SQL_SCHEMA` defaulting to `dbo`).
+`FABRIC_SQL_SCHEMA` defaulting to `dbo`; set `FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE`
+to enable the actuals overlay and Accuracy view). The refreshed app has a compact filter toolbar,
+a hero forecast chart with 85/90 bands, KPI strip, collapsible CSV table, actuals/accuracy and
+monitoring views, origin comparison and shareable query parameters; see the runbook.
 
 ### Optional: `just` wrappers
 

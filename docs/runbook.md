@@ -680,16 +680,44 @@ uv sync --group app
 $env:FABRIC_SQL_SERVER = "<workspace>.datawarehouse.fabric.microsoft.com"
 $env:FABRIC_SQL_DATABASE = "lh_analytics"
 $env:FABRIC_SQL_SCHEMA = "dbo"
+# Optional, for actuals overlay and the Accuracy view:
+$env:FABRIC_GOLD_SQL_SERVER = "<dataplatform-workspace>.datawarehouse.fabric.microsoft.com"
+$env:FABRIC_GOLD_SQL_DATABASE = "lh_gold"
 uv run streamlit run app/streamlit_app.py
 ```
 
 `FABRIC_SQL_SCHEMA` defaults to `dbo`. `FABRIC_SQL_DRIVER` defaults to
 `ODBC Driver 18 for SQL Server`. Authentication uses `DefaultAzureCredential` and a
-`https://database.windows.net/.default` token; no secret is committed. The app reads
-`gold_predictions` (reconciled variant) and shows the forecast by level (hour, day, week) and
-series as a line chart with the 85/90 bands; the table below uses one decimal and the `1.234,5`
-format. It does not show actuals; they live in `gold_demand_hourly`. If the endpoint or the table
-is missing, the app reports the error instead of crashing.
+`https://database.windows.net/.default` token; no secret is committed.
+
+The refreshed dashboard is read-only and keeps the forecast chart as the focal point:
+
+- **Toolbar and layout**: narrow Origin selectbox, Level segmented control and Series pills in
+  one left-aligned row (open space to the right on maximized screens), a compact metadata strip
+  (origin, model, updated) and a Refresh button that clears the cached queries. The theme lives in
+  `.streamlit/config.toml`.
+- **Forecast view**: hero Altair chart (560 px) with the point line, 85/90 bands, subtle midnight
+  rules, unified tooltip and explicit legend; contextual KPI strip (total/peak/trough and 85% band
+  width); collapsed data table with formatted values and CSV download. `Compare all series` shows
+  the five series as small multiples. `Compare with another origin` overlays a second recent
+  origin and reports the point delta.
+- **Actuals and accuracy**: when `FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE` (or the
+  primary endpoint) exposes `gold_demand_hourly`, the chart overlays actuals for target windows
+  with observed overlap and the `Accuracy` view reports MAE, WAPE, coverage 85/90 and pinball
+  85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
+  delta vs a comparison origin. The latest replay origin (`2026-09-01 06:00`) has no future
+  actuals; the app shows that state explicitly instead of failing.
+- **Monitoring view**: reads `gold_monitoring` and `forecast_watermark` from the primary analytics
+  endpoint and shows the latest watermark/lag (lag alert above 90 minutes), R_k windows, alerts
+  and derived `retrain_requested`. Missing tables or endpoints render a clear unavailable state.
+- **Navigation and links**: `Forecast` (default), `Accuracy` and `Monitoring`; state is shareable
+  through query parameters `origin`, `level`, `series`, `view` and optional `origin2`, with safe
+  fallbacks for invalid values.
+- **Snapshot compatibility**: the app keeps SQL imports lazy; the hosted snapshot path (#78) can
+  reuse the `scripts/dashboard.py` DataFrame contract without the Azure/ODBC dependency.
+
+If the primary endpoint or `gold_predictions` is missing, the app reports the error instead of
+crashing. UI labels are English; numbers use the existing `1.234,5` format.
 
 ## Interval evaluation
 
