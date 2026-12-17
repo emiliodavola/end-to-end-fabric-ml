@@ -398,8 +398,9 @@ opaque entity graph. The producer of the replay exists either way.
 - **Hosting addendum (#87)**: the external dashboard is configured as a free Render Docker web
   service (`render.yaml`, `Dockerfile`) with GitHub Actions deploying the exact `main` commit
   through the pinned Render CLI. It reads the Fabric SQL endpoint over ODBC with a read-only
-  service principal; Koyeb (#86) and Hugging Face Spaces (#78) are paused. Snapshot hosting was
-  rejected to keep live Accuracy/Monitoring views.
+  service principal; Hugging Face Spaces (#78) is paused. Snapshot hosting was
+  rejected to keep live Accuracy/Monitoring views. The reproduction procedure, field map,
+  duplicate-service cleanup and troubleshooting are in `docs/render-deployment.md` (#91).
 
 ### D14 — Compute profile and CU efficiency `[decided]`
 

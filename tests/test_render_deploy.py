@@ -180,14 +180,23 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
 
 
 def test_render_docs_are_present() -> None:
-    """Docs describe the Render deploy path and its free-tier caveat."""
+    """Docs point to the full Render runbook and cover the known failure modes."""
     runbook: str = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
     readme: str = (ROOT / "README.md").read_text(encoding="utf-8")
     agents: str = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     decisions: str = (ROOT / "docs" / "architecture-decisions.md").read_text(encoding="utf-8")
+    guide: str = (ROOT / "docs" / "render-deployment.md").read_text(encoding="utf-8")
     for content in (runbook, readme, agents, decisions):
         assert "Render" in content or "render.yaml" in content
+    assert "render-deployment.md" in runbook
+    assert "render-deployment.md" in readme
+    assert "render-deployment.md" in decisions
     assert "deploy-render.yml" in runbook
-    assert "RENDER_SERVICE_ID" in runbook
+    assert "RENDER_SERVICE_ID" in guide
+    assert "AADSTS7000215" in guide
+    assert "client secret ID" in guide
+    assert "Deploys: Run" in guide
+    assert "canonical" in guide
+    assert "fabric-forecast-dashboard.onrender.com" in guide
     assert "render.yaml" in agents
     assert "Dockerfile" in agents

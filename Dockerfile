@@ -35,5 +35,5 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     HOME="/home/appuser"
 
 EXPOSE 8501
-# Render injects PORT; default to 8501 for local/Koyeb-style runs.
+# Render injects PORT; default to 8501 for local runs.
 CMD ["sh", "-c", "exec streamlit run app/streamlit_app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.headless=true"]
