@@ -666,12 +666,30 @@ uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatf
 `--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A workspace not in the
 profile TOML (for example the drill workspace) needs `--allow-unlisted`.
 
+Full teardown before the Fabric trial expiration (`scripts/destroy_all.py`, issue #93) covers
+Render and both Fabric workspaces in the safe order: disconnect the Render Blueprint (so it
+cannot recreate the service), delete the Render web service, destroy the `analytics` workspace,
+then `dataplatform`, and remove generated `parameter.yml` files. Dry-run is the default and
+exits `2`; `--yes` executes. It never touches the Fabric capacity or the GitHub repository:
+
+```powershell
+$env:RENDER_API_KEY = "<Render API key with services/blueprints delete access>"
+uv run python scripts/destroy_all.py                      # dry-run plan
+uv run python scripts/destroy_all.py --yes                # irreversible: Render + Fabric
+uv run python scripts/destroy_all.py --target fabric --yes   # Fabric only, no Render key
+```
+
+`--target render` is Render-only. A deleted `.onrender.com` slug is not reusable (Render
+keeps it retired); run this before the trial freeze on 2027-01-20 if you want to tear down
+cleanly rather than let services expire. It is never scheduled or run automatically.
+
 `just` wraps the implemented commands; `ingest`, `replay` and `drill` wait for their scripts:
 
 ```powershell
 just --list
 just status analytics
 just destroy dataplatform ws_dataplatform_dev -- --yes
+just destroy-all -- --yes
 ```
 
 ## Forecast dashboard (external app)

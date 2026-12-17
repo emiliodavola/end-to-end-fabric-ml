@@ -11,7 +11,14 @@ JUSTFILE: Path = ROOT / "justfile"
 def test_justfile_references_existing_scripts() -> None:
     """Every wrapped script exists."""
     text: str = JUSTFILE.read_text(encoding="utf-8")
-    for name in ("bootstrap.py", "deploy.py", "status.py", "destroy.py", "versions.py"):
+    for name in (
+        "bootstrap.py",
+        "deploy.py",
+        "status.py",
+        "destroy.py",
+        "destroy_all.py",
+        "versions.py",
+    ):
         assert f"scripts/{name}" in text
         assert (ROOT / "scripts" / name).is_file()
 

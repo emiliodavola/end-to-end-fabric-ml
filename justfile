@@ -23,6 +23,9 @@ status-all:
 destroy profile="dataplatform" workspace *extra:
     uv run python scripts/destroy.py --profile {{profile}} --workspace "{{workspace}}" {{extra}}
 
+destroy-all *extra:
+    uv run python scripts/destroy_all.py {{extra}}
+
 versions:
     uv run python scripts/versions.py
 

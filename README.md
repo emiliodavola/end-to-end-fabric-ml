@@ -25,10 +25,14 @@ Read-only status and a guarded teardown:
 uv run python scripts/status.py --profile analytics
 uv run python scripts/status.py --profile analytics --json
 uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev
+uv run python scripts/destroy_all.py            # full Render + Fabric plan; add --yes to execute
 ```
 
 `status` lists the workspace items, the scheduled runs and the last serving summary. `destroy`
 prints the plan by default; add `--yes` to execute it (it is separate from deploy and guarded).
+`destroy_all.py` does a guarded full teardown (Render Blueprint/service first, then Fabric
+`analytics` then `dataplatform`); dry-run by default; it never touches the capacity or GitHub
+repo. See the runbook.
 
 Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (it reads the
 lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
