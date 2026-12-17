@@ -156,6 +156,8 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     assert "RENDER_CLI_VERSION" in install_run
     assert "SHA256SUMS" in install_run
     assert "sha256sum -c -" in install_run
+    assert "find /tmp/render-cli -maxdepth 1 -type f -name 'cli_*'" in install_run
+    assert "install -m 0755" in install_run
     assert "render --version" in install_run
     deploy: dict[str, Any] = next(
         step for step in steps if "Trigger Render deploy" in str(step.get("name", ""))

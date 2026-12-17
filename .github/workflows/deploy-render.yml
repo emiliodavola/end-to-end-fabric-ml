@@ -57,7 +57,9 @@ jobs:
           curl -sSfL "${base}/cli_${version}_SHA256SUMS" -o /tmp/render_cli_SHA256SUMS
           (cd /tmp && grep "  ${asset}$" render_cli_SHA256SUMS | sha256sum -c -)
           unzip -q "/tmp/${asset}" -d /tmp/render-cli
-          sudo mv "/tmp/render-cli/cli_${version}" /usr/local/bin/render
+          binary="$(find /tmp/render-cli -maxdepth 1 -type f -name 'cli_*' | head -n 1)"
+          test -n "${binary}"
+          sudo install -m 0755 "${binary}" /usr/local/bin/render
           render --version
 
       - name: Trigger Render deploy
