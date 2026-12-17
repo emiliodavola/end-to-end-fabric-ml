@@ -127,8 +127,8 @@ conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, s
                # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
                # reference/
 scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions,
-               # replay (ledger + slot planner), fabric_cli, status, destroy, dashboard,
-               # evaluate_intervals
+               # replay (ledger + slot planner), fabric_cli, status, destroy, destroy_all,
+               # dashboard, evaluate_intervals
                # planned: ingest
 app/           # external Streamlit dashboard over the SQL endpoint
 Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lock
@@ -174,6 +174,7 @@ uv run python scripts/schedule_forecast.py      # hourly Serve_Forecast schedule
 uv run python scripts/schedule_forecast.py --item monitor   # hourly Monitor_Forecast schedule
 uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
 uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
+uv run python scripts/destroy_all.py            # full Render + Fabric teardown plan; add --yes
 uv sync --group app
 uv run streamlit run app/streamlit_app.py               # dashboard (needs FABRIC_SQL_* env)
 uv run python scripts/evaluate_intervals.py             # coverage/pinball (needs FABRIC_GOLD_SQL_* env)

@@ -345,7 +345,27 @@ deployment and was not committed to the repo.
 | Service cold/slow after idle | Render free tier sleeps after 15 min | First request wakes in ~1 minute; upgrade plan for always-on if needed |
 | Render 403 from API key even after setting secret | Key was rotated/regenerated; old value retained in GitHub secret | Regenerate key or create new scoped key and update `RENDER_API_KEY` via `gh secret set` |
 
-## 13. Clean rebuild checklist (short form)
+## 13. Full teardown before the Fabric trial expiry (#93)
+
+`scripts/destroy_all.py` tears down the Render dashboard and both Fabric workspaces together.
+It is dry-run by default (prints the plan, exits `2`) and only `--yes` executes:
+
+```powershell
+$env:RENDER_API_KEY = "<Render API key with services/blueprints delete access>"
+uv run python scripts/destroy_all.py                    # dry-run: Render + Fabric plan
+uv run python scripts/destroy_all.py --yes              # execute (irreversible)
+uv run python scripts/destroy_all.py --target fabric --yes   # Fabric only, no Render key
+```
+
+Execution order: disconnect the Render Blueprint (prevents recreation), delete the Render
+service, destroy the Fabric `analytics` workspace, destroy the `dataplatform` workspace (or
+reverse is unsafe because analytics reads `lh_gold`), and remove generated
+`fabric/<profile>/parameter.yml` files. The Fabric capacity and the GitHub repository are never
+touched, and a deleted `.onrender.com` slug is retired permanently. Run it before the trial
+freeze on 2027-01-20 if you want a clean teardown; it is never scheduled automatically. The
+Render API key needs service/Blueprint delete permissions, not just `Deploys: Run`.
+
+## 14. Clean rebuild checklist (short form)
 
 1. `git switch main && git pull --ff-only`.
 2. Create/obtain SPN (step 4); assign Viewer to both Fabric workspaces; verify tenant SPN setting.
