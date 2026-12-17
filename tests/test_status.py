@@ -88,19 +88,59 @@ def test_collect_reports_items_schedule_and_serving() -> None:
     ] in seen
 
 
-def test_download_summary_returns_none_on_failure() -> None:
-    """A failed download is reported as unknown, not as an exception."""
-    assert status.download_summary("ws_analytics_dev", runner=_runner([], cp_code=1)) is None
-
-
-def test_download_summary_returns_none_for_invalid_json() -> None:
-    """Malformed JSON is reported as unknown."""
+def test_download_summary_returns_none_when_the_summary_is_absent() -> None:
+    """A genuinely missing summary file is reported as unknown."""
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "false"}})
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    assert status.download_summary("ws_analytics_dev", runner=run) is None
+
+
+def test_download_summary_raises_on_download_failure() -> None:
+    """A failed download is a query failure, not an absent summary."""
+    with pytest.raises(status.fabric_cli.FabricError):
+        status.download_summary("ws_analytics_dev", runner=_runner([], cp_code=1))
+
+
+def test_download_summary_raises_for_invalid_json() -> None:
+    """Malformed JSON is a query failure, not an absent summary."""
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
         Path(cmd[3]).write_text("not json", encoding="utf-8")
         return _proc({})
 
-    assert status.download_summary("ws_analytics_dev", runner=run) is None
+    with pytest.raises(status.fabric_cli.FabricError):
+        status.download_summary("ws_analytics_dev", runner=run)
+
+
+def test_job_runs_raises_on_query_failure() -> None:
+    """An authentication/CLI failure is surfaced instead of becoming zero runs."""
+    with pytest.raises(status.fabric_cli.FabricError):
+        status.job_runs(
+            "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook",
+            runner=lambda cmd: _proc(code=1, stderr="auth failed"),
+        )
+
+
+def test_main_returns_nonzero_on_query_failure(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status exits nonzero and writes the error when a Fabric query fails."""
+
+    def failing_collect(
+        profile: str, *, runner: status.fabric_cli.Runner | None = None
+    ) -> dict[str, Any]:
+        raise status.fabric_cli.FabricError("auth failed")
+
+    monkeypatch.setattr(status, "collect", failing_collect)
+    assert status.main(["--profile", "analytics", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert "auth failed" in captured.err
 
 
 def test_render_includes_the_serving_lag() -> None:

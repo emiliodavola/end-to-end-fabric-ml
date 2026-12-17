@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,10 @@ DEFAULT_RENDER_SERVICE_NAME: str = "fabric-forecast-dashboard"
 FABRIC_PROFILES: tuple[str, ...] = ("analytics", "dataplatform")
 TARGETS: tuple[str, ...] = ("all", "render", "fabric")
 EXIT_PLAN: int = destroy.EXIT_PLAN
+PAGE_LIMIT: int = 100
+RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+BACKOFF_BASE_SECONDS: float = 0.5
+BACKOFF_MAX_SECONDS: float = 5.0
 
 
 class RenderApiError(RuntimeError):
@@ -156,6 +161,8 @@ class RenderClient:
         *,
         base_url: str = RENDER_API_BASE,
         timeout: float = 30.0,
+        retries: int = 3,
+        backoff: float = BACKOFF_BASE_SECONDS,
     ) -> None:
         """Build the client.
 
@@ -163,15 +170,33 @@ class RenderClient:
             token: Render API token.
             base_url: Render API base URL.
             timeout: Request timeout in seconds.
+            retries: Attempts for idempotent GET requests on transient failures.
+            backoff: Base backoff in seconds for retries.
 
         Raises:
-            ValueError: If the token is empty.
+            ValueError: If the token is empty or retry settings are invalid.
         """
         if not token.strip():
             raise ValueError("RENDER_API_KEY must not be empty")
+        if retries < 1:
+            raise ValueError("retries must be at least 1")
+        if backoff < 0:
+            raise ValueError("backoff must be non-negative")
         self._token: str = token.strip()
         self._base_url: str = base_url.rstrip("/")
         self._timeout: float = timeout
+        self._retries: int = retries
+        self._backoff: float = backoff
+
+    def _sleep(self, attempt: int) -> None:
+        """Sleep with bounded exponential backoff before a retry.
+
+        Args:
+            attempt: One-based attempt number that just failed.
+        """
+        delay: float = min(self._backoff * 2 ** (attempt - 1), BACKOFF_MAX_SECONDS)
+        if delay > 0:
+            time.sleep(delay)
 
     def _request(
         self,
@@ -179,7 +204,10 @@ class RenderClient:
         path: str,
         payload: dict[str, Any] | None = None,
     ) -> tuple[int, Any]:
-        """Perform one Render API request.
+        """Perform one Render API request with bounded retries for GETs.
+
+        Idempotent ``GET`` requests retry on HTTP 429/5xx and socket/timeout
+        errors up to ``retries`` attempts. Non-GET requests are not retried.
 
         Args:
             method: HTTP method.
@@ -193,35 +221,81 @@ class RenderClient:
             RenderApiError: On network, HTTP or JSON failures.
         """
         data: bytes | None = None if payload is None else json.dumps(payload).encode("utf-8")
-        request: urllib.request.Request = urllib.request.Request(
-            f"{self._base_url}{path}",
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self._token}",
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                status: int = int(response.status)
-                raw: bytes = response.read()
-        except urllib.error.HTTPError as exc:
-            body: str = exc.read().decode("utf-8", errors="replace")
+        retryable: bool = method.upper() == "GET"
+        last_error: RenderApiError | None = None
+        for attempt in range(1, self._retries + 1):
+            request: urllib.request.Request = urllib.request.Request(
+                f"{self._base_url}{path}",
+                data=data,
+                method=method,
+                headers={
+                    "Authorization": f"Bearer {self._token}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                    status: int = int(response.status)
+                    raw: bytes = response.read()
+            except urllib.error.HTTPError as exc:
+                body: str = exc.read().decode("utf-8", errors="replace")
+                error: RenderApiError = RenderApiError(
+                    f"Render API {method} {path} failed: HTTP {exc.code} {body[:300]}",
+                    status=int(exc.code),
+                )
+                if retryable and int(exc.code) in RETRYABLE_STATUSES and attempt < self._retries:
+                    last_error = error
+                    self._sleep(attempt)
+                    continue
+                raise error from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason: Any = getattr(exc, "reason", exc)
+                error = RenderApiError(f"Render API {method} {path} failed: {reason}")
+                if retryable and attempt < self._retries:
+                    last_error = error
+                    self._sleep(attempt)
+                    continue
+                raise error from exc
+            if not raw:
+                return status, None
+            try:
+                parsed: Any = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RenderApiError(f"Render API {method} {path} returned invalid JSON") from exc
+            return status, parsed
+        if last_error is not None:
+            raise last_error
+        raise RenderApiError(f"Render API {method} {path} failed without a response")
+
+    def _list_page(
+        self,
+        path: str,
+        collection_key: str,
+        item_key: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch one bounded Render list page and fail closed at the page limit.
+
+        Args:
+            path: Collection API path.
+            collection_key: Wrapper key such as ``services``.
+            item_key: Nested item key such as ``service``.
+
+        Returns:
+            Normalized objects for the page.
+
+        Raises:
+            RenderApiError: On an HTTP/payload failure or when the page limit
+                is reached, because resources past the page would be missed.
+        """
+        _status, payload = self._request("GET", f"{path}?limit={PAGE_LIMIT}")
+        rows: list[dict[str, Any]] = _items(payload, collection_key, item_key)
+        if len(rows) >= PAGE_LIMIT:
             raise RenderApiError(
-                f"Render API {method} {path} failed: HTTP {exc.code} {body[:300]}",
-                status=int(exc.code),
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise RenderApiError(f"Render API {method} {path} failed: {exc.reason}") from exc
-        if not raw:
-            return status, None
-        try:
-            parsed: Any = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RenderApiError(f"Render API {method} {path} returned invalid JSON") from exc
-        return status, parsed
+                f"Render {collection_key} listing reached the {PAGE_LIMIT}-item page limit; "
+                "refusing to continue because resources past the page cannot be verified"
+            )
+        return rows
 
     def list_services(self) -> list[dict[str, Any]]:
         """List services visible to the token's workspace.
@@ -230,10 +304,9 @@ class RenderClient:
             Normalized service objects.
 
         Raises:
-            RenderApiError: On an HTTP or payload failure.
+            RenderApiError: On an HTTP, payload or page-limit failure.
         """
-        _status, payload = self._request("GET", "/services?limit=100")
-        return _items(payload, "services", "service")
+        return self._list_page("/services", "services", "service")
 
     def list_blueprints(self) -> list[dict[str, Any]]:
         """List Blueprints visible to the token's workspace.
@@ -242,10 +315,9 @@ class RenderClient:
             Normalized Blueprint objects.
 
         Raises:
-            RenderApiError: On an HTTP or payload failure.
+            RenderApiError: On an HTTP, payload or page-limit failure.
         """
-        _status, payload = self._request("GET", "/blueprints?limit=100")
-        return _items(payload, "blueprints", "blueprint")
+        return self._list_page("/blueprints", "blueprints", "blueprint")
 
     def get_blueprint(self, blueprint_id: str) -> dict[str, Any]:
         """Retrieve one Blueprint with its resources.
@@ -420,10 +492,12 @@ def execute(
     render_client: RenderClient | None = None,
     runner: fabric_cli.Runner | None = None,
 ) -> dict[str, Any]:
-    """Execute a confirmed teardown plan.
+    """Execute a confirmed teardown plan and return a partial-safe report.
 
     Render actions run first (Blueprint disconnect then service delete), then
-    Fabric analytics, then dataplatform. Absent resources are no-ops.
+    Fabric analytics, then dataplatform. Absent resources are no-ops. A failure
+    stops later destructive steps, is recorded in ``error``/``failed_step``, and
+    the report accumulated so far is still returned.
 
     Args:
         plan: Validated teardown plan.
@@ -431,14 +505,18 @@ def execute(
         runner: Fabric CLI runner; defaults to the real CLI.
 
     Returns:
-        A JSON-serializable execution report.
+        A JSON-serializable execution report; ``error`` is ``None`` on success.
 
     Raises:
         ValueError: If a Render plan exists without a Render client.
-        RenderApiError: If Render deletion fails.
-        fabric_cli.FabricError: If Fabric teardown fails.
     """
-    report: dict[str, Any] = {"target": plan.target, "render": None, "fabric": []}
+    report: dict[str, Any] = {
+        "target": plan.target,
+        "render": None,
+        "fabric": [],
+        "error": None,
+        "failed_step": None,
+    }
     if plan.render is not None:
         if render_client is None:
             raise ValueError("render_client is required for Render teardown")
@@ -449,17 +527,37 @@ def execute(
             "blueprint_id": plan.render.blueprint_id,
             "blueprint_removed": False,
         }
-        if plan.render.blueprint_id is not None:
-            render_report["blueprint_removed"] = bool(
-                render_client.disconnect_blueprint(plan.render.blueprint_id)
-            )
-        if plan.render.service_id is not None:
-            render_report["service_removed"] = bool(
-                render_client.delete_service(plan.render.service_id)
-            )
         report["render"] = render_report
+        try:
+            if plan.render.blueprint_id is not None:
+                render_report["blueprint_removed"] = bool(
+                    render_client.disconnect_blueprint(plan.render.blueprint_id)
+                )
+            if plan.render.service_id is not None:
+                render_report["service_removed"] = bool(
+                    render_client.delete_service(plan.render.service_id)
+                )
+        except RenderApiError as exc:
+            report["error"] = str(exc)
+            report["failed_step"] = "render"
+            return report
     for fabric_plan in plan.fabric:
-        report["fabric"].append(destroy.execute(fabric_plan, runner=runner))
+        try:
+            report["fabric"].append(destroy.execute(fabric_plan, runner=runner))
+        except fabric_cli.FabricError as exc:
+            report["fabric"].append(
+                {
+                    "workspace": fabric_plan.workspace,
+                    "profile": fabric_plan.profile,
+                    "status": "failed",
+                    "removed": False,
+                    "parameter_removed": False,
+                    "error": str(exc),
+                }
+            )
+            report["error"] = str(exc)
+            report["failed_step"] = f"fabric:{fabric_plan.profile}"
+            return report
     return report
 
 
@@ -547,10 +645,13 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_PLAN
     try:
         report: dict[str, Any] = execute(plan, render_client=render_client)
-    except (RenderApiError, fabric_cli.FabricError) as exc:
+    except (RenderApiError, fabric_cli.FabricError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    if report.get("error"):
+        sys.stderr.write(f"teardown failed at {report.get('failed_step')}: {report['error']}\n")
+        return 1
     return 0
 
 

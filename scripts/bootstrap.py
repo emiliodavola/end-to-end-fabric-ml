@@ -45,6 +45,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from atomic_io import atomic_write_text
 from ml_registry import ensure_registry
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -98,36 +99,113 @@ def fab(*args: str) -> dict[str, Any]:
         sys.stderr.write(proc.stdout + proc.stderr)
         raise SystemExit(f"fab failed: {' '.join(cmd)}")
     try:
-        envelope: dict[str, Any] = json.loads(proc.stdout)
+        envelope: Any = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"fab returned non-JSON output: {proc.stdout!r}") from exc
+    if not isinstance(envelope, dict):
+        raise SystemExit(f"fab returned a non-object JSON payload: {proc.stdout!r}")
     return envelope
 
 
+def _result(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Return the envelope's ``result`` object or fail on a malformed shape.
+
+    Args:
+        envelope: Parsed ``fab --json`` envelope.
+
+    Returns:
+        The ``result`` mapping.
+
+    Raises:
+        SystemExit: If ``result`` is missing or not an object.
+    """
+    result: Any = envelope.get("result")
+    if not isinstance(result, dict):
+        raise SystemExit(f"fab returned a malformed envelope: missing result object: {envelope!r}")
+    return result
+
+
 def api_values(*args: str) -> list[dict[str, Any]]:
-    """Return the concatenated ``text.value`` payloads of a ``fab api`` call."""
+    """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
+
+    Args:
+        *args: Arguments passed to ``fab api``.
+
+    Returns:
+        The concatenated object entries.
+
+    Raises:
+        SystemExit: If the envelope or any chunk is malformed.
+    """
     envelope: dict[str, Any] = fab("api", *args)
+    data: Any = _result(envelope).get("data", [])
+    if not isinstance(data, list):
+        raise SystemExit(f"fab api returned a malformed data payload: {data!r}")
     values: list[dict[str, Any]] = []
-    for chunk in envelope.get("result", {}).get("data", []):
+    for chunk in data:
+        if not isinstance(chunk, dict):
+            raise SystemExit(f"fab api returned a non-object chunk: {chunk!r}")
         text: Any = chunk.get("text")
-        if isinstance(text, dict) and isinstance(text.get("value"), list):
-            values.extend(text["value"])
+        if not isinstance(text, dict) or not isinstance(text.get("value"), list):
+            raise SystemExit(f"fab api returned a malformed text chunk: {chunk!r}")
+        for entry in text["value"]:
+            if not isinstance(entry, dict):
+                raise SystemExit(f"fab api returned a non-object value entry: {entry!r}")
+            values.append(entry)
     return values
 
 
 def ls_names(path: str | None = None) -> set[str]:
-    """Return the names visible at the root or inside a workspace path."""
+    """Return the names visible at the root or inside a workspace path.
+
+    Args:
+        path: Optional workspace path; ``None`` lists the root.
+
+    Returns:
+        The entry names.
+
+    Raises:
+        SystemExit: If the listing payload is malformed.
+    """
     args: list[str] = ["ls"] if path is None else ["ls", path]
     envelope: dict[str, Any] = fab(*args)
-    entries: list[dict[str, Any]] = envelope.get("result", {}).get("data", [])
-    return {str(entry["name"]) for entry in entries}
+    data: Any = _result(envelope).get("data", [])
+    if not isinstance(data, list):
+        raise SystemExit(f"fab ls returned a malformed data payload: {data!r}")
+    names: set[str] = set()
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise SystemExit(f"fab ls returned a non-object entry: {entry!r}")
+        name: Any = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise SystemExit(f"fab ls returned an entry without a valid name: {entry!r}")
+        names.add(name)
+    return names
 
 
 def exists(path: str) -> bool:
-    """Return whether a workspace path (item or folder) exists."""
+    """Return whether a workspace path (item or folder) exists.
+
+    Args:
+        path: Workspace path to probe.
+
+    Returns:
+        ``True`` for a literal ``true`` response, ``False`` for a literal
+        ``false`` response.
+
+    Raises:
+        SystemExit: If the response is malformed or reports anything else.
+    """
     envelope: dict[str, Any] = fab("exists", path)
-    message: str = str(envelope.get("result", {}).get("message", "")).strip().lower()
-    return message == "true"
+    message: str = str(_result(envelope).get("message", "")).strip().lower()
+    if message == "true":
+        return True
+    if message == "false":
+        return False
+    raise SystemExit(
+        f"fab exists returned an unexpected response for {path!r}: {message!r} "
+        "(expected 'true' or 'false')"
+    )
 
 
 def fabric_capacity_names(capacities: list[dict[str, Any]]) -> list[str]:
@@ -450,8 +528,7 @@ def write_parameter_file(
         The generated ``fabric/<profile>/parameter.yml`` path.
     """
     target: Path = parameter_file(profile)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_parameter_yaml(config, workspace_id, lakehouses), encoding="utf-8")
+    atomic_write_text(target, render_parameter_yaml(config, workspace_id, lakehouses))
     return target
 
 

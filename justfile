@@ -3,28 +3,30 @@
 # Confirm a teardown with the `--` separator:
 #   just destroy dataplatform ws_dataplatform_dev -- --yes
 set shell := ["pwsh", "-NoProfile", "-Command"]
+set unstable
+set lists
 
 default:
     @just --list
 
 bootstrap profile="dataplatform":
-    uv run python scripts/bootstrap.py --profile {{profile}}
+    uv run python scripts/bootstrap.py --profile {{quote(profile)}}
 
 deploy profile="dataplatform" types="Notebook":
-    uv run python scripts/deploy.py --profile {{profile}} --types {{types}}
+    uv run python scripts/deploy.py --profile {{quote(profile)}} --types {{quote(types)}}
 
 status profile="analytics":
-    uv run python scripts/status.py --profile {{profile}}
+    uv run python scripts/status.py --profile {{quote(profile)}}
 
 status-all:
     uv run python scripts/status.py --profile dataplatform
     uv run python scripts/status.py --profile analytics
 
-destroy profile="dataplatform" workspace *extra:
-    uv run python scripts/destroy.py --profile {{profile}} --workspace "{{workspace}}" {{extra}}
+destroy profile="dataplatform" workspace="" *extra:
+    uv run python scripts/destroy.py --profile {{quote(profile)}} --workspace {{quote(workspace)}} {{quote(extra)}}
 
 destroy-all *extra:
-    uv run python scripts/destroy_all.py {{extra}}
+    uv run python scripts/destroy_all.py {{quote(extra)}}
 
 versions:
     uv run python scripts/versions.py

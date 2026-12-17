@@ -28,6 +28,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from atomic_io import atomic_write_text
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DOCS_DIR: Path = ROOT / "docs"
@@ -64,7 +66,17 @@ RUNTIME_COMPONENTS: dict[str, dict[str, str]] = {
 
 
 def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope."""
+    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
+
+    Args:
+        *args: Arguments passed to ``fab``.
+
+    Returns:
+        The parsed JSON envelope.
+
+    Raises:
+        SystemExit: If the command fails or does not return a JSON object.
+    """
     cmd: list[str] = ["fab", *args, "--json"]
     proc: subprocess.CompletedProcess[str] = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8"
@@ -73,19 +85,59 @@ def fab(*args: str) -> dict[str, Any]:
         sys.stderr.write(proc.stdout + proc.stderr)
         raise SystemExit(f"fab failed: {' '.join(cmd)}")
     try:
-        return json.loads(proc.stdout)
+        envelope: Any = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"fab returned non-JSON output: {proc.stdout!r}") from exc
+    if not isinstance(envelope, dict):
+        raise SystemExit(f"fab returned a non-object JSON payload: {proc.stdout!r}")
+    return envelope
+
+
+def _result(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Return the envelope's ``result`` object or fail on a malformed shape.
+
+    Args:
+        envelope: Parsed ``fab --json`` envelope.
+
+    Returns:
+        The ``result`` mapping.
+
+    Raises:
+        SystemExit: If ``result`` is missing or not an object.
+    """
+    result: Any = envelope.get("result")
+    if not isinstance(result, dict):
+        raise SystemExit(f"fab returned a malformed envelope: missing result object: {envelope!r}")
+    return result
 
 
 def api_values(*args: str) -> list[dict[str, Any]]:
-    """Return the concatenated ``text.value`` payloads of a ``fab api`` call."""
+    """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
+
+    Args:
+        *args: Arguments passed to ``fab api``.
+
+    Returns:
+        The concatenated object entries.
+
+    Raises:
+        SystemExit: If the envelope or any chunk is malformed.
+    """
     envelope: dict[str, Any] = fab("api", *args)
+    data: Any = _result(envelope).get("data", [])
+    if not isinstance(data, list):
+        raise SystemExit(f"fab api returned a malformed data payload: {data!r}")
     values: list[dict[str, Any]] = []
-    for chunk in envelope.get("result", {}).get("data", []):
+    for chunk in data:
+        if not isinstance(chunk, dict):
+            raise SystemExit(f"fab api returned a non-object chunk: {chunk!r}")
         text: Any = chunk.get("text")
-        if isinstance(text, dict) and isinstance(text.get("value"), list):
-            values.extend(text["value"])
+        if not isinstance(text, dict) or not isinstance(text.get("value"), list):
+            raise SystemExit(f"fab api returned a malformed text chunk: {chunk!r}")
+        for entry in text["value"]:
+            if not isinstance(entry, dict):
+                raise SystemExit(f"fab api returned a non-object value entry: {entry!r}")
+            values.append(entry)
     return values
 
 
@@ -323,11 +375,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("Fabric platform versions changed; rerun scripts/versions.py and review the diff.")
         return 1
-    JSON_PATH.write_text(
+    atomic_write_text(
+        JSON_PATH,
         json.dumps(manifest, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
     )
-    MARKDOWN_PATH.write_text(render_markdown(manifest), encoding="utf-8")
+    atomic_write_text(MARKDOWN_PATH, render_markdown(manifest))
     print(f"Wrote {JSON_PATH} and {MARKDOWN_PATH}.")
     return 0
 

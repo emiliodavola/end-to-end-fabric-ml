@@ -505,6 +505,10 @@ uv run python scripts/schedule_forecast.py --dry-run
 uv run python scripts/schedule_forecast.py
 ```
 
+Re-running the command is idempotent: it lists the item's schedule and updates the existing
+schedule id with `fab job run-update` instead of creating a duplicate. Invalid intervals, reversed
+dates and item/profile mismatches fail before any Fabric call.
+
 The live schedule is `53134f26-9e24-4fd5-9497-efe0832d37e2`, enabled, `interval=60`. Create the
 shortcut once (idempotent with `-f`):
 
@@ -650,8 +654,9 @@ uv run python scripts/status.py --profile analytics --json
 ```
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
-(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a missing summary is
-reported as unknown.
+(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a genuinely missing
+summary is reported as unknown, while a Fabric/auth query failure or malformed payload exits
+nonzero with the error instead of printing zero runs or an unknown summary.
 
 Teardown is separate from deploy and never runs implicitly. It requires the exact workspace name and
 `--yes`; without `--yes` it prints the plan and exits 2. An absent workspace is a no-op. Destroy the
@@ -663,8 +668,11 @@ uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_de
 uv run python scripts/destroy.py --profile dataplatform --workspace ws_dataplatform_dev --yes
 ```
 
-`--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A workspace not in the
-profile TOML (for example the drill workspace) needs `--allow-unlisted`.
+`--clean-params` also removes the generated `fabric/<profile>/parameter.yml`. A disposable workspace
+not in the profile TOML (a name containing a `_dev` token, for example the drill workspace) needs
+`--allow-unlisted`; a production-looking unlisted name (for example `ws_prod`) is refused unless the
+dedicated `--allow-production` override is also passed. Profile names are restricted to
+`[a-z0-9_]+` and profile-derived paths stay under `conf/` and `fabric/`.
 
 Full teardown before the Fabric trial expiration (`scripts/destroy_all.py`, issue #93) covers
 Render and both Fabric workspaces in the safe order: disconnect the Render Blueprint (so it

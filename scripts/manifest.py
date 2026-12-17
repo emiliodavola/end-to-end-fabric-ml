@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib import error, request
+
+from atomic_io import atomic_write_text
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT: Path = ROOT / "conf" / "manifest.csv"
@@ -47,6 +50,9 @@ CSV_FIELDS: tuple[str, ...] = (
     "status",
 )
 USER_AGENT: str = "end-to-end-fabric-ml/0.1 manifest-build"
+RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+BACKOFF_BASE_SECONDS: float = 0.5
+BACKOFF_MAX_SECONDS: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -127,11 +133,15 @@ def http_head(url: str, timeout: float, attempts: int) -> tuple[int, dict[str, s
             with request.urlopen(req, timeout=timeout) as response:
                 return int(response.status), dict(response.headers.items())
         except error.HTTPError as exc:
-            return int(exc.code), dict(exc.headers.items()) if exc.headers else {}
+            headers: dict[str, str] = dict(exc.headers.items()) if exc.headers else {}
+            if int(exc.code) in RETRYABLE_STATUSES and attempt < attempts:
+                time.sleep(min(BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), BACKOFF_MAX_SECONDS))
+                continue
+            return int(exc.code), headers
         except (error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
             if attempt < attempts:
-                time.sleep(0.5 * attempt)
+                time.sleep(min(BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), BACKOFF_MAX_SECONDS))
     raise ConnectionError(f"HEAD failed after {attempts} attempts: {url}") from last_error
 
 
@@ -183,13 +193,18 @@ def build_rows(
 
 
 def write_manifest(rows: list[ManifestRow], output: Path) -> None:
-    """Write the manifest rows to ``output`` as UTF-8 CSV with a fixed schema."""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("w", newline="", encoding="utf-8") as fh:
-        writer: csv.DictWriter = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(asdict(row))
+    """Write the manifest rows to ``output`` atomically as UTF-8 CSV.
+
+    Args:
+        rows: Manifest rows to write.
+        output: Destination CSV path.
+    """
+    buffer: io.StringIO = io.StringIO(newline="")
+    writer: csv.DictWriter = csv.DictWriter(buffer, fieldnames=CSV_FIELDS, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(asdict(row))
+    atomic_write_text(output, buffer.getvalue())
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -208,6 +223,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-request timeout (s)")
     parser.add_argument("--attempts", type=int, default=3, help="Retries per request")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent requests")
+    parser.add_argument(
+        "--allow-errors",
+        action="store_true",
+        help="Write error rows to the manifest instead of refusing to replace it",
+    )
     return parser.parse_args(argv)
 
 
@@ -227,17 +247,25 @@ def main(argv: list[str] | None = None) -> int:
         services, months, float(args.timeout), int(args.attempts), int(args.workers)
     )
     output: Path = Path(str(args.out))
-    write_manifest(rows, output)
 
     counts: dict[str, int] = {"present": 0, "missing": 0, "error": 0}
     for row in rows:
         counts[row.status] = counts.get(row.status, 0) + 1
+    errors: int = counts.get("error", 0)
+    if errors and not bool(args.allow_errors):
+        print(
+            f"Refusing to replace {output}: {errors} probe error row(s). "
+            "Fix connectivity or pass --allow-errors to write them."
+        )
+        print(
+            f"  present={counts.get('present', 0)} "
+            f"missing={counts.get('missing', 0)} error={errors}"
+        )
+        return 1
+    write_manifest(rows, output)
     print(f"Wrote {len(rows)} rows to {output}")
-    print(
-        f"  present={counts.get('present', 0)} "
-        f"missing={counts.get('missing', 0)} error={counts.get('error', 0)}"
-    )
-    return 0 if counts.get("error", 0) == 0 else 1
+    print(f"  present={counts.get('present', 0)} missing={counts.get('missing', 0)} error={errors}")
+    return 0 if errors == 0 else 1
 
 
 if __name__ == "__main__":

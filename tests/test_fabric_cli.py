@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+from typing import Any
 
 import fabric_cli
 import pytest
 
 
 def _proc(
-    payload: dict[str, object] | None = None,
+    payload: dict[str, Any] | None = None,
     *,
     code: int = 0,
     stdout: str | None = None,
@@ -47,7 +48,7 @@ def test_run_fab_raises_on_non_json() -> None:
 
 
 def test_exists_reads_the_message() -> None:
-    """``exists`` treats only the literal true message as present."""
+    """``exists`` treats only literal true/false messages as answers."""
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         return _proc({"result": {"message": "false"}})
@@ -58,14 +59,50 @@ def test_exists_reads_the_message() -> None:
     assert not fabric_cli.exists("ws.Workspace", runner=runner)
 
 
+def test_exists_raises_on_malformed_output() -> None:
+    """An empty or unexpected message fails closed instead of meaning absent."""
+
+    def runner_for(payload: dict[str, Any]) -> fabric_cli.Runner:
+        def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return _proc(payload)
+
+        return runner
+
+    for payload in ({}, {"result": {"message": ""}}, {"result": {"message": "yes"}}):
+        with pytest.raises(fabric_cli.FabricError):
+            fabric_cli.exists("ws.Workspace", runner=runner_for(payload))
+
+
 def test_ls_names_and_entries() -> None:
-    """Listing keeps names and ignores malformed entries."""
+    """Listing returns object entries and names."""
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        return _proc({"result": {"data": [{"name": "a"}, {"name": "b"}, "junk"]}})
+        return _proc({"result": {"data": [{"name": "a"}, {"name": "b"}]}})
 
     assert fabric_cli.ls_names("ws.Workspace", runner=runner) == {"a", "b"}
     assert len(fabric_cli.ls_entries("ws.Workspace", runner=runner)) == 2
+
+
+def test_ls_raises_on_malformed_entries() -> None:
+    """Malformed listing payloads raise instead of silently returning empty data."""
+
+    def runner_for(payload: dict[str, Any]) -> fabric_cli.Runner:
+        def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return _proc(payload)
+
+        return runner
+
+    for payload in (
+        {"result": {"data": "nope"}},
+        {"result": {"data": [{"name": "a"}, "junk"]}},
+    ):
+        with pytest.raises(fabric_cli.FabricError):
+            fabric_cli.ls_entries("ws.Workspace", runner=runner_for(payload))
+    with pytest.raises(fabric_cli.FabricError):
+        fabric_cli.ls_names(
+            "ws.Workspace",
+            runner=runner_for({"result": {"data": [{"name": "a"}, {"other": "x"}]}}),
+        )
 
 
 def test_run_raw_does_not_append_json() -> None:

@@ -21,18 +21,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import fabric_cli
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "analytics"
-DEFAULT_START: str = datetime.now(UTC).strftime("%Y-%m-%dT00:00:00")
-FREEZE_AT: str = "2027-01-20T00:00:00"
 DEFAULT_END: str = "2027-01-19T23:00:00"
 DEFAULT_INTERVAL: int = 60
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
@@ -41,6 +40,70 @@ ITEM_PATHS: dict[str, str] = {
     "monitor": "ml.Folder/Monitor_Forecast.Notebook",
     "replay": "ops.Folder/Replay_Month.Notebook",
 }
+PROFILE_ITEMS: dict[str, frozenset[str]] = {
+    "analytics": frozenset({"serve", "monitor"}),
+    "dataplatform": frozenset({"replay"}),
+}
+
+
+def default_start(now: datetime | None = None) -> str:
+    """Return today's 00:00:00 UTC date string used as the default start.
+
+    Args:
+        now: Optional reference instant; defaults to the current UTC time.
+
+    Returns:
+        A ``YYYY-MM-DDT00:00:00`` UTC timestamp with no offset.
+    """
+    current: datetime = datetime.now(UTC) if now is None else now
+    current = current.replace(tzinfo=UTC) if current.tzinfo is None else current.astimezone(UTC)
+    return current.strftime("%Y-%m-%dT00:00:00")
+
+
+def validate_args(
+    profile: str,
+    item: str,
+    start: str,
+    end: str,
+    interval: int,
+) -> tuple[datetime, datetime]:
+    """Validate schedule inputs before any Fabric call.
+
+    Args:
+        profile: Workspace profile name.
+        item: Schedule item key (``serve``, ``monitor`` or ``replay``).
+        start: UTC start datetime (no offset).
+        end: UTC end datetime (no offset).
+        interval: Minutes between runs.
+
+    Returns:
+        The parsed ``(start, end)`` datetimes.
+
+    Raises:
+        ValueError: If the profile/item combination is unsupported, the
+            interval is not positive, the dates are malformed or reversed.
+    """
+    if profile not in PROFILE_ITEMS:
+        raise ValueError(
+            f"unsupported profile {profile!r}; expected one of {sorted(PROFILE_ITEMS)}"
+        )
+    if item not in ITEM_PATHS:
+        raise ValueError(f"unsupported item {item!r}; expected one of {sorted(ITEM_PATHS)}")
+    if item not in PROFILE_ITEMS[profile]:
+        raise ValueError(
+            f"item {item!r} is not supported for profile {profile!r}; "
+            f"expected one of {sorted(PROFILE_ITEMS[profile])}"
+        )
+    if interval <= 0:
+        raise ValueError(f"--interval must be a positive number of minutes, got {interval}")
+    try:
+        start_dt: datetime = datetime.fromisoformat(start)
+        end_dt: datetime = datetime.fromisoformat(end)
+    except ValueError as exc:
+        raise ValueError(f"invalid --start/--end datetime: {exc}") from exc
+    if end_dt <= start_dt:
+        raise ValueError(f"--end {end!r} must be after --start {start!r}")
+    return start_dt, end_dt
 
 
 def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
@@ -67,7 +130,12 @@ def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> d
 
     Returns:
         The schedule payload.
+
+    Raises:
+        ValueError: If the interval is not positive.
     """
+    if interval <= 0:
+        raise ValueError(f"--interval must be a positive number of minutes, got {interval}")
     return {
         "enabled": True,
         "configuration": {
@@ -80,12 +148,36 @@ def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> d
     }
 
 
+def _create_args(
+    workspace: str,
+    payload: dict[str, Any],
+    item_path: str = ITEM_PATHS["serve"],
+) -> list[str]:
+    """Build the ``fab`` arguments (after ``fab``) creating a schedule.
+
+    Args:
+        workspace: Workspace display name.
+        payload: Schedule payload.
+        item_path: Notebook item path to schedule.
+
+    Returns:
+        The CLI arguments, without ``fab`` or ``--json``.
+    """
+    return [
+        "job",
+        "run-sch",
+        f"{workspace}.Workspace/{item_path}",
+        "--input",
+        json.dumps(payload),
+    ]
+
+
 def command(
     workspace: str,
     payload: dict[str, Any],
     item_path: str = ITEM_PATHS["serve"],
 ) -> list[str]:
-    """Build the ``fab`` command for a forecast schedule.
+    """Build the ``fab`` command that creates a forecast schedule.
 
     Args:
         workspace: Workspace display name.
@@ -95,15 +187,114 @@ def command(
     Returns:
         The command list.
     """
+    return ["fab", *_create_args(workspace, payload, item_path), "--json"]
+
+
+def update_command(
+    workspace: str,
+    schedule_id: str,
+    payload: dict[str, Any],
+    item_path: str = ITEM_PATHS["serve"],
+) -> list[str]:
+    """Build the ``fab`` command that updates an existing schedule.
+
+    Args:
+        workspace: Workspace display name.
+        schedule_id: Existing Fabric job schedule id.
+        payload: Complete schedule payload.
+        item_path: Notebook item path the schedule belongs to.
+
+    Returns:
+        The command list.
+    """
     return [
         "fab",
         "job",
-        "run-sch",
+        "run-update",
         f"{workspace}.Workspace/{item_path}",
+        "--id",
+        schedule_id,
         "--input",
         json.dumps(payload),
         "--json",
     ]
+
+
+def list_schedules(
+    workspace: str,
+    item_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> list[dict[str, Any]]:
+    """Return the existing schedules for an item.
+
+    Args:
+        workspace: Workspace display name.
+        item_path: Notebook item path.
+        runner: Subprocess runner.
+
+    Returns:
+        The existing schedule entries.
+
+    Raises:
+        fabric_cli.FabricError: If the query fails or the payload is malformed.
+    """
+    path: str = f"{workspace}.Workspace/{item_path}"
+    envelope: dict[str, Any] = fabric_cli.run_fab(
+        ["job", "run-list", path, "--schedule"], runner=runner
+    )
+    result: Any = envelope.get("result")
+    if not isinstance(result, dict):
+        raise fabric_cli.FabricError(
+            f"fab returned a malformed envelope for schedule listing: {envelope!r}"
+        )
+    data: Any = result.get("data", [])
+    if not isinstance(data, list):
+        raise fabric_cli.FabricError(f"fab job run-list returned malformed data: {data!r}")
+    schedules: list[dict[str, Any]] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise fabric_cli.FabricError(f"fab job run-list returned a non-object entry: {entry!r}")
+        schedules.append(dict(entry))
+    return schedules
+
+
+def existing_schedule_id(
+    workspace: str,
+    item_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> str | None:
+    """Return the single existing schedule id for an item, if any.
+
+    Fabric supports at most one schedule per item. More than one entry is a
+    conflict that must be resolved manually instead of creating another one.
+
+    Args:
+        workspace: Workspace display name.
+        item_path: Notebook item path.
+        runner: Subprocess runner.
+
+    Returns:
+        The existing schedule id, or ``None`` when the item has no schedule.
+
+    Raises:
+        fabric_cli.FabricError: If listing fails, returns duplicates, or an
+            entry lacks a usable id.
+    """
+    schedules: list[dict[str, Any]] = list_schedules(workspace, item_path, runner=runner)
+    if not schedules:
+        return None
+    if len(schedules) > 1:
+        raise fabric_cli.FabricError(
+            f"multiple schedules already exist for {item_path}; refusing to create another"
+        )
+    schedule_id: Any = schedules[0].get("id")
+    if not isinstance(schedule_id, str) or not schedule_id.strip():
+        raise fabric_cli.FabricError(
+            f"existing schedule for {item_path} has no usable id: {schedules[0]!r}"
+        )
+    return schedule_id.strip()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -116,11 +307,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         The parsed arguments.
     """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
-        description="Create the hourly Serve_Forecast or Monitor_Forecast schedule."
+        description="Create or update the hourly Serve_Forecast or Monitor_Forecast schedule."
     )
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
     parser.add_argument("--item", choices=sorted(ITEM_PATHS), default="serve")
-    parser.add_argument("--start", default=DEFAULT_START, help="UTC start datetime")
+    parser.add_argument(
+        "--start",
+        default=None,
+        help="UTC start datetime (default: today 00:00:00 UTC)",
+    )
     parser.add_argument("--end", default=DEFAULT_END, help="UTC end datetime")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     parser.add_argument("--timezone", default=DEFAULT_TIMEZONE)
@@ -128,33 +323,57 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Create the schedule and return a process exit code.
+def main(
+    argv: list[str] | None = None,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> int:
+    """Create or update the schedule and return a process exit code.
 
     Args:
         argv: Argument list; defaults to ``sys.argv[1:]``.
+        runner: Optional subprocess runner for tests.
 
     Returns:
-        ``0`` when the schedule command succeeds.
+        ``0`` when the schedule command succeeds, ``1`` on validation or CLI
+        failure.
     """
     args: argparse.Namespace = parse_args(argv)
-    config: dict[str, Any] = load_config(str(args.profile))
+    profile: str = str(args.profile)
+    item: str = str(args.item)
+    start: str = str(args.start) if args.start else default_start()
+    try:
+        validate_args(profile, item, start, str(args.end), int(args.interval))
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    try:
+        config: dict[str, Any] = load_config(profile)
+    except OSError as exc:
+        sys.stderr.write(f"cannot read profile config for {profile!r}: {exc}\n")
+        return 1
     workspace: str = str(config.get("workspace", "")).strip()
     if not workspace:
         raise SystemExit("the profile TOML has no `workspace`")
     payload: dict[str, Any] = schedule_payload(
-        str(args.start), str(args.end), int(args.interval), str(args.timezone)
+        start, str(args.end), int(args.interval), str(args.timezone)
     )
-    cmd: list[str] = command(workspace, payload, ITEM_PATHS[str(args.item)])
+    item_path: str = ITEM_PATHS[item]
     if args.dry_run:
-        print(" ".join(cmd))
+        print(" ".join(command(workspace, payload, item_path)))
         return 0
-    proc: subprocess.CompletedProcess[str] = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8"
-    )
-    sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
-    return proc.returncode
+    try:
+        schedule_id: str | None = existing_schedule_id(workspace, item_path, runner=runner)
+        if schedule_id is None:
+            fab_args: list[str] = _create_args(workspace, payload, item_path)
+        else:
+            fab_args = update_command(workspace, schedule_id, payload, item_path)[1:-1]
+        envelope: dict[str, Any] = fabric_cli.run_fab(fab_args, runner=runner)
+    except fabric_cli.FabricError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    sys.stdout.write(json.dumps(envelope) + "\n")
+    return 0
 
 
 if __name__ == "__main__":

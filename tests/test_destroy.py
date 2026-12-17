@@ -58,6 +58,33 @@ def test_build_plan_rejects_a_mismatch() -> None:
     assert plan.workspace == "ws_analytics_dev"
 
 
+def test_build_plan_rejects_invalid_profile_before_path_access() -> None:
+    """Path separators and traversal in a profile name are refused."""
+    for profile in ("../evil", "a/b", "a\\b", "..", "DataPlatform", ""):
+        with pytest.raises(SystemExit):
+            destroy.build_plan(profile=profile, workspace="ws_dataplatform_dev")
+
+
+def test_build_plan_refuses_production_looking_unlisted_workspace() -> None:
+    """Unlisted names without a _dev token need the dedicated production override."""
+    with pytest.raises(SystemExit):
+        destroy.build_plan(profile="dataplatform", workspace="ws_prod", allow_unlisted=True)
+    plan = destroy.build_plan(
+        profile="dataplatform",
+        workspace="ws_prod",
+        allow_unlisted=True,
+        allow_production=True,
+    )
+    assert plan.workspace == "ws_prod"
+
+
+def test_execute_does_not_report_absent_on_malformed_exists() -> None:
+    """A malformed existence response raises instead of skipping deletion."""
+    plan = destroy.build_plan(profile="dataplatform", workspace="ws_dataplatform_dev")
+    with pytest.raises(destroy.fabric_cli.FabricError):
+        destroy.execute(plan, runner=_runner([], exists_message="maybe"))
+
+
 def test_execute_is_a_noop_when_absent() -> None:
     """An absent workspace removes nothing and exits cleanly."""
     seen: list[list[str]] = []

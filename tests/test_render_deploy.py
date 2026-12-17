@@ -102,6 +102,14 @@ def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:
         ".env",
         ".env.*",
         ".streamlit/secrets.toml",
+        ".streamlit/secrets.*",
+        "*.pem",
+        "*.key",
+        "*.pfx",
+        "*.p12",
+        ".azure",
+        ".aws",
+        ".git-credentials",
         "fabric",
         "conf",
         "docs",
@@ -110,6 +118,49 @@ def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:
         "data",
     ):
         assert required in entries
+
+
+def test_ignore_files_cover_secret_patterns() -> None:
+    """Both ignore files exclude secret patterns; gitignore covers nested parameter files."""
+    gitignore: str = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for pattern in (
+        ".streamlit/secrets.*",
+        "*.pem",
+        "*.key",
+        "*.pfx",
+        "*.p12",
+        ".aws/",
+        ".git-credentials",
+        "fabric/**/parameter.yml",
+    ):
+        assert pattern in gitignore
+
+
+def test_deploy_workflow_checkout_does_not_persist_credentials() -> None:
+    """The Render deploy checkout drops persisted credentials."""
+    job: dict[str, Any] = _render_workflow()["jobs"]["deploy"]
+    checkout: dict[str, Any] = next(
+        step for step in job["steps"] if str(step.get("name", "")).startswith("Check out")
+    )
+    assert checkout["with"]["persist-credentials"] is False
+
+
+def test_ci_audits_app_group_and_limits_secret_scan_permissions() -> None:
+    """CI syncs/audits app dependencies and the secret scan keeps read-only permissions."""
+    ci: Any = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    checks: dict[str, Any] = ci["jobs"]["checks"]
+    sync_steps: list[dict[str, Any]] = [
+        step for step in checks["steps"] if "--group forecast" in str(step.get("run", ""))
+    ]
+    assert any("--group app" in str(step["run"]) for step in sync_steps)
+    audit: str = "\n".join(str(step.get("run", "")) for step in checks["steps"])
+    assert "pip-audit" in audit
+    secret_scan: dict[str, Any] = ci["jobs"]["secret-scan"]
+    assert secret_scan["permissions"] == {"contents": "read"}
+    template: str = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+    assert "forecast and app dependency groups" in template
 
 
 def test_deploy_workflow_triggers_and_permissions() -> None:

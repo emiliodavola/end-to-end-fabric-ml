@@ -153,7 +153,10 @@ publish_all_items(workspace)  # create-or-update every in-scope item
 ```
 
 - `environment` is required for parameter replacement and must match a key in `parameter.yml`.
-  If the key is absent, replacements are skipped silently.
+  `fabric-cicd` skips replacements silently when the key is absent; `scripts/deploy.py` therefore
+  validates that every rule in the generated `parameter.yml` defines the requested key and fails
+  before publishing otherwise. `--workspace` overrides that differ from the profile that generated
+  `parameter.yml` are rejected; rerun `scripts/bootstrap.py` for the target workspace instead.
 - `item_type_in_scope` is the blast radius. Publish the smallest set the step needs; a full
   workspace publish on every run is unnecessary and slows the loop.
 - `token_credential` can be any `azure.identity` credential (`AzureCliCredential` locally, a

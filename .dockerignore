@@ -4,7 +4,15 @@
 .venv
 .env
 .env.*
+.streamlit/secrets.*
 .streamlit/secrets.toml
+*.pem
+*.key
+*.pfx
+*.p12
+.azure
+.aws
+.git-credentials
 **/__pycache__
 *.py[cod]
 .pytest_cache

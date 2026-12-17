@@ -52,18 +52,28 @@ def job_runs(item_path: str, *, runner: fabric_cli.Runner | None = None) -> list
         runner: Subprocess runner.
 
     Returns:
-        The run entries, or an empty list when the query fails.
+        The run entries; an empty list only when Fabric returned no runs.
+
+    Raises:
+        fabric_cli.FabricError: If the query fails or the payload is malformed.
     """
-    try:
-        envelope: dict[str, Any] = fabric_cli.run_fab(
-            ["job", "run-list", item_path, "--schedule"], runner=runner
+    envelope: dict[str, Any] = fabric_cli.run_fab(
+        ["job", "run-list", item_path, "--schedule"], runner=runner
+    )
+    result: Any = envelope.get("result")
+    if not isinstance(result, dict):
+        raise fabric_cli.FabricError(
+            f"fab returned a malformed envelope for job run-list: {envelope!r}"
         )
-    except fabric_cli.FabricError:
-        return []
-    data: Any = envelope.get("result", {}).get("data", [])
+    data: Any = result.get("data", [])
     if not isinstance(data, list):
-        return []
-    return [dict(entry) for entry in data if isinstance(entry, dict)]
+        raise fabric_cli.FabricError(f"fab job run-list returned malformed data: {data!r}")
+    rows: list[dict[str, Any]] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise fabric_cli.FabricError(f"fab job run-list returned a non-object entry: {entry!r}")
+        rows.append(dict(entry))
+    return rows
 
 
 def download_summary(
@@ -71,24 +81,39 @@ def download_summary(
 ) -> dict[str, Any] | None:
     """Download and parse the serving summary.
 
+    Absence is distinguished from failure: a missing summary file returns
+    ``None``, while a failed download or malformed JSON raises.
+
     Args:
         workspace: Workspace display name that holds the analytics lakehouse.
         runner: Subprocess runner.
 
     Returns:
-        The summary, or ``None`` when it cannot be downloaded or parsed.
+        The summary, or ``None`` when the summary file does not exist.
+
+    Raises:
+        fabric_cli.FabricError: If the existence probe, download or JSON parse fails.
     """
     source: str = f"{workspace}.Workspace/{SUMMARY_PATH}"
+    if not fabric_cli.exists(source, runner=runner):
+        return None
     with tempfile.TemporaryDirectory() as tmp:
         destination: Path = Path(tmp) / "summary.json"
         proc = fabric_cli.run_raw(["cp", source, str(destination), "-f"], runner=runner)
         if proc.returncode != 0 or not destination.exists():
-            return None
+            detail: str = (proc.stderr or proc.stdout).strip()
+            raise fabric_cli.FabricError(f"failed to download serving summary {source}: {detail}")
         try:
-            payload: Any = json.loads(destination.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-    return dict(payload) if isinstance(payload, dict) else None
+            raw: str = destination.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise fabric_cli.FabricError(f"failed to read serving summary {source}") from exc
+        try:
+            payload: Any = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise fabric_cli.FabricError(f"serving summary {source} is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise fabric_cli.FabricError(f"serving summary {source} is not a JSON object")
+    return dict(payload)
 
 
 def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[str, Any]:
@@ -100,6 +125,9 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
 
     Returns:
         The report: workspace, existence, items, schedule and serving summary.
+
+    Raises:
+        fabric_cli.FabricError: If any Fabric query or payload fails.
     """
     workspace: str = load_workspace(profile)
     workspace_path: str = f"{workspace}.Workspace"

@@ -2,16 +2,135 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+import subprocess
+from datetime import UTC, datetime
 
+import pytest
 import schedule_forecast
 
 
-def test_default_end_is_not_after_the_freeze() -> None:
-    """The default schedule ends before the 2027-01-20 D26 freeze."""
+def _proc(payload: dict[str, object], *, code: int = 0) -> subprocess.CompletedProcess[str]:
+    """Build a fake successful ``fab`` process."""
+    return subprocess.CompletedProcess(
+        args=["fab"], returncode=code, stdout=json.dumps(payload), stderr=""
+    )
+
+
+def test_default_end_matches_the_documented_freeze_boundary() -> None:
+    """The default schedule ends at the last hour before the D26 freeze."""
+    assert schedule_forecast.DEFAULT_END == "2027-01-19T23:00:00"
     end: datetime = datetime.fromisoformat(schedule_forecast.DEFAULT_END)
-    freeze: datetime = datetime.fromisoformat(schedule_forecast.FREEZE_AT)
-    assert end < freeze
+    assert end < datetime(2027, 1, 20)
+
+
+def test_default_start_is_computed_from_the_reference_instant() -> None:
+    """The start default is explicit and derived from the supplied UTC instant."""
+    reference: datetime = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
+    assert schedule_forecast.default_start(reference) == "2026-12-07T00:00:00"
+
+
+def test_validate_args_rejects_invalid_inputs() -> None:
+    """Intervals, reversed dates and unsupported item/profile pairs fail fast."""
+    with pytest.raises(ValueError):
+        schedule_forecast.validate_args(
+            "analytics", "serve", "2026-12-07T00:00:00", "2026-12-08T00:00:00", 0
+        )
+    with pytest.raises(ValueError):
+        schedule_forecast.validate_args(
+            "analytics", "serve", "2026-12-08T00:00:00", "2026-12-07T00:00:00", 60
+        )
+    with pytest.raises(ValueError):
+        schedule_forecast.validate_args(
+            "analytics", "replay", "2026-12-07T00:00:00", "2026-12-08T00:00:00", 60
+        )
+    with pytest.raises(ValueError):
+        schedule_forecast.validate_args(
+            "dataplatform", "serve", "2026-12-07T00:00:00", "2026-12-08T00:00:00", 60
+        )
+    with pytest.raises(ValueError):
+        schedule_forecast.validate_args(
+            "unknown", "serve", "2026-12-07T00:00:00", "2026-12-08T00:00:00", 60
+        )
+
+
+def test_existing_schedule_id_returns_none_or_id() -> None:
+    """Listing distinguishes no schedule, one schedule and duplicates."""
+
+    def runner_for(rows: list[dict[str, object]]) -> schedule_forecast.fabric_cli.Runner:
+        def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return _proc({"result": {"data": rows}})
+
+        return runner
+
+    assert (
+        schedule_forecast.existing_schedule_id(
+            "ws_analytics_dev",
+            "ml.Folder/Serve_Forecast.Notebook",
+            runner=runner_for([]),
+        )
+        is None
+    )
+    assert (
+        schedule_forecast.existing_schedule_id(
+            "ws_analytics_dev",
+            "ml.Folder/Serve_Forecast.Notebook",
+            runner=runner_for([{"id": "sched-1"}]),
+        )
+        == "sched-1"
+    )
+    with pytest.raises(schedule_forecast.fabric_cli.FabricError):
+        schedule_forecast.existing_schedule_id(
+            "ws_analytics_dev",
+            "ml.Folder/Serve_Forecast.Notebook",
+            runner=runner_for([{"id": "a"}, {"id": "b"}]),
+        )
+
+
+def test_main_creates_once_then_updates_existing_schedule() -> None:
+    """A first run creates the schedule; a second run updates the same id."""
+    seen: list[list[str]] = []
+    state: dict[str, list[dict[str, object]]] = {"schedules": []}
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        if cmd[1:4] == ["job", "run-list", cmd[3]] or "run-list" in cmd:
+            return _proc({"result": {"data": state["schedules"]}})
+        if "run-sch" in cmd:
+            state["schedules"] = [{"id": "sched-1"}]
+            return _proc({"result": {"message": "created"}})
+        if "run-update" in cmd:
+            return _proc({"result": {"message": "updated"}})
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    args: list[str] = ["--start", "2026-12-07T00:00:00", "--end", "2026-12-08T00:00:00"]
+    assert schedule_forecast.main(args, runner=runner) == 0
+    assert any("run-sch" in cmd for cmd in seen)
+    seen.clear()
+    assert schedule_forecast.main(args, runner=runner) == 0
+    assert any("run-update" in cmd for cmd in seen)
+    update: list[str] = next(cmd for cmd in seen if "run-update" in cmd)
+    assert update[update.index("--id") + 1] == "sched-1"
+
+
+def test_main_reports_missing_fab() -> None:
+    """A missing fab binary returns a clear nonzero result instead of a traceback."""
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("fab")
+
+    result: int = schedule_forecast.main(
+        [
+            "--dry-run",
+        ],
+        runner=runner,
+    )
+    assert result == 0
+    result = schedule_forecast.main(
+        ["--start", "2026-12-07T00:00:00", "--end", "2026-12-08T00:00:00"],
+        runner=runner,
+    )
+    assert result == 1
 
 
 def test_schedule_payload_uses_new_york_timezone() -> None:
