@@ -29,7 +29,9 @@ CREATE TABLE gold_predictions (
     reconciliation TEXT,
     model_uri TEXT,
     run_id TEXT,
-    created_at TEXT
+    created_at TEXT,
+    target_start_utc TEXT,
+    target_end_utc TEXT
 )
 """
 
@@ -100,6 +102,8 @@ def _engine(tmp_path: Path) -> Engine:
                 "model_uri": "models:/demand/Production",
                 "run_id": "run-1",
                 "created_at": "2026-08-01T02:00:00",
+                "target_start_utc": None,
+                "target_end_utc": None,
             }
             wildcard_columns: str = ", ".join(f":{name}" for name in values)
             connection.execute(

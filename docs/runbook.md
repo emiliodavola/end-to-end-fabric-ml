@@ -707,6 +707,11 @@ The refreshed dashboard is read-only and keeps the forecast chart as the focal p
   85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
   delta vs a comparison origin. The latest replay origin (`2026-09-01 06:00`) has no future
   actuals; the app shows that state explicitly instead of failing.
+- **Time alignment**: Fabric stores the timezone-aware `target_start_local`/`target_end_local`
+  columns as UTC instants in the SQL endpoint, while `gold_demand_hourly.pickup_hour` is naive
+  New York wall time. `scripts/dashboard.py` re-derives local times from
+  `target_start_utc`/`target_end_utc` and aggregates observed local hours; only windows fully
+  covered by observed hours are overlaid (#84).
 - **Monitoring view**: reads `gold_monitoring` and `forecast_watermark` from the primary analytics
   endpoint and shows the latest watermark/lag (lag alert above 90 minutes), R_k windows, alerts
   and derived `retrain_requested`. Missing tables or endpoints render a clear unavailable state.

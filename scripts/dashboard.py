@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 DEFAULT_SCHEMA: str = "dbo"
+NEW_YORK_TIMEZONE: str = "America/New_York"
 TABLE: str = "gold_predictions"
 GOLD_DEMAND_TABLE: str = "gold_demand_hourly"
 MONITORING_TABLE: str = "gold_monitoring"
@@ -97,22 +98,24 @@ _RECENT_ORIGINS_TEMPLATE = (
 _PREDICTIONS_TEMPLATE = """
     SELECT origin, origin_local, series, level, h,
            target_start_local, target_end_local,
+           target_start_utc, target_end_utc,
            y_hat, lo_85, hi_85, lo_90, hi_90,
            variant, model_uri, run_id, created_at
     FROM {table}
     WHERE origin = :origin AND variant = 'reconciled'
     ORDER BY series, level, h
 """
-_ACTUALS_TEMPLATE = """
-    SELECT p.origin, p.series, p.level, p.h, SUM(a.trips) AS y
-    FROM {predictions} AS p
-    JOIN {actuals} AS a
-      ON a.pickup_hour >= p.target_start_local
-     AND a.pickup_hour < p.target_end_local
-     AND (p.series = 'total' OR a.service = p.series)
-    WHERE p.variant = 'reconciled' AND p.origin = :origin
-    GROUP BY p.origin, p.series, p.level, p.h
-    ORDER BY p.series, p.level, p.h
+_PREDICTION_WINDOWS_TEMPLATE = """
+    SELECT origin, series, level, h, target_start_utc, target_end_utc
+    FROM {table}
+    WHERE origin = :origin AND variant = 'reconciled'
+    ORDER BY series, level, h
+"""
+_ACTUAL_ROWS_TEMPLATE = """
+    SELECT service, pickup_hour, trips
+    FROM {table}
+    WHERE pickup_hour >= :start_local AND pickup_hour < :end_local
+    ORDER BY pickup_hour, service
 """
 _MONITORING_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY window_end"
 _WATERMARK_TEMPLATE = "SELECT {columns} FROM {table} ORDER BY origin DESC"
@@ -191,6 +194,48 @@ def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCH
     return [row[0] for row in rows[:limit]]
 
 
+def _to_new_york_naive(values: pd.Series) -> pd.Series:
+    """Convert UTC timestamps to naive New York wall time.
+
+    Args:
+        values: UTC timestamp-like values.
+
+    Returns:
+        Naive New York timestamps, or ``NaT`` for unparseable values.
+    """
+    stamps: pd.Series = pd.to_datetime(values, utc=True, errors="coerce")
+    return stamps.dt.tz_convert(NEW_YORK_TIMEZONE).dt.tz_localize(None)
+
+
+def _localize_prediction_times(frame: pd.DataFrame) -> pd.DataFrame:
+    """Replace SQL local timestamp columns with true New York local times.
+
+    Fabric/Delta stores timezone-aware ``target_start_local``/``target_end_local``
+    values as UTC instants, so the SQL endpoint returns UTC wall time in those
+    columns. When the UTC columns exist they are authoritative.
+
+    Args:
+        frame: Prediction rows with optional UTC columns.
+
+    Returns:
+        A copy with local columns derived from UTC when available.
+    """
+    result: pd.DataFrame = frame.copy()
+    for local_column, utc_column in (
+        ("target_start_local", "target_start_utc"),
+        ("target_end_local", "target_end_utc"),
+    ):
+        if utc_column in result.columns:
+            converted: pd.Series = _to_new_york_naive(result[utc_column])
+            if converted.notna().any():
+                result[local_column] = converted
+    if "origin" in result.columns and "origin_local" in result.columns:
+        origins: pd.Series = _to_new_york_naive(result["origin"])
+        if origins.notna().any():
+            result["origin_local"] = origins
+    return result
+
+
 def load_predictions(
     engine: Engine,
     *,
@@ -200,6 +245,10 @@ def load_predictions(
     schema: str = DEFAULT_SCHEMA,
 ) -> pd.DataFrame:
     """Load the reconciled path for one origin.
+
+    Local timestamp columns are re-derived from ``target_start_utc`` and
+    ``target_end_utc`` because the SQL endpoint stores the timezone-aware local
+    columns as UTC instants.
 
     Args:
         engine: SQLAlchemy engine for the SQL analytics endpoint.
@@ -219,6 +268,7 @@ def load_predictions(
         frame: pd.DataFrame = pd.read_sql(query, connection, params={"origin": target})
     if frame.empty:
         return pd.DataFrame(columns=list(DASHBOARD_COLUMNS))
+    frame = _localize_prediction_times(frame)
     if series is not None:
         frame = frame.loc[frame["series"] == series]
     if level is not None:
@@ -234,11 +284,13 @@ def load_actuals(
     level: str | None = None,
     schema: str = DEFAULT_SCHEMA,
 ) -> pd.DataFrame:
-    """Load observed demand per reconciled prediction row for one origin.
+    """Load observed demand aligned by UTC target windows for one origin.
 
-    The join mirrors ``scripts/evaluate_intervals.py``: each prediction target
-    window aggregates ``gold_demand_hourly.trips`` for the matching channel
-    (``total`` sums all four channels).
+    ``gold_predictions.target_start_utc``/``target_end_utc`` define the target
+    window, while ``gold_demand_hourly.pickup_hour`` is naive New York local
+    wall time. Each window is converted from UTC to naive New York time and the
+    observed local hours are summed for the matching channel (``total`` sums all
+    services). Windows without full observed-hour coverage are omitted.
 
     Args:
         engine: SQLAlchemy engine for the endpoint that exposes both tables.
@@ -250,26 +302,82 @@ def load_actuals(
     Returns:
         Columns ``origin``, ``series``, ``level``, ``h`` and ``y``; empty when
         there is no overlapping actual data.
+
+    Raises:
+        ValueError: If a prediction window lacks UTC target bounds.
     """
     target: Any = origin if origin is not None else latest_origin(engine, schema=schema)
+    empty: pd.DataFrame = pd.DataFrame(columns=list(ACTUAL_COLUMNS))
     if target is None:
-        return pd.DataFrame(columns=list(ACTUAL_COLUMNS))
-    query = text(
-        _ACTUALS_TEMPLATE.format(
-            predictions=table_name(schema),
-            actuals=qualified_table(GOLD_DEMAND_TABLE, schema),
-        )
+        return empty
+    windows_query = text(_PREDICTION_WINDOWS_TEMPLATE.format(table=table_name(schema)))
+    with engine.connect() as connection:
+        windows: pd.DataFrame = pd.read_sql(windows_query, connection, params={"origin": target})
+    if windows.empty:
+        return empty
+    if series is not None:
+        windows = windows.loc[windows["series"] == series]
+    if level is not None:
+        windows = windows.loc[windows["level"] == level]
+    if windows.empty:
+        return empty
+    starts: pd.Series = pd.to_datetime(windows["target_start_utc"], utc=True, errors="coerce")
+    ends: pd.Series = pd.to_datetime(windows["target_end_utc"], utc=True, errors="coerce")
+    if starts.isna().any() or ends.isna().any():
+        raise ValueError("prediction rows are missing target_start_utc/target_end_utc bounds")
+    windows = windows.assign(
+        start_local=starts.dt.tz_convert(NEW_YORK_TIMEZONE).dt.tz_localize(None),
+        end_local=ends.dt.tz_convert(NEW_YORK_TIMEZONE).dt.tz_localize(None),
+    )
+    start_text: str = windows["start_local"].min().strftime("%Y-%m-%d %H:%M:%S")
+    end_text: str = windows["end_local"].max().strftime("%Y-%m-%d %H:%M:%S")
+    actuals_query = text(
+        _ACTUAL_ROWS_TEMPLATE.format(table=qualified_table(GOLD_DEMAND_TABLE, schema))
     )
     with engine.connect() as connection:
-        frame: pd.DataFrame = pd.read_sql(query, connection, params={"origin": target})
-    if frame.empty:
-        return pd.DataFrame(columns=list(ACTUAL_COLUMNS))
-    frame["y"] = pd.to_numeric(frame["y"], errors="coerce")
-    if series is not None:
-        frame = frame.loc[frame["series"] == series]
-    if level is not None:
-        frame = frame.loc[frame["level"] == level]
-    return frame.loc[:, list(ACTUAL_COLUMNS)].reset_index(drop=True)
+        actuals: pd.DataFrame = pd.read_sql(
+            actuals_query,
+            connection,
+            params={"start_local": start_text, "end_local": end_text},
+        )
+    if actuals.empty:
+        return empty
+    actuals["pickup_hour"] = pd.to_datetime(actuals["pickup_hour"], errors="coerce")
+    actuals["trips"] = pd.to_numeric(actuals["trips"], errors="coerce")
+    actuals = actuals.dropna(subset=["pickup_hour", "trips"])
+    if actuals.empty:
+        return empty
+    actuals_by_series: dict[str, pd.Series] = {
+        "total": actuals.groupby("pickup_hour")["trips"].sum().sort_index()
+    }
+    for service, group in actuals.groupby("service", sort=False):
+        actuals_by_series[str(service)] = group.groupby("pickup_hour")["trips"].sum().sort_index()
+    outputs: list[pd.DataFrame] = []
+    for series_name, group in windows.groupby("series", sort=False):
+        hourly: pd.Series | None = actuals_by_series.get(str(series_name))
+        if hourly is None or hourly.empty:
+            continue
+        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
+        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
+        left = index.searchsorted(group["start_local"], side="left")
+        right = index.searchsorted(group["end_local"], side="left")
+        sums = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
+        observed_start: pd.Timestamp = index.min()
+        observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
+        covered: pd.Series = (group["start_local"] >= observed_start) & (
+            group["end_local"] <= observed_end
+        )
+        selected: pd.DataFrame = group.loc[covered, ["origin", "series", "level", "h"]].copy()
+        selected["y"] = sums[covered.to_numpy()]
+        outputs.append(selected)
+    if not outputs:
+        return empty
+    result: pd.DataFrame = (
+        pd.concat(outputs, ignore_index=True)
+        .sort_values(["series", "level", "h"])
+        .reset_index(drop=True)
+    )
+    return result.loc[:, list(ACTUAL_COLUMNS)]
 
 
 def attach_actuals(predictions: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
