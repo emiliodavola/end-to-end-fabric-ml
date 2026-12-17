@@ -37,6 +37,11 @@ to enable the actuals overlay and Accuracy view). The refreshed app has a compac
 a hero forecast chart with 85/90 bands, KPI strip, collapsible CSV table, actuals/accuracy and
 monitoring views, origin comparison and shareable query parameters; see the runbook.
 
+Hosting: the dashboard is configured as a free Render Docker web service (`render.yaml`, root
+`Dockerfile`) and deploys the exact `main` commit via GitHub Actions
+(`.github/workflows/deploy-render.yml`); the runbook documents the one-time Render account,
+Blueprint, API key and service ID setup. Live SQL stops when the Fabric trial expires (D26).
+
 ### Optional: `just` wrappers
 
 [`just`](https://github.com/casey/just) is a cross-platform command runner; the repo ships a
@@ -85,8 +90,9 @@ tuned with `raw_steps=675`.
   2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
   [decision record](docs/architecture-decisions.md) and the
   [dataset notes](docs/nyc-tlc-dataset-notes.md).
-- **Open**: the retraining dispatch to the challenger pipeline, dashboard hosting, and the trial
-  close (#39/D26). Interval calibration (#70) is live on the serving (`origin_bootstrap_v1`,
+- **Open**: the retraining dispatch to the challenger pipeline, dashboard hosting (Render
+  Blueprint/GitHub Actions configured in #87; remote deploy pending Render account/API key), and
+  the trial close (#39/D26). Interval calibration (#70) is live on the serving (`origin_bootstrap_v1`,
   2026-12-16); yellow day/week over-cover slightly and week has fewer than 10 distinct widths. The August replay completed on 2026-12-13; the cross-month
   stray fix (#72) restored the dropped trips and makes the replay match the bulk gold. The August
   evaluation ran on 2026-12-15 (champion retained by the D22 guard) and `Monitor_Forecast` is live on

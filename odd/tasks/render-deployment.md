@@ -1,0 +1,27 @@
+# Render deployment for the forecast dashboard (#87)
+
+Objective: deploy the external Streamlit forecast dashboard as a Docker web service on Render's free plan (`render.yaml` Blueprint) with live Fabric SQL access (Forecast/Accuracy/Monitoring) and GitHub Actions deploys of the exact commit. Koyeb (#86) and Hugging Face Spaces (#78) remain open/paused. Branch `feat/render-deployment` from `main` (includes #85). Test runner: `uv run pytest`.
+
+## Specs
+
+S1. `render.yaml` declares one free Docker web service (`type: web`, `runtime: docker`, `plan: free`, `region: virginia`, `branch: main`, `dockerfilePath: ./Dockerfile`, `dockerContext: .`, `healthCheckPath: /_stcore/health`, `autoDeployTrigger: off`). Non-secret env vars are literal (`FABRIC_SQL_DATABASE=lh_analytics`, `FABRIC_SQL_SCHEMA=dbo`, `FABRIC_GOLD_SQL_DATABASE=lh_gold`); secrets use `sync: false` (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `FABRIC_SQL_SERVER`, `FABRIC_GOLD_SQL_SERVER`).
+S2. `Dockerfile` uses `python:3.12-slim-bookworm`, installs `msodbcsql18` + `unixodbc`, installs only the app group from committed `pyproject.toml`/`uv.lock` with `uv==0.13.14` and `--frozen --no-dev --no-default-groups --only-group app --no-install-project`, copies `app/`, `scripts/dashboard.py` and `.streamlit/config.toml`, runs as non-root `appuser`, exposes 8501, and runs Streamlit on `0.0.0.0:${PORT:-8501}` headless. `.dockerignore` excludes secrets (`.env`, `.streamlit/secrets.toml`, generated `fabric/` configs), git/venv/caches/tests/docs/data.
+S3. `.github/workflows/deploy-render.yml` triggers on `push` to `main` for relevant paths and `workflow_dispatch`, runs only on `refs/heads/main`, has `permissions: contents: read`, a non-cancelling concurrency group, pinned `actions/checkout` SHA, pinned Render CLI `v2.44.0` with SHA256 verification, and uses `RENDER_API_KEY` + `RENDER_SERVICE_ID` secrets. It runs `render deploys create "$RENDER_SERVICE_ID" --wait --confirm --commit "$GITHUB_SHA"`, reports status, and dumps logs on failure. No secret values are literals.
+S4. Tests in `tests/test_render_deploy.py` cover `render.yaml`, Dockerfile, `.dockerignore` and workflow contracts; local `docker build` succeeds; `uv run pytest`, ruff, format and mypy pass.
+S5. Docs updated: runbook Render section (account/API key, one-time Blueprint/service creation and secret values, GitHub secrets, trigger command, free-tier limits, trial-freeze caveat), README, AGENTS layout/commands, `docs/architecture-decisions.md` D13/open items, `docs/process-diagram.md`, and `odd/tasks/render-deployment.md`.
+S6. Verification: local Docker build and static tests pass; remote Render deploy is pending the user's Render account/API key/service ID and secrets, then `/ _stcore/health` and live views must be verified.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| T1 | S1, S2 | inline | done | `render.yaml`, `Dockerfile` (ODBC 18, uv app group, non-root, `${PORT:-8501}`), `.dockerignore`; `docker build` succeeded (`fabric-forecast-dashboard:render-test`, 847 MB); container with `PORT=10000` served `/_stcore/health` 200 |
+| T2 | S3 | inline | done | `.github/workflows/deploy-render.yml` with pinned `actions/checkout`, Render CLI v2.44.0 + SHA256SUMS, `RENDER_API_KEY`/`RENDER_SERVICE_ID`, `--wait --confirm --commit`, failure logs |
+| T3 | S4 | inline | done | `tests/test_render_deploy.py` (7 tests); ruff/format/mypy clean |
+| T4 | S5, S6 | inline | partial | docs updated (runbook/README/AGENTS/D13/process diagram); full gates + local Docker health; remote Blueprint/deploy pending Render account/API key/service ID (GH secrets unset) |
+
+## Log
+
+L1: User switched hosting from Koyeb to Render. Quote: "probemos con render.com revisá que necesitás para migrar todo a render.com, buscá en internet, creá un issue que lo justifique dejá el issue #86 por ahora, además analizá si podemos hacerlo vía github actions" followed by "sí arrancá la implementación en Render".
+
+L2: Implemented #87 on `feat/render-deployment` from `main` (includes #85). Files: `render.yaml` (free Docker web service, region virginia, `healthCheckPath: /_stcore/health`, `autoDeployTrigger: "off"`, literal non-secret DB names + `sync: false` secrets), `Dockerfile` (python:3.12-slim-bookworm, msodbcsql18/unixodbc, uv==0.13.14 sync app-only, appuser, `${PORT:-8501}`), `.dockerignore`, `.github/workflows/deploy-render.yml` (checkout pinned SHA, Render CLI v2.44.0 with SHA256SUMS verification, `render deploys create "$SRV" --wait --confirm --commit "$COMMIT"`, logs on failure). Koyeb draft stashed on `feat/koyeb-deployment` (issue #86 untouched). Render `agents.md` read: OpenCode guide recommends plugin/MCP with `RENDER_API_KEY` and `render blueprints validate`; global plugin not installed pending account/API key (noted in runbook). Local evidence: `docker build -t fabric-forecast-dashboard:render-test .` succeeded (847 MB), container `PORT=10000` served `/_stcore/health` 200; `tests/test_render_deploy.py` 7 tests; full gates green: **360 passed**, ruff check/format and mypy (72 files) clean. Render CLI `blueprints validate` and remote deploy remain pending a Render workspace/API key and `RENDER_SERVICE_ID` + `RENDER_API_KEY` GitHub secrets. Render `agents.md` OpenCode guide recommends installing the Render plugin/MCP with `RENDER_API_KEY` and restarting OpenCode; deferred because no credential exists yet and it edits global `~/.config/opencode`.

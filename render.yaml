@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: fabric-forecast-dashboard
+    runtime: docker
+    plan: free
+    region: virginia
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /_stcore/health
+    autoDeployTrigger: "off"
+    envVars:
+      - key: FABRIC_SQL_DATABASE
+        value: lh_analytics
+      - key: FABRIC_SQL_SCHEMA
+        value: dbo
+      - key: FABRIC_GOLD_SQL_DATABASE
+        value: lh_gold
+      - key: AZURE_TENANT_ID
+        sync: false
+      - key: AZURE_CLIENT_ID
+        sync: false
+      - key: AZURE_CLIENT_SECRET
+        sync: false
+      - key: FABRIC_SQL_SERVER
+        sync: false
+      - key: FABRIC_GOLD_SQL_SERVER
+        sync: false

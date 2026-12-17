@@ -1,0 +1,84 @@
+# Build and deploy the Streamlit forecast dashboard to Render on pushes to main.
+#
+# Required GitHub repository secrets:
+#   RENDER_API_KEY       Render API key (scoped to Deploys: Run is enough)
+#   RENDER_SERVICE_ID    Render service ID (srv-...) for fabric-forecast-dashboard
+#
+# The Render service, its free plan, health check and env vars are declared in
+# render.yaml. Secret env values are entered during the one-time Blueprint
+# approval (sync: false), not in this workflow.
+#
+# Trigger manually with:
+#   gh workflow run deploy-render.yml --ref main
+name: Deploy dashboard to Render
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "scripts/dashboard.py"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "render.yaml"
+      - ".streamlit/config.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/deploy-render.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-render-dashboard
+  cancel-in-progress: false
+
+env:
+  RENDER_CLI_VERSION: "v2.44.0"
+  RENDER_OUTPUT: json
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Render CLI (pinned with checksum)
+        run: |
+          set -euo pipefail
+          version="${RENDER_CLI_VERSION#v}"
+          asset="cli_${version}_linux_amd64.zip"
+          base="https://github.com/render-oss/cli/releases/download/${RENDER_CLI_VERSION}"
+          curl -sSfL "${base}/${asset}" -o "/tmp/${asset}"
+          curl -sSfL "${base}/cli_${version}_SHA256SUMS" -o /tmp/render_cli_SHA256SUMS
+          (cd /tmp && grep "  ${asset}$" render_cli_SHA256SUMS | sha256sum -c -)
+          unzip -q "/tmp/${asset}" -d /tmp/render-cli
+          sudo mv "/tmp/render-cli/cli_${version}" /usr/local/bin/render
+          render --version
+
+      - name: Trigger Render deploy
+        id: deploy
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SRV: ${{ secrets.RENDER_SERVICE_ID }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          render deploys create "$SRV" --wait --confirm --commit "$COMMIT" > /tmp/render-deploy.json
+          status="$(jq -r '.deploy.status' /tmp/render-deploy.json)"
+          deploy_id="$(jq -r '.deploy.id' /tmp/render-deploy.json)"
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+          echo "deploy_id=${deploy_id}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Render deploy ${deploy_id} reached status: ${status}"
+
+      - name: Dump recent logs on failure
+        if: failure()
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SRV: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          render logs -r "$SRV" --start 30m --limit 200 || true
