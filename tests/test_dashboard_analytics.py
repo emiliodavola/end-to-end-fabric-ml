@@ -22,6 +22,8 @@ CREATE TABLE gold_predictions (
     h INTEGER,
     target_start_local TEXT,
     target_end_local TEXT,
+    target_start_utc TEXT,
+    target_end_utc TEXT,
     y_hat REAL,
     lo_85 REAL,
     hi_85 REAL,
@@ -93,6 +95,8 @@ def _insert_prediction(
     h: int,
     start: str,
     end: str,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
     origin: str = ORIGIN,
     y_hat: float = 10.0,
     variant: str = "reconciled",
@@ -104,8 +108,10 @@ def _insert_prediction(
         series: Series name.
         level: Level name.
         h: Horizon index.
-        start: Target start timestamp.
-        end: Target end timestamp.
+        start: Target start timestamp stored in the SQL local column.
+        end: Target end timestamp stored in the SQL local column.
+        start_utc: UTC target start; defaults to ``start``.
+        end_utc: UTC target end; defaults to ``end``.
         origin: Issuance origin.
         y_hat: Point forecast.
         variant: Row variant.
@@ -118,6 +124,8 @@ def _insert_prediction(
         "h": h,
         "target_start_local": start,
         "target_end_local": end,
+        "target_start_utc": start if start_utc is None else start_utc,
+        "target_end_utc": end if end_utc is None else end_utc,
         "y_hat": y_hat,
         "lo_85": y_hat - 1.0,
         "hi_85": y_hat + 1.0,
@@ -150,16 +158,16 @@ def _analytics_engine(tmp_path: Path) -> Engine:
     with engine.begin() as connection:
         for statement in (PREDICTIONS_DDL, DEMAND_DDL, MONITORING_DDL, WATERMARK_DDL):
             connection.execute(text(statement))
-        hour_zero_end: str = "2026-08-01 01:00:00"
-        hour_one_start: str = "2026-08-01 01:00:00"
-        hour_one_end: str = "2026-08-01 02:00:00"
+        hour_zero_start: str = "2026-08-01 04:00:00"
+        hour_zero_end: str = "2026-08-01 05:00:00"
+        hour_one_end: str = "2026-08-01 06:00:00"
         for series in ("yellow", "green", "total"):
             _insert_prediction(
                 connection,
                 series=series,
                 level="hour",
                 h=0,
-                start=ORIGIN,
+                start=hour_zero_start,
                 end=hour_zero_end,
             )
             _insert_prediction(
@@ -167,7 +175,7 @@ def _analytics_engine(tmp_path: Path) -> Engine:
                 series=series,
                 level="hour",
                 h=1,
-                start=hour_one_start,
+                start=hour_zero_end,
                 end=hour_one_end,
             )
             _insert_prediction(
@@ -296,6 +304,40 @@ def test_load_actuals_aligns_windows_and_sums_channels(tmp_path: Path) -> None:
     )
     assert empty.empty
     assert list(empty.columns) == list(dashboard.ACTUAL_COLUMNS)
+
+
+def test_load_predictions_converts_sql_local_times_from_utc(tmp_path: Path) -> None:
+    """SQL local columns stored as UTC instants are converted to New York time."""
+    engine: Engine = _analytics_engine(tmp_path)
+    frame: pd.DataFrame = dashboard.load_predictions(engine, origin=ORIGIN, schema="")
+    yellow: pd.DataFrame = (
+        frame.loc[(frame["series"] == "yellow") & (frame["level"] == "hour")]
+        .sort_values("h")
+        .reset_index(drop=True)
+    )
+    assert list(yellow["target_start_local"]) == [
+        pd.Timestamp("2026-08-01 00:00:00"),
+        pd.Timestamp("2026-08-01 01:00:00"),
+    ]
+    assert list(yellow["target_end_local"]) == [
+        pd.Timestamp("2026-08-01 01:00:00"),
+        pd.Timestamp("2026-08-01 02:00:00"),
+    ]
+    assert yellow["origin_local"].iloc[0] == pd.Timestamp("2026-07-31 20:00:00")
+
+
+def test_load_actuals_rejects_missing_utc_bounds(tmp_path: Path) -> None:
+    """A reconciled row without UTC target bounds fails loudly."""
+    engine: Engine = _analytics_engine(tmp_path)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE gold_predictions SET target_start_utc = NULL "
+                "WHERE series = 'yellow' AND level = 'hour' AND h = 0"
+            )
+        )
+    with pytest.raises(ValueError):
+        dashboard.load_actuals(engine, origin=ORIGIN, series="yellow", schema="")
 
 
 def test_attach_actuals_keeps_rows_without_overlap(tmp_path: Path) -> None:
