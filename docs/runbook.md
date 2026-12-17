@@ -560,8 +560,12 @@ defaults unchanged) and deployed. The previous item and its disabled schedule `7
 removed; recreate the schedule with `--item replay` only when the replay runs again.
 
 **Serving watermark (S4)**: `forecast_watermark` has one row per origin `H = f + 3h`; it records
-`data_through = f`, `issued_at`, `status`, `lag_minutes` and the lease. It makes serving idempotent
-per origin: the next `Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
+`data_through = f`, `issued_at`, `status`, `lag_minutes`, the lease, `clock_source` (`replay` or
+`wall`) and `issued_wall_at` (wall-clock production time; older rows without these columns are
+read as null and the dashboard falls back to `issued_at`). The running claim is a conditional
+Delta MERGE on status/lease ownership and finalization requires the same `run_id`, so concurrent
+runs cannot issue the same origin twice. It makes serving idempotent per origin: the next
+`Serve_Forecast` derives `H` from the latest gold and skips an issued origin.
 As the replay advances, the latest row moves; the final target is origin `2026-09-01 02:00` with
 `data_through 2026-08-31 23:00`. The replay's own `gold_replay_watermark` is per service (the last
 gold hour written) and `gold_replay_clock` is the simulated slot used by serving for lag.
@@ -620,9 +624,11 @@ alert. With no baseline for the serving version, the monitor still writes the wi
 `gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
 `predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,
 `complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
-`(series, level, window_start)` and the upsert preserves older windows. The run also writes
-`lh_analytics/Files/_monitor_log/summary.json` with `alerts`, `dq_alerts`, `retrain_requested` and
-the triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
+`(series, level, window_start)`. The MERGE is insert-only: new windows are appended and historical
+rows are never rewritten with new decisions. `retrain_requested`, `alerts` and `dq_alerts` in the
+summary reflect the latest window per series, so the trigger clears when the latest state is clean.
+The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the decision and the
+triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
 on 2026-12-15.
 
@@ -722,29 +728,38 @@ uv run streamlit run app/streamlit_app.py
 
 The refreshed dashboard is read-only and keeps the forecast chart as the focal point:
 
-- **Toolbar and layout**: narrow Origin selectbox, Level segmented control and Series pills in
-  one left-aligned row (open space to the right on maximized screens), a compact metadata strip
-  (origin, model, updated) and a Refresh button that clears the cached queries. The theme lives in
+- **Toolbar and layout**: narrow Origin (UTC) selectbox, Level segmented control and Series pills
+  in one left-aligned row, a compact metadata strip (origin, updated wall-clock time and clock
+  source when a watermark is available) and a Refresh button that clears cached queries and
+  disposes the SQLAlchemy pools so a fresh token is fetched per new connection. Engines set
+  `pool_pre_ping=True` and `pool_recycle=1500` seconds. The theme lives in
   `.streamlit/config.toml`.
 - **Forecast view**: hero Altair chart (560 px) with the point line, 85/90 bands, subtle midnight
   rules, unified tooltip and explicit legend; contextual KPI strip (total/peak/trough and 85% band
   width); collapsed data table with formatted values and CSV download. `Compare all series` shows
-  the five series as small multiples. `Compare with another origin` overlays a second recent
-  origin and reports the point delta.
+  the five series as small multiples, each on its own y domain, and overlays the selected
+  comparison origin per series. `Compare with another origin` overlays a second recent origin and
+  reports the point delta.
 - **Actuals and accuracy**: when `FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE` (or the
   primary endpoint) exposes `gold_demand_hourly`, the chart overlays actuals for target windows
   with observed overlap and the `Accuracy` view reports MAE, WAPE, coverage 85/90 and pinball
   85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
-  delta vs a comparison origin. The latest replay origin (`2026-09-01 06:00`) has no future
-  actuals; the app shows that state explicitly instead of failing.
+  delta vs a comparison origin. Actuals failures are classified (missing configuration, endpoint,
+  authentication, missing table, no overlap) with distinct sanitized guidance and a reference id;
+  raw exception text and internal model/run identifiers are never rendered to visitors.
 - **Time alignment**: Fabric stores the timezone-aware `target_start_local`/`target_end_local`
   columns as UTC instants in the SQL endpoint, while `gold_demand_hourly.pickup_hour` is naive
   New York wall time. `scripts/dashboard.py` re-derives local times from
-  `target_start_utc`/`target_end_utc` and aggregates observed local hours; only windows fully
-  covered by observed hours are overlaid (#84).
+  `target_start_utc`/`target_end_utc` and aggregates observed local hours into complete hourly
+  buckets; only windows with every interior hour observed are overlaid. Every timestamp label
+  declares its timezone: origin controls and watermark/monitoring tables use UTC, charts and
+  tooltips use `America/New_York`.
 - **Monitoring view**: reads `gold_monitoring` and `forecast_watermark` from the primary analytics
-  endpoint and shows the latest watermark/lag (lag alert above 90 minutes), R_k windows, alerts
-  and derived `retrain_requested`. Missing tables or endpoints render a clear unavailable state.
+  endpoint. It scopes monitoring rows to the 35-day lookback from the latest window and derives
+  alerts/counts from the latest window per series, shows per-series latest `R_k`/breach/alert/DQ
+  state, and surfaces wall-clock issuance age/staleness independently of the stored replay lag
+  (clock source and replay/legacy labeling included). Missing tables or endpoints render a clear
+  sanitized unavailable state with a server-log reference.
 - **Navigation and links**: `Forecast` (default), `Accuracy` and `Monitoring`; state is shareable
   through query parameters `origin`, `level`, `series`, `view` and optional `origin2`, with safe
   fallbacks for invalid values.

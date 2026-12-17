@@ -26,6 +26,7 @@ FORCE_REISSUE: bool = False
 # CELL ********************
 
 # Hourly forecast serving: watermark/lease, champion load, update, reconcile and write.
+import contextlib
 import json
 import os
 import uuid
@@ -130,6 +131,25 @@ def _utc(value: Any) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def ensure_watermark_columns() -> None:
+    """Add the wall-clock metadata columns to an existing watermark table.
+
+    Older deployments created ``forecast_watermark`` without ``clock_source``
+    and ``issued_wall_at``. Delta cannot merge new source columns into an old
+    target schema, so the columns are added idempotently before any read/write.
+    """
+    if not spark.catalog.tableExists(WATERMARK_TABLE):
+        return
+    existing: set[str] = set(spark.read.table(WATERMARK_TABLE).columns)
+    additions: list[str] = []
+    if "clock_source" not in existing:
+        additions.append("clock_source STRING")
+    if "issued_wall_at" not in existing:
+        additions.append("issued_wall_at TIMESTAMP")
+    if additions:
+        spark.sql(f"ALTER TABLE {WATERMARK_TABLE} ADD COLUMNS ({', '.join(additions)})")
+
+
 def read_watermark(origin_sql: str) -> Watermark | None:
     """Read the watermark row for one origin.
 
@@ -141,9 +161,10 @@ def read_watermark(origin_sql: str) -> Watermark | None:
     """
     if not spark.catalog.tableExists(WATERMARK_TABLE):
         return None
+    ensure_watermark_columns()
     rows = spark.sql(
         f"SELECT origin, data_through, issued_at, status, lag_minutes, run_id, "
-        f"lease_owner, lease_until FROM {WATERMARK_TABLE} "
+        f"lease_owner, lease_until, clock_source, issued_wall_at FROM {WATERMARK_TABLE} "
         f"WHERE origin = TIMESTAMP '{origin_sql}' LIMIT 1"
     ).collect()
     if not rows:
@@ -151,6 +172,9 @@ def read_watermark(origin_sql: str) -> Watermark | None:
     row = rows[0]
     lease_until: datetime | None = (
         None if row["lease_until"] is None else _utc(row["lease_until"])
+    )
+    issued_wall_at: datetime | None = (
+        None if row["issued_wall_at"] is None else _utc(row["issued_wall_at"])
     )
     return Watermark(
         origin=_utc(row["origin"]),
@@ -161,16 +185,21 @@ def read_watermark(origin_sql: str) -> Watermark | None:
         run_id=str(row["run_id"]),
         lease_owner=None if row["lease_owner"] is None else str(row["lease_owner"]),
         lease_until=lease_until,
+        clock_source="wall" if row["clock_source"] is None else str(row["clock_source"]),
+        issued_wall_at=issued_wall_at,
     )
 
 
-def write_watermark(watermark: Watermark) -> None:
-    """Upsert one watermark row by origin.
+def watermark_payload(watermark: Watermark) -> dict[str, Any]:
+    """Build the Spark row payload for one watermark.
 
     Args:
-        watermark: Watermark row to write.
+        watermark: Watermark row.
+
+    Returns:
+        The column mapping including the wall-clock metadata.
     """
-    payload: dict[str, Any] = {
+    return {
         "origin": watermark.origin,
         "data_through": watermark.data_through,
         "issued_at": watermark.issued_at,
@@ -179,18 +208,115 @@ def write_watermark(watermark: Watermark) -> None:
         "run_id": watermark.run_id,
         "lease_owner": watermark.lease_owner,
         "lease_until": watermark.lease_until,
+        "clock_source": watermark.clock_source,
+        "issued_wall_at": watermark.issued_wall_at,
     }
-    frame = spark.createDataFrame([payload])
+
+
+def _watermark_row(origin_sql: str) -> Any | None:
+    """Return the current watermark row for an origin, if any.
+
+    Args:
+        origin_sql: Issuance hour as a Spark timestamp literal.
+
+    Returns:
+        The Spark row or ``None``.
+    """
+    rows = spark.sql(
+        f"SELECT status, run_id, lease_owner, lease_until FROM {WATERMARK_TABLE} "
+        f"WHERE origin = TIMESTAMP '{origin_sql}' LIMIT 1"
+    ).collect()
+    return rows[0] if rows else None
+
+
+def claim_watermark(watermark: Watermark, *, force: bool = False) -> bool:
+    """Atomically claim an origin watermark row for this run.
+
+    The conditional Delta MERGE only updates a row that is not ``issued`` and
+    whose lease is absent, expired, or already owned by this run (or any row
+    with ``force``). The follow-up read verifies that this run won the claim.
+
+    Args:
+        watermark: The ``running`` watermark candidate with a fresh lease.
+        force: Allow replacing an issued or actively leased row.
+
+    Returns:
+        ``True`` only when this run owns the running row after the MERGE.
+    """
+    ensure_watermark_columns()
+    frame = spark.createDataFrame([watermark_payload(watermark)])
+    if not spark.catalog.tableExists(WATERMARK_TABLE):
+        frame.write.format("delta").saveAsTable(WATERMARK_TABLE)
+        return True
+    view: str = f"_forecast_watermark_claim_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    origin_sql: str = watermark.origin.strftime("%Y-%m-%d %H:%M:%S")
+    now_sql: str = watermark.issued_at.strftime("%Y-%m-%d %H:%M:%S")
+    if force:
+        matched_condition: str = "true"
+    else:
+        matched_condition = (
+            "target.status <> 'issued' AND ("
+            "target.status <> 'running' "
+            "OR target.lease_owner = source.run_id "
+            "OR target.lease_until IS NULL "
+            f"OR target.lease_until <= TIMESTAMP '{now_sql}')"
+        )
+    spark.sql(
+        f"MERGE INTO {WATERMARK_TABLE} AS target USING {view} AS source "
+        "ON target.origin = source.origin "
+        f"WHEN MATCHED AND ({matched_condition}) THEN UPDATE SET * "
+        "WHEN NOT MATCHED THEN INSERT *"
+    )
+    row = _watermark_row(origin_sql)
+    return bool(
+        row is not None
+        and str(row["status"]) == "running"
+        and str(row["run_id"]) == watermark.run_id
+    )
+
+
+def write_watermark(watermark: Watermark, *, require_owner: bool = False) -> None:
+    """Upsert one watermark row by origin.
+
+    When ``require_owner`` is true, only the run that still owns the running
+    row can finalize it; losing ownership raises instead of overwriting a newer
+    run's state.
+
+    Args:
+        watermark: Watermark row to write.
+        require_owner: Require the existing row to belong to this run.
+
+    Raises:
+        RuntimeError: If ownership was lost while finalizing the row.
+    """
+    ensure_watermark_columns()
+    frame = spark.createDataFrame([watermark_payload(watermark)])
     if not spark.catalog.tableExists(WATERMARK_TABLE):
         frame.write.format("delta").saveAsTable(WATERMARK_TABLE)
         return
-    frame.createOrReplaceTempView("_forecast_watermark")
-    spark.sql(
-        f"MERGE INTO {WATERMARK_TABLE} AS target USING _forecast_watermark AS source "
-        "ON target.origin = source.origin "
-        "WHEN MATCHED THEN UPDATE SET * "
-        "WHEN NOT MATCHED THEN INSERT *"
+    view: str = f"_forecast_watermark_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    matched: str = (
+        "WHEN MATCHED AND target.run_id = source.run_id AND target.status = 'running' "
+        "THEN UPDATE SET * "
+        if require_owner
+        else "WHEN MATCHED THEN UPDATE SET * "
     )
+    spark.sql(
+        f"MERGE INTO {WATERMARK_TABLE} AS target USING {view} AS source "
+        "ON target.origin = source.origin "
+        f"{matched}WHEN NOT MATCHED THEN INSERT *"
+    )
+    if require_owner:
+        origin_sql: str = watermark.origin.strftime("%Y-%m-%d %H:%M:%S")
+        row = _watermark_row(origin_sql)
+        if (
+            row is None
+            or str(row["run_id"]) != watermark.run_id
+            or str(row["status"]) != watermark.status
+        ):
+            raise RuntimeError(f"watermark ownership lost for run {watermark.run_id}")
 
 
 def write_predictions(predictions: pd.DataFrame, origin: datetime) -> None:
@@ -242,12 +368,15 @@ def main() -> dict[str, Any]:
     now, clock_source = resolve_clock(wall_now, clock_mode, clock_value)
     run_id: str = str(uuid.uuid4())
     origin_sql: str = origin.issuance_hour.strftime("%Y-%m-%d %H:%M:%S")
+    ensure_watermark_columns()
     existing: Watermark | None = read_watermark(origin_sql)
     if not FORCE_REISSUE and watermark_decision(existing, now) == "skip":
         skipped: dict[str, Any] = {
             "status": "skipped",
             "origin": origin_sql,
             "data_through": last_finalized.isoformat(),
+            "clock_source": clock_source,
+            "issued_wall_at": wall_now.isoformat(),
             "reason": "origin already issued or a live lease is held",
             "existing_status": None if existing is None else existing.status,
             "lease_owner": None if existing is None else existing.lease_owner,
@@ -259,16 +388,29 @@ def main() -> dict[str, Any]:
         return skipped
 
     lease: Lease = new_lease(run_id, now, minutes=LEASE_MINUTES)
-    write_watermark(
-        build_watermark(
-            origin,
-            issued_at=now,
-            now=now,
-            status="running",
-            run_id=run_id,
-            lease=lease,
-        )
+    running: Watermark = build_watermark(
+        origin,
+        issued_at=now,
+        now=now,
+        status="running",
+        run_id=run_id,
+        lease=lease,
+        clock_source=clock_source,
+        issued_wall_at=wall_now,
     )
+    if not claim_watermark(running, force=FORCE_REISSUE):
+        skipped = {
+            "status": "skipped",
+            "origin": origin_sql,
+            "data_through": last_finalized.isoformat(),
+            "clock_source": clock_source,
+            "issued_wall_at": wall_now.isoformat(),
+            "reason": "another run claimed this origin lease",
+            "run_id": run_id,
+            "finished_at": now.isoformat(),
+        }
+        write_summary(skipped)
+        return skipped
     try:
         model = mlforecast_flavor.load_model(model_uri=model_uri)
         last_dates = getattr(getattr(model, "ts", None), "last_dates", None)
@@ -316,6 +458,7 @@ def main() -> dict[str, Any]:
             interval_seed=config.interval_calibration.seed,
             min_origins=config.interval_calibration.min_origins,
             issued_at=now,
+            created_at=wall_now,
             model_uri=model_uri,
             run_id=run_id,
         )
@@ -327,8 +470,10 @@ def main() -> dict[str, Any]:
             status="issued",
             run_id=run_id,
             lease=lease,
+            clock_source=clock_source,
+            issued_wall_at=wall_now,
         )
-        write_watermark(issued)
+        write_watermark(issued, require_owner=True)
         level_counts: dict[str, int] = {
             str(key): int(value)
             for key, value in result.predictions.groupby("level").size().items()
@@ -338,6 +483,7 @@ def main() -> dict[str, Any]:
             "origin": origin_sql,
             "data_through": last_finalized.isoformat(),
             "issued_at": now.isoformat(),
+            "issued_wall_at": wall_now.isoformat(),
             "clock_source": clock_source,
             "clock_now": now.isoformat(),
             "lag_minutes": issued.lag_minutes,
@@ -355,16 +501,20 @@ def main() -> dict[str, Any]:
         write_summary(summary)
         return summary
     except Exception as exc:
-        write_watermark(
-            build_watermark(
-                origin,
-                issued_at=now,
-                now=now,
-                status="failed",
-                run_id=run_id,
-                lease=lease,
+        with contextlib.suppress(RuntimeError):
+            write_watermark(
+                build_watermark(
+                    origin,
+                    issued_at=now,
+                    now=now,
+                    status="failed",
+                    run_id=run_id,
+                    lease=lease,
+                    clock_source=clock_source,
+                    issued_wall_at=wall_now,
+                ),
+                require_owner=True,
             )
-        )
         failure: dict[str, Any] = {
             "status": "failed",
             "origin": origin_sql,

@@ -379,9 +379,17 @@ def retrain_decision(
         window_col: Window start column.
 
     Returns:
-        ``requested`` plus the alerted series and windows as decision context.
+        ``requested`` plus the alerted series and windows as decision context,
+        derived from each series' latest window so an old breach does not keep
+        the trigger active after the latest state clears.
     """
-    alerted: pd.DataFrame = evaluated.loc[evaluated["alert"].astype(bool)]
+    if evaluated.empty:
+        return {"requested": False, "series": [], "windows": []}
+    ordered: pd.DataFrame = evaluated.assign(
+        _order=pd.to_datetime(evaluated[window_col], errors="coerce")
+    ).sort_values([series_col, "_order"], kind="mergesort")
+    latest: pd.DataFrame = ordered.groupby(series_col, sort=False).tail(1)
+    alerted: pd.DataFrame = latest.loc[latest["alert"].astype(bool)]
     series: list[str] = sorted({str(value) for value in alerted[series_col]})
     windows: list[str] = [pd.Timestamp(value).isoformat() for value in alerted[window_col].tolist()]
     return {"requested": bool(series), "series": series, "windows": windows}

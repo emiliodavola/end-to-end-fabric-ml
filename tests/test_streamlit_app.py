@@ -1,0 +1,268 @@
+"""Tests for the Streamlit dashboard helpers and sanitized error rendering."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+import sqlalchemy
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+APP_DIR: Path = ROOT / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import streamlit_app  # noqa: E402
+
+
+class FakeToken:
+    """Simple token object with a ``token`` attribute."""
+
+    def __init__(self, token: str) -> None:
+        """Store the token value.
+
+        Args:
+            token: Token string.
+        """
+        self.token: str = token
+
+
+class FakeCredential:
+    """Credential that returns a queued sequence of tokens."""
+
+    def __init__(self, tokens: list[str]) -> None:
+        """Store the queued tokens.
+
+        Args:
+            tokens: Tokens returned in order by ``get_token``.
+        """
+        self.tokens: list[str] = list(tokens)
+        self.calls: int = 0
+
+    def get_token(self, scope: str) -> FakeToken:
+        """Return the next queued token.
+
+        Args:
+            scope: Token scope (unused).
+
+        Returns:
+            The next token.
+        """
+        self.calls += 1
+        return FakeToken(self.tokens.pop(0))
+
+
+def test_build_engine_configures_pool_and_token_creator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine uses pre-ping, recycling and a per-connection token creator."""
+    captured: dict[str, Any] = {}
+
+    def fake_create_engine(url: str, **kwargs: Any) -> str:
+        captured["url"] = url
+        captured.update(kwargs)
+        return "engine"
+
+    monkeypatch.setattr(sqlalchemy, "create_engine", fake_create_engine)
+    credential = FakeCredential(["token-1"])
+    result = streamlit_app._build_engine("server", "db", credential=credential)
+    assert result == "engine"
+    assert captured["pool_pre_ping"] is True
+    assert captured["pool_recycle"] == streamlit_app.POOL_RECYCLE_SECONDS
+    assert captured["pool_recycle"] > 0
+    assert callable(captured["creator"])
+    assert "connect_args" not in captured
+
+
+def test_connection_creator_fetches_a_fresh_token_per_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new connection after token expiry receives the refreshed token."""
+    opened: list[tuple[str, str]] = []
+
+    def fake_open(connection_string: str, token: str) -> object:
+        opened.append((connection_string, token))
+        return object()
+
+    monkeypatch.setattr(streamlit_app, "_open_connection", fake_open)
+    credential = FakeCredential(["expired-token", "fresh-token"])
+    creator = streamlit_app._connection_creator("DRIVER=test", credential)
+    creator()
+    creator()
+    assert opened == [("DRIVER=test", "expired-token"), ("DRIVER=test", "fresh-token")]
+    assert credential.calls == 2
+
+
+def test_dispose_engines_disposes_both_cached_pools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refresh disposes the pooled engines without rebuilding the credential."""
+    disposed: list[str] = []
+
+    class FakeEngine:
+        def __init__(self, name: str) -> None:
+            self.name: str = name
+
+        def dispose(self) -> None:
+            disposed.append(self.name)
+
+    monkeypatch.setattr(streamlit_app, "engine", lambda: FakeEngine("primary"))
+    monkeypatch.setattr(streamlit_app, "gold_engine", lambda: FakeEngine("gold"))
+    streamlit_app.dispose_engines()
+    assert disposed == ["primary", "gold"]
+
+
+def test_format_timestamp_converts_and_labels_utc() -> None:
+    """Every formatted timestamp is converted to UTC and labeled."""
+    assert streamlit_app.format_timestamp("2026-08-01 04:00:00") == "2026-08-01 04:00 UTC"
+    assert streamlit_app.format_timestamp("2026-08-01T00:00:00-04:00") == "2026-08-01 04:00 UTC"
+    assert streamlit_app.format_timestamp("2026-11-01T05:30:00Z") == "2026-11-01 05:30 UTC"
+    assert streamlit_app.format_timestamp(None) == "-"
+
+
+def test_format_local_timestamp_handles_a_dst_boundary() -> None:
+    """Local formatting converts to America/New_York and labels the zone."""
+    assert streamlit_app.format_local_timestamp("2026-08-01 04:00:00") == ("2026-08-01 00:00 EDT")
+    assert streamlit_app.format_local_timestamp("2026-11-01 05:30:00Z") == ("2026-11-01 01:30 EDT")
+    assert streamlit_app.format_local_timestamp("2026-11-01 06:30:00Z") == ("2026-11-01 01:30 EST")
+
+
+def test_classify_exception_distinguishes_failure_categories() -> None:
+    """Configuration, table, auth and endpoint failures get distinct categories."""
+    assert streamlit_app.classify_exception(KeyError("FABRIC_SQL_SERVER")) == "configuration"
+    assert (
+        streamlit_app.classify_exception(RuntimeError("Invalid object name 'gold_demand_hourly'"))
+        == "missing_table"
+    )
+    assert (
+        streamlit_app.classify_exception(RuntimeError("Login failed: AADSTS7000215"))
+        == "authentication"
+    )
+    assert streamlit_app.classify_exception(TimeoutError("connection timed out")) == "endpoint"
+    assert streamlit_app.classify_exception(ValueError("boom")) == "unknown"
+
+
+def test_safe_error_sanitizes_ui_and_logs_reference(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """User guidance hides the raw exception while the server log keeps it."""
+    caplog.set_level(logging.ERROR, logger="fabric_forecast.dashboard")
+    error = streamlit_app.safe_error(
+        RuntimeError("SECRET-INTERNAL-HOST login failed"), context="load predictions"
+    )
+    assert "SECRET-INTERNAL-HOST" not in error.message
+    assert error.reference in error.message
+    assert error.category == "authentication"
+    assert "SECRET-INTERNAL-HOST" in caplog.text
+    assert error.reference in caplog.text
+
+
+def test_category_guidance_is_distinct() -> None:
+    """Each failure category produces distinct guidance."""
+    messages: set[str] = {
+        streamlit_app._CATEGORY_MESSAGES[name]
+        for name in ("configuration", "missing_table", "authentication", "endpoint", "unknown")
+    }
+    assert len(messages) == 5
+
+
+def test_app_does_not_render_raw_exception_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A mocked failure renders only sanitized guidance with a reference."""
+    from streamlit.testing.v1 import AppTest
+
+    code: str = f"""
+import sys
+sys.path.insert(0, {str(APP_DIR)!r})
+import streamlit_app as app
+
+def boom():
+    raise RuntimeError("SECRET-INTERNAL-HOST-DO-NOT-SHOW")
+
+app.load_origins = boom
+app.main()
+"""
+    with caplog.at_level(logging.ERROR, logger="fabric_forecast.dashboard"):
+        app_test = AppTest.from_string(code).run(timeout=10)
+    rendered: str = " ".join(str(item.value) for item in app_test.error)
+    assert rendered
+    assert "SECRET-INTERNAL-HOST-DO-NOT-SHOW" not in rendered
+    assert "Reference:" in rendered
+
+
+def test_series_rows_for_display_overlays_comparison_per_series() -> None:
+    """All-series small multiples receive the comparison forecast per series."""
+    level_frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "total", "total"],
+            "level": ["hour"] * 4,
+            "h": [0, 1, 0, 1],
+            "y_hat": [10.0, 20.0, 100.0, 200.0],
+        }
+    )
+    secondary: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "total", "total"],
+            "level": ["hour"] * 4,
+            "h": [0, 1, 0, 1],
+            "y_hat": [12.0, 25.0, 110.0, 210.0],
+        }
+    )
+    rows: pd.DataFrame = streamlit_app.series_rows_for_display(
+        level_frame,
+        series_name="yellow",
+        level="hour",
+        actuals_frame=None,
+        secondary_frame=secondary,
+    )
+    assert rows["y_hat_compare"].notna().all()
+    assert list(rows["y_hat_compare"]) == [12.0, 25.0]
+    assert list(rows["delta"]) == [2.0, 5.0]
+
+
+def test_series_y_domain_is_per_series_not_dominated_by_total() -> None:
+    """A channel domain uses its own scale, not the total series scale."""
+    channel: pd.DataFrame = pd.DataFrame({"y_hat": [10.0, 20.0], "hi_90": [12.0, 22.0]})
+    assert streamlit_app.series_y_domain(channel) == (0.0, 22.0)
+    assert streamlit_app.series_y_domain(pd.DataFrame({"hi_90": [1000.0]})) == (0.0, 1000.0)
+    assert streamlit_app.series_y_domain(pd.DataFrame()) == (0.0, 1.0)
+
+
+def test_monitoring_latest_display_excludes_internal_ids_and_labels_utc() -> None:
+    """The Monitoring table shows one current row per series without run/model ids."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "green"],
+            "window_start": ["2026-08-01", "2026-08-02", "2026-08-02"],
+            "window_end": ["2026-08-02", "2026-08-03", "2026-08-03"],
+            "r_k": [0.5, 0.9, 0.4],
+            "threshold": [0.6, 0.6, 0.6],
+            "breach": [False, True, False],
+            "alert": [False, True, False],
+            "dq_alert": [False, False, True],
+            "dq_reason": ["", "", "incomplete-window"],
+            "model_uri": ["models:/demand/Production"] * 3,
+            "run_id": ["run-1"] * 3,
+        }
+    )
+    display: pd.DataFrame = streamlit_app.monitoring_latest_display(frame)
+    assert len(display) == 2
+    assert "model_uri" not in display.columns
+    assert "run_id" not in display.columns
+    assert "window_start (UTC)" in display.columns
+    assert all(str(value).endswith("UTC") for value in display["window_start (UTC)"])
+    yellow: pd.Series = display.loc[display["series"] == "yellow"].iloc[0]
+    assert float(yellow["r_k"]) == 0.9
+    assert bool(yellow["alert"]) is True
+
+
+def test_no_overlap_message_uses_the_dynamic_origin() -> None:
+    """The actuals no-overlap guidance derives the date from the origin."""
+    message: str = streamlit_app._no_overlap_message("2026-10-05 06:00:00")
+    assert "2026-10-05 06:00 UTC" in message
+    assert "2026-09-01" not in message

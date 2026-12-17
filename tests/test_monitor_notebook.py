@@ -35,3 +35,11 @@ def test_monitor_notebook_declares_the_environment_block() -> None:
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert '"environmentId": "00000000-0000-0000-0000-000000000000"' in text
     assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text
+
+
+def test_monitor_notebook_appends_windows_without_rewriting_history() -> None:
+    """The MERGE inserts new windows only and keeps historical alert rows unchanged."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "WHEN NOT MATCHED THEN INSERT *" in text
+    assert "WHEN MATCHED THEN UPDATE SET *" not in text
+    assert "latest_evaluated" in text

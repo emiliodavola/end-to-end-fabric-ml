@@ -50,10 +50,12 @@ class Watermark:
         data_through: Last finalized hour ``f`` in UTC.
         issued_at: Issuance timestamp in UTC.
         status: ``issued``, ``skipped`` or ``failed``.
-        lag_minutes: Minutes between the wall clock and ``H``.
+        lag_minutes: Minutes between the effective clock and ``H``.
         run_id: Job run identifier.
         lease_owner: Lease holder, if any.
         lease_until: Lease expiry, if any.
+        clock_source: Clock used for issuance, ``replay`` or ``wall``.
+        issued_wall_at: Wall-clock production timestamp in UTC.
     """
 
     origin: datetime
@@ -64,6 +66,8 @@ class Watermark:
     run_id: str
     lease_owner: str | None = None
     lease_until: datetime | None = None
+    clock_source: str = "wall"
+    issued_wall_at: datetime | None = None
 
 
 def next_origin(
@@ -184,6 +188,52 @@ def watermark_decision(
     return "run"
 
 
+def claim_allowed(
+    existing: Watermark | None,
+    *,
+    run_id: str,
+    now: datetime,
+) -> bool:
+    """Return whether a run may atomically claim the origin watermark row.
+
+    An issued origin is never claimed again. A running origin owned by another
+    run is blocked while its lease is active; an expired lease, a failed row or
+    a row owned by the same run can be claimed.
+
+    Args:
+        existing: Current watermark row for the origin, if any.
+        run_id: Claiming run identifier.
+        now: Current UTC timestamp of the claiming run.
+
+    Returns:
+        ``True`` when the claim is allowed.
+    """
+    if existing is None:
+        return True
+    if existing.status == "issued":
+        return False
+    return not (
+        existing.status == "running"
+        and existing.lease_owner
+        and existing.lease_owner != run_id
+        and existing.lease_until is not None
+        and existing.lease_until > now
+    )
+
+
+def owns_watermark(existing: Watermark | None, run_id: str) -> bool:
+    """Return whether a watermark row is owned by ``run_id``.
+
+    Args:
+        existing: Current watermark row, if any.
+        run_id: Claiming run identifier.
+
+    Returns:
+        ``True`` when the row's ``run_id`` matches.
+    """
+    return existing is not None and existing.run_id == run_id
+
+
 def new_lease(run_id: str, now: datetime, minutes: int = DEFAULT_LEASE_MINUTES) -> Lease:
     """Create a lease for a run.
 
@@ -206,16 +256,21 @@ def build_watermark(
     status: str,
     run_id: str,
     lease: Lease | None = None,
+    clock_source: str = "wall",
+    issued_wall_at: datetime | None = None,
 ) -> Watermark:
     """Build a persisted watermark row.
 
     Args:
         origin: Forecast origin.
-        issued_at: Issuance timestamp in UTC.
-        now: Current UTC timestamp.
+        issued_at: Issuance timestamp on the effective (possibly replay) clock.
+        now: Effective UTC timestamp used for lag and lease decisions.
         status: Run status.
         run_id: Unique run identifier.
         lease: Lease held by the run.
+        clock_source: ``replay`` or ``wall``.
+        issued_wall_at: Wall-clock production time; defaults to ``issued_at``
+            for backwards compatibility.
 
     Returns:
         The watermark row.
@@ -229,4 +284,6 @@ def build_watermark(
         run_id=run_id,
         lease_owner=lease.owner if lease is not None else None,
         lease_until=lease.until if lease is not None else None,
+        clock_source=clock_source,
+        issued_wall_at=issued_wall_at if issued_wall_at is not None else issued_at,
     )

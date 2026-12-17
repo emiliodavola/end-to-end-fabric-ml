@@ -177,6 +177,26 @@ def test_alert_uses_the_calibrated_r0_not_the_first_window() -> None:
     assert bool(evaluated["alert"].iloc[-1])
 
 
+def test_retrain_decision_clears_when_latest_window_is_clean() -> None:
+    """A historical alert streak does not keep retraining requested after a clean window."""
+    windows = pd.DataFrame(
+        {
+            "series": ["yellow"] * 5,
+            "level": ["hour"] * 5,
+            "window_start": pd.date_range("2026-08-01", periods=5, freq="D", tz="UTC"),
+            "r_k": [2.5, 2.5, 2.5, 1.0, 1.0],
+            "complete": [True] * 5,
+        }
+    )
+    evaluated: pd.DataFrame = evaluate_windows(
+        windows, pd.DataFrame({"series": ["yellow"], "r0": [1.0]}), AlertPolicy()
+    )
+    assert bool(evaluated["alert"].iloc[2]) is True
+    decision: dict[str, object] = retrain_decision(evaluated)
+    assert decision["requested"] is False
+    assert decision["series"] == []
+
+
 def test_transient_dip_does_not_trigger_retraining() -> None:
     """One bad window is an alert candidate but never a retraining trigger."""
     windows = pd.DataFrame(

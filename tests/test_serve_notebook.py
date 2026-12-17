@@ -58,3 +58,14 @@ def test_serve_notebook_uses_the_replay_clock() -> None:
     assert "gold_replay_clock" in text
     assert "resolve_clock" in text
     assert "clock_source" in text
+
+
+def test_serve_notebook_claims_the_watermark_atomically() -> None:
+    """The lease claim is a conditional MERGE and the wall clock is persisted."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "def claim_watermark(" in text
+    assert "claim_watermark(running" in text
+    assert "require_owner=True" in text
+    assert "issued_wall_at" in text
+    assert "created_at=wall_now" in text
+    assert "WHEN NOT MATCHED THEN INSERT *" in text
