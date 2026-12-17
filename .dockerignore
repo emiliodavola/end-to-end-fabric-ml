@@ -1,0 +1,24 @@
+# Keep the build context to the dashboard runtime and avoid shipping secrets/data.
+.git
+.github
+.venv
+.env
+.env.*
+.streamlit/secrets.toml
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.codegraph
+.atl
+dist
+build
+*.egg-info
+fabric
+conf
+docs
+odd
+tests
+data
+*.parquet

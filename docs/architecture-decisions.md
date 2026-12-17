@@ -395,6 +395,11 @@ opaque entity graph. The producer of the replay exists either way.
 - Outside Fabric: any Python/R app (Streamlit, marimo, Dash, Shiny) reading the lakehouse **SQL
   analytics endpoint** over ODBC.
 - No Power BI item is part of the PoC.
+- **Hosting addendum (#87)**: the external dashboard is configured as a free Render Docker web
+  service (`render.yaml`, `Dockerfile`) with GitHub Actions deploying the exact `main` commit
+  through the pinned Render CLI. It reads the Fabric SQL endpoint over ODBC with a read-only
+  service principal; Koyeb (#86) and Hugging Face Spaces (#78) are paused. Snapshot hosting was
+  rejected to keep live Accuracy/Monitoring views.
 
 ### D14 — Compute profile and CU efficiency `[decided]`
 
@@ -1091,7 +1096,8 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 - [x] Interval calibration: origin-bootstrap (#70) live since 2026-12-16; overall cov85 0.861 /
       cov90 0.910 pass, pinball below legacy; yellow day/week over-cover slightly (see
       `docs/interval-calibration.md`).
-- [ ] Hosting for the external dashboard (local today; D13 keeps it outside Fabric).
+- [ ] Hosting for the external dashboard: Render Blueprint + GitHub Actions configured (#87);
+      remote deploy pending the Render account/API key and GitHub secrets.
 
 ## 8. Glossary
 

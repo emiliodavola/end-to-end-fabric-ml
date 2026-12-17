@@ -179,6 +179,10 @@ scripts/
   versions.py       # Fabric platform version snapshot
 app/
   streamlit_app.py  # external forecast dashboard (SQL endpoint, hour/day/week, 85/90 bands)
+Dockerfile          # Render Docker image (Python 3.12, ODBC 18, app dependency group)
+.dockerignore       # excludes secrets, generated configs and non-runtime files
+render.yaml         # Render free Docker web service Blueprint (#87)
+.github/workflows/deploy-render.yml  # pinned Render CLI deploy of the exact main commit
 odd/
   tasks/            # ODD feature documents (current: hourly-forecast.md, august-replay.md)
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
@@ -723,6 +727,56 @@ The refreshed dashboard is read-only and keeps the forecast chart as the focal p
 
 If the primary endpoint or `gold_predictions` is missing, the app reports the error instead of
 crashing. UI labels are English; numbers use the existing `1.234,5` format.
+
+### Deploying the dashboard on Render (#87)
+
+The dashboard is a free Render Docker web service declared in `render.yaml` (`plan: free`,
+`region: virginia`, `runtime: docker`, `healthCheckPath: /_stcore/health`,
+`autoDeployTrigger: off`). The image is built from the root `Dockerfile` (Python 3.12-slim,
+Microsoft ODBC Driver 18, app dependency group from `uv.lock`, Streamlit on
+`0.0.0.0:${PORT:-8501}`). `.github/workflows/deploy-render.yml` deploys the exact commit on pushes
+to `main` (dashboard paths) or by manual dispatch.
+
+One-time setup (Render account and API key are external prerequisites):
+
+1. Create a Render account/workspace and an API key at
+   <https://dashboard.render.com/u/settings#api-keys> (for GitHub Actions, `Deploys: Run` scope is
+   enough). Set `RENDER_API_KEY` only in the local shell/GitHub secrets, never in the repo.
+2. Validate and create the Blueprint with Render CLI v2.44.0. Creating a Blueprint from the CLI is
+   public alpha (CLI ≥ 2.35); `render ea blueprints --help` is authoritative if flags change:
+   ```powershell
+   $env:RENDER_API_KEY = "<render-api-key>"
+   render blueprints validate render.yaml
+   render ea blueprints create --repo https://github.com/emiliodavola/end-to-end-fabric-ml `
+     --branch main --path render.yaml --auto-sync=false
+   render ea blueprints plan <blueprint-id>
+   # Fill the sync:false values in ~/.render/state/manual-env-vars/<blueprint-id>.json:
+   # AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+   # FABRIC_SQL_SERVER, FABRIC_GOLD_SQL_SERVER (use a read-only service principal)
+   render ea blueprints approve <blueprint-id>
+   ```
+   The service ID (`srv-...`) is in `render services -o json`. If the public-alpha Blueprint flow
+   is unavailable, create the web service once from `render.yaml` in the Render Dashboard and enter
+   the same `sync: false` values; subsequent deploys remain CLI/GitHub Actions.
+3. Add GitHub repository secrets `RENDER_API_KEY` (scoped to Deploys: Run is enough) and
+   `RENDER_SERVICE_ID`.
+4. Trigger a deploy by pushing to `main` or manually:
+   ```powershell
+   gh workflow run deploy-render.yml --ref main
+   gh run watch
+   ```
+   The workflow installs pinned Render CLI v2.44.0 with SHA-256 verification and runs
+   `render deploys create "$RENDER_SERVICE_ID" --wait --confirm --commit "$GITHUB_SHA"`; on
+   failure it dumps recent service logs.
+
+Verify `https://<service>.onrender.com/_stcore/health` and the Forecast/Accuracy/Monitoring views.
+Render's free web service has 750 instance hours/month, 512 MB RAM / 0.1 CPU, spins down after 15
+minutes without traffic and wakes in about a minute; the filesystem is ephemeral, SMTP outbound
+ports are blocked (1433 is allowed), and Render may suspend free services with unusually high
+external database traffic. Live Fabric SQL stops when the trial freezes/expires (D26). Blueprint
+updates ignore `sync: false` values after creation, so rotate secrets in Render via its API or
+Dashboard. Render also documents an OpenCode plugin/MCP and Blueprint validation at
+<https://render.com/agents.md>.
 
 ## Interval evaluation
 

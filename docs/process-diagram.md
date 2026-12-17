@@ -143,7 +143,7 @@ flowchart LR
 
   SC["OneLake shortcut<br/>lh_gold.dbo.gold_predictions"]:::done
   SCH["schedule_forecast.py<br/>hourly · Eastern Standard Time"]:::done
-  DASH["Streamlit dashboard (local)"]:::partial
+  DASH["Streamlit dashboard<br/>Render config ready; deploy pending (#87)"]:::partial
   EVAL["evaluate_intervals.py<br/>coverage / pinball"]:::partial
 
   PRED --> SC
@@ -216,8 +216,9 @@ flowchart LR
   hour) + the baseline, computes `R_k` on 24 h windows, applies `δ=20%`, `N=3` and writes
   `gold_monitoring` (32 windows for serving v3, hourly schedule `ae2f96e6`); `retrain_requested`
   is persisted but the challenger dispatch is not wired.
-- The `gold_predictions` table is exposed in `lh_gold` through a OneLake shortcut; the local
-  Streamlit dashboard and `scripts/evaluate_intervals.py` read it over the SQL endpoint.
+- The `gold_predictions` table is exposed in `lh_gold` through a OneLake shortcut; the Streamlit
+  dashboard (Render config ready, deploy pending #87) and `scripts/evaluate_intervals.py` read it
+  over the SQL endpoint.
 
 ## 4. What remains to finish it
 
@@ -227,7 +228,7 @@ is integration, hosting and the trial close.
 ```mermaid
 flowchart LR
   D["Retraining dispatch → challenger pipeline"]:::pending
-  DASH["Dashboard hosting<br/>(local today)"]:::pending
+  DASH["Dashboard hosting<br/>Render Blueprint + GitHub Actions (#87; deploy pending)"]:::pending
   T4["Optional full-month T4<br/>across all four services (D20)"]:::partial
   TUNE["Interval calibration tuning follow-up<br/>(yellow day/week over-cover)"]:::partial
   CLOSE["Close: scheduled export + reproducibility drill<br/>+ OneLake footprint measurement"]:::pending
@@ -248,7 +249,7 @@ flowchart LR
 | # | Remaining item | Evidence in code | Blocked by |
 |---|---|---|---|
 | 1 | Retraining dispatch to challenger pipeline | `retrain_requested` persisted in `Monitor_Forecast` | open decision |
-| 2 | Dashboard hosting (local today) | `app/streamlit_app.py`, `scripts/dashboard.py` | decision |
+| 2 | Dashboard hosting on Render (#87) | `render.yaml`, `Dockerfile`, `.github/workflows/deploy-render.yml` | Render account/API key + secrets |
 | 3 | Close: scheduled export + reproducibility drill + OneLake measurement | `scripts/destroy.py` + `bootstrap.py` + `deploy.py` | decision/time |
 | 4 | Optional full-month T4 across all four services | `Validate_Replay` | optional long run |
 | 5 | Interval calibration tuning follow-up | `docs/interval-calibration.md` | optional (yellow day/week over-cover) |

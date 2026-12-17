@@ -131,8 +131,12 @@ scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedul
                # evaluate_intervals
                # planned: ingest
 app/           # external Streamlit dashboard over the SQL endpoint
+Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lock
+.dockerignore  # excludes secrets, generated configs and non-runtime files
+render.yaml    # Render free Docker web service Blueprint (#87)
+.github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
-odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md)
+odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md, render-deployment.md)
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
 justfile       # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
@@ -175,6 +179,9 @@ uv run streamlit run app/streamlit_app.py               # dashboard (needs FABRI
 uv run python scripts/evaluate_intervals.py             # coverage/pinball (needs FABRIC_GOLD_SQL_* env)
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook" --json
+docker build -t fabric-forecast-dashboard .              # Render dashboard image (needs Docker)
+render blueprints validate render.yaml                    # Render CLI >= 2.35
+gh workflow run deploy-render.yml --ref main              # deploy dashboard to Render (needs secrets)
 ```
 
 `just` wrappers (install `just` first):

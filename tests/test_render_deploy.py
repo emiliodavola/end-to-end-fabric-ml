@@ -1,0 +1,191 @@
+"""Tests for the Render Blueprint, Docker image and GitHub Actions deploy workflow."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+RENDER_YAML: Path = ROOT / "render.yaml"
+DOCKERFILE: Path = ROOT / "Dockerfile"
+DOCKERIGNORE: Path = ROOT / ".dockerignore"
+WORKFLOW: Path = ROOT / ".github" / "workflows" / "deploy-render.yml"
+SHA_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _render_service() -> dict[str, Any]:
+    """Return the single Render web service declared by ``render.yaml``."""
+    document: dict[str, Any] = yaml.safe_load(RENDER_YAML.read_text(encoding="utf-8"))
+    services: list[dict[str, Any]] = document["services"]
+    assert len(services) == 1
+    return services[0]
+
+
+def _render_workflow() -> dict[str, Any]:
+    """Return the parsed Render deployment workflow with ``on`` normalized."""
+    loaded: Any = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    workflow: dict[str, Any] = {str(key): value for key, value in loaded.items()}
+    if "on" not in workflow and "True" in workflow:
+        workflow["on"] = workflow.pop("True")
+    return workflow
+
+
+def test_render_blueprint_declares_free_docker_service() -> None:
+    """The Blueprint declares a free Docker web service with a Streamlit health check."""
+    service: dict[str, Any] = _render_service()
+    assert service["type"] == "web"
+    assert service["runtime"] == "docker"
+    assert service["plan"] == "free"
+    assert service["region"] == "virginia"
+    assert service["branch"] == "main"
+    assert service["dockerfilePath"] == "./Dockerfile"
+    assert service["dockerContext"] == "."
+    assert service["healthCheckPath"] == "/_stcore/health"
+    assert service["autoDeployTrigger"] == "off"
+
+
+def test_render_blueprint_env_vars_and_secret_placeholders() -> None:
+    """Non-secret config is literal; credentials and hosts use sync: false."""
+    service: dict[str, Any] = _render_service()
+    env_vars: dict[str, dict[str, Any]] = {str(item["key"]): item for item in service["envVars"]}
+    assert env_vars["FABRIC_SQL_DATABASE"]["value"] == "lh_analytics"
+    assert env_vars["FABRIC_SQL_SCHEMA"]["value"] == "dbo"
+    assert env_vars["FABRIC_GOLD_SQL_DATABASE"]["value"] == "lh_gold"
+    for key in (
+        "AZURE_TENANT_ID",
+        "AZURE_CLIENT_ID",
+        "AZURE_CLIENT_SECRET",
+        "FABRIC_SQL_SERVER",
+        "FABRIC_GOLD_SQL_SERVER",
+    ):
+        assert env_vars[key]["sync"] is False
+        assert "value" not in env_vars[key]
+
+
+def test_dockerfile_contract() -> None:
+    """The image installs ODBC 18, syncs the app group and listens on Render's PORT."""
+    text: str = DOCKERFILE.read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim-bookworm" in text
+    assert "msodbcsql18" in text
+    assert "unixodbc" in text
+    assert (
+        "uv sync --frozen --no-dev --no-default-groups --only-group app --no-install-project"
+        in text
+    )
+    assert "COPY --chown=appuser:appuser app ./app" in text
+    assert "COPY --chown=appuser:appuser scripts/dashboard.py ./scripts/dashboard.py" in text
+    assert "COPY --chown=appuser:appuser .streamlit/config.toml ./.streamlit/config.toml" in text
+    assert "useradd --create-home --uid 1000" in text
+    assert "USER appuser" in text
+    assert "EXPOSE 8501" in text
+    assert "--server.port=${PORT:-8501}" in text
+    assert "--server.address=0.0.0.0" in text
+    assert "--server.headless=true" in text
+    assert "USER root" not in text
+
+
+def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:
+    """Build context excludes credentials, generated configs and test/doc artifacts."""
+    entries: set[str] = {
+        line.strip()
+        for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required in (
+        ".git",
+        ".github",
+        ".venv",
+        ".env",
+        ".env.*",
+        ".streamlit/secrets.toml",
+        "fabric",
+        "conf",
+        "docs",
+        "odd",
+        "tests",
+        "data",
+    ):
+        assert required in entries
+
+
+def test_deploy_workflow_triggers_and_permissions() -> None:
+    """The workflow deploys only main pushes/manual runs with read-only permissions."""
+    workflow: dict[str, Any] = _render_workflow()
+    triggers: dict[str, Any] = workflow["on"]
+    assert "pull_request" not in triggers
+    assert triggers["workflow_dispatch"] is None or triggers["workflow_dispatch"] == {}
+    push: dict[str, Any] = triggers["push"]
+    assert push["branches"] == ["main"]
+    paths: set[str] = set(push["paths"])
+    assert {
+        "app/**",
+        "scripts/dashboard.py",
+        "Dockerfile",
+        ".dockerignore",
+        "render.yaml",
+        ".streamlit/config.toml",
+        "pyproject.toml",
+        "uv.lock",
+        ".github/workflows/deploy-render.yml",
+    } <= paths
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+
+
+def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
+    """The workflow installs a verified Render CLI and deploys the exact commit."""
+    workflow: dict[str, Any] = _render_workflow()
+    assert workflow["env"]["RENDER_CLI_VERSION"] == "v2.44.0"
+    job: dict[str, Any] = workflow["jobs"]["deploy"]
+    assert job["if"] == "github.ref == 'refs/heads/main'"
+    steps: list[dict[str, Any]] = job["steps"]
+    checkout: dict[str, Any] = next(
+        step for step in steps if str(step.get("name", "")).startswith("Check out")
+    )
+    assert checkout["uses"].startswith("actions/checkout@")
+    checkout_ref: str = checkout["uses"].split("@", 1)[1]
+    assert SHA_PATTERN.match(checkout_ref)
+    install: dict[str, Any] = next(
+        step for step in steps if "Install the Render CLI" in str(step.get("name", ""))
+    )
+    install_run: str = str(install["run"])
+    assert "RENDER_CLI_VERSION" in install_run
+    assert "SHA256SUMS" in install_run
+    assert "sha256sum -c -" in install_run
+    assert "render --version" in install_run
+    deploy: dict[str, Any] = next(
+        step for step in steps if "Trigger Render deploy" in str(step.get("name", ""))
+    )
+    deploy_run: str = str(deploy["run"])
+    assert 'render deploys create "$SRV"' in deploy_run
+    assert "--wait" in deploy_run
+    assert "--confirm" in deploy_run
+    assert '--commit "$COMMIT"' in deploy_run
+    assert deploy["env"]["RENDER_API_KEY"] == "${{ secrets.RENDER_API_KEY }}"
+    assert deploy["env"]["SRV"] == "${{ secrets.RENDER_SERVICE_ID }}"
+    failure_logs: dict[str, Any] = next(
+        step for step in steps if "Dump recent logs" in str(step.get("name", ""))
+    )
+    assert failure_logs["if"] == "failure()"
+    assert 'render logs -r "$SRV"' in str(failure_logs["run"])
+    workflow_text: str = WORKFLOW.read_text(encoding="utf-8")
+    assert "KOYEB" not in workflow_text
+    assert "service-instance-type" not in workflow_text
+
+
+def test_render_docs_are_present() -> None:
+    """Docs describe the Render deploy path and its free-tier caveat."""
+    runbook: str = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    readme: str = (ROOT / "README.md").read_text(encoding="utf-8")
+    agents: str = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    decisions: str = (ROOT / "docs" / "architecture-decisions.md").read_text(encoding="utf-8")
+    for content in (runbook, readme, agents, decisions):
+        assert "Render" in content or "render.yaml" in content
+    assert "deploy-render.yml" in runbook
+    assert "RENDER_SERVICE_ID" in runbook
+    assert "render.yaml" in agents
+    assert "Dockerfile" in agents
