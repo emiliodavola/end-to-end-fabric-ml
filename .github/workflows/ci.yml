@@ -53,6 +53,27 @@ jobs:
           uv run pip-audit
           uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps
 
+  app-tests:
+    name: App dependency tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install the locked app environment only
+        run: uv sync --frozen --group app
+
+      - name: Test the dashboard app
+        run: uv run pytest tests/test_streamlit_app.py tests/test_dashboard.py tests/test_dashboard_analytics.py tests/test_evaluate_intervals.py
+
   secret-scan:
     name: Secret scan
     runs-on: ubuntu-latest

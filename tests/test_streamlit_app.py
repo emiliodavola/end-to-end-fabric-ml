@@ -17,6 +17,174 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import streamlit_app  # noqa: E402
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+_ORIGIN: str = "2026-09-01 06:00:00"
+_OTHER_ORIGIN: str = "2026-08-25 06:00:00"
+_PREDICTION_ROWS: list[dict[str, Any]] = [
+    {
+        "origin": _ORIGIN,
+        "origin_local": _ORIGIN,
+        "series": series,
+        "level": "hour",
+        "h": h,
+        "target_start_local": f"2026-09-01 0{7 + h}:00:00",
+        "target_end_local": f"2026-09-01 0{8 + h}:00:00",
+        "y_hat": y_hat,
+        "lo_85": y_hat - 1.0,
+        "hi_85": y_hat + 1.0,
+        "lo_90": y_hat - 2.0,
+        "hi_90": y_hat + 2.0,
+        "variant": "reconciled",
+        "model_uri": "models:/demand/Production",
+        "run_id": "run-1",
+        "created_at": "2026-09-01 07:00:00",
+    }
+    for series, base in (("yellow", 10.0), ("total", 100.0))
+    for h in (0, 1)
+    for y_hat in (base + h * 10.0,)
+]
+_ACTUAL_ROWS: list[dict[str, Any]] = [
+    {
+        "origin": _ORIGIN,
+        "series": series,
+        "level": "hour",
+        "h": h,
+        "y": base + h * 9.0,
+    }
+    for series, base in (("yellow", 11.0), ("total", 111.0))
+    for h in (0, 1)
+]
+_MONITORING_ROWS: list[dict[str, Any]] = [
+    {
+        "series": "yellow",
+        "level": "hour",
+        "window_start": "2026-09-01 00:00:00",
+        "window_end": "2026-09-02 00:00:00",
+        "hours": 24,
+        "actual": 100.0,
+        "predicted": 90.0,
+        "baseline": 80.0,
+        "r_k": 0.5,
+        "r0": 0.4,
+        "threshold": 0.48,
+        "breach": False,
+        "consecutive_breaches": 0,
+        "alert": False,
+        "complete": True,
+        "dq_alert": False,
+        "dq_reason": "",
+        "model_uri": "models:/demand/Production",
+        "run_id": "run-1",
+        "created_at": "2026-09-02 01:00:00",
+    }
+]
+_WATERMARK_ROWS: list[dict[str, Any]] = [
+    {
+        "origin": _ORIGIN,
+        "data_through": "2026-09-01 03:00:00",
+        "issued_at": "2099-01-01 00:00:00",
+        "status": "issued",
+        "lag_minutes": 45,
+        "run_id": "run-1",
+        "lease_owner": None,
+        "lease_until": None,
+        "clock_source": "wall",
+        "issued_wall_at": "2099-01-01 00:00:00",
+    }
+]
+
+
+def _app_script(extra: str = "") -> str:
+    """Build an offline AppTest script with mocked dashboard loaders.
+
+    Args:
+        extra: Optional top-level Python lines overriding mocked loaders before
+            ``main()`` runs.
+
+    Returns:
+        The script source for ``AppTest.from_string``.
+    """
+    return f"""
+import sys
+sys.path.insert(0, {str(APP_DIR)!r})
+import pandas as pd
+import streamlit_app as app
+
+ORIGIN = {_ORIGIN!r}
+OTHER_ORIGIN = {_OTHER_ORIGIN!r}
+PREDICTIONS = pd.DataFrame({_PREDICTION_ROWS!r})
+ACTUALS = pd.DataFrame({_ACTUAL_ROWS!r})
+MONITORING = pd.DataFrame({_MONITORING_ROWS!r})
+WATERMARK = pd.DataFrame({_WATERMARK_ROWS!r})
+
+
+def fake_load_origins():
+    return [ORIGIN, OTHER_ORIGIN]
+
+
+def fake_load(origin=None, *, series=None, level=None):
+    frame = PREDICTIONS.copy()
+    frame["origin"] = origin or ORIGIN
+    frame["origin_local"] = frame["origin"]
+    if series is not None:
+        frame = frame.loc[frame["series"] == series]
+    if level is not None:
+        frame = frame.loc[frame["level"] == level]
+    return frame.reset_index(drop=True)
+
+
+def fake_load_actuals(origin=None, *, series=None, level=None):
+    frame = ACTUALS.copy()
+    frame["origin"] = origin or ORIGIN
+    if series is not None:
+        frame = frame.loc[frame["series"] == series]
+    if level is not None:
+        frame = frame.loc[frame["level"] == level]
+    return frame.reset_index(drop=True)
+
+
+def fake_load_monitoring():
+    return MONITORING.copy()
+
+
+def fake_load_recent_monitoring():
+    return MONITORING.copy()
+
+
+def fake_load_watermark():
+    return WATERMARK.copy()
+
+
+app.load_origins = fake_load_origins
+app.load = fake_load
+app.load_actuals = fake_load_actuals
+app.load_monitoring = fake_load_monitoring
+app.load_recent_monitoring = fake_load_recent_monitoring
+app.load_watermark = fake_load_watermark
+{extra}
+app.main()
+"""
+
+
+def _run_app(
+    *,
+    extra: str = "",
+    params: dict[str, str] | None = None,
+) -> AppTest:
+    """Run the dashboard AppTest with optional overrides and query parameters.
+
+    Args:
+        extra: Optional top-level Python lines overriding mocked loaders.
+        params: Query parameters set before the first run.
+
+    Returns:
+        The executed AppTest instance.
+    """
+    app_test: AppTest = AppTest.from_string(_app_script(extra))
+    if params:
+        app_test.query_params.update(params)
+    return app_test.run(timeout=10)
 
 
 class FakeToken:
@@ -266,3 +434,137 @@ def test_no_overlap_message_uses_the_dynamic_origin() -> None:
     message: str = streamlit_app._no_overlap_message("2026-10-05 06:00:00")
     assert "2026-10-05 06:00 UTC" in message
     assert "2026-09-01" not in message
+
+
+def test_app_renders_forecast_view_with_mocked_loaders() -> None:
+    """The default Forecast view renders the hero chart, KPIs and table offline."""
+    app_test: AppTest = _run_app()
+    assert not app_test.exception
+    assert not app_test.error
+    assert not app_test.warning
+    assert [title.value for title in app_test.title] == ["Demand forecast"]
+    metric_labels: list[str] = [metric.label for metric in app_test.metric]
+    assert "Next 24 h total" in metric_labels
+    assert len(app_test.dataframe) == 1
+
+
+def test_app_renders_compare_origin_forecast_caption() -> None:
+    """A comparison origin adds the delta caption to the Forecast view."""
+    app_test: AppTest = _run_app(params={"origin2": _OTHER_ORIGIN})
+    assert not app_test.exception
+    assert not app_test.error
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    assert "Comparison vs origin 2026-08-25 06:00 UTC" in captions
+
+
+def test_app_renders_accuracy_view_with_metrics_and_comparison() -> None:
+    """The Accuracy view renders overall cards, per-series metrics and deltas."""
+    app_test: AppTest = _run_app(params={"view": "Accuracy", "origin2": _OTHER_ORIGIN})
+    assert not app_test.exception
+    assert not app_test.error
+    subheaders: str = " ".join(str(item.value) for item in app_test.subheader)
+    assert "Accuracy" in subheaders
+    metric_labels: set[str] = {metric.label for metric in app_test.metric}
+    assert {"MAE", "WAPE", "Coverage 85", "Coverage 90", "Pinball 85", "Pinball 90"} <= (
+        metric_labels
+    )
+    markdown: str = " ".join(str(item.value) for item in app_test.markdown)
+    assert "Metrics by series" in markdown
+    assert "Delta vs origin 2026-08-25 06:00 UTC" in markdown
+    assert len(app_test.dataframe) == 2
+
+
+def test_app_renders_monitoring_view_with_watermark_and_windows() -> None:
+    """The Monitoring view renders the watermark, summary and tables offline."""
+    app_test: AppTest = _run_app(params={"view": "Monitoring"})
+    assert not app_test.exception
+    assert not app_test.error
+    assert not app_test.warning
+    subheaders: list[str] = [str(item.value) for item in app_test.subheader]
+    assert "Serving watermark" in subheaders
+    assert "Monitoring windows" in subheaders
+    metric_labels: set[str] = {metric.label for metric in app_test.metric}
+    assert {"Origin (UTC)", "Wall age (minutes)", "Wall stale"} <= metric_labels
+    markdown: str = " ".join(str(item.value) for item in app_test.markdown)
+    assert "Latest state by series" in markdown
+    assert len(app_test.dataframe) == 2
+
+
+def test_app_warns_when_no_origins_are_available() -> None:
+    """An empty origin list stops with a clear warning instead of crashing."""
+    app_test: AppTest = _run_app(extra="app.load_origins = lambda: []")
+    assert not app_test.exception
+    assert not app_test.error
+    warnings: list[str] = [str(item.value) for item in app_test.warning]
+    assert warnings == ["No reconciled rows in gold_predictions."]
+
+
+def test_app_warns_when_predictions_are_empty() -> None:
+    """An empty prediction frame stops with a clear origin warning."""
+    extra: str = """def empty_load(*args, **kwargs):
+    return pd.DataFrame()
+
+app.load = empty_load"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    warnings: list[str] = [str(item.value) for item in app_test.warning]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("No ")
+    assert "origin." in warnings[0]
+
+
+def test_app_sanitizes_prediction_load_failure() -> None:
+    """A prediction load failure renders sanitized guidance with a reference."""
+    extra: str = """def failing_load(*args, **kwargs):
+    raise RuntimeError("SECRET-PREDICTION-HOST")
+
+app.load = failing_load"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    rendered: str = " ".join(str(item.value) for item in app_test.error)
+    assert "Reference:" in rendered
+    assert "SECRET-PREDICTION-HOST" not in rendered
+
+
+def test_app_sanitizes_actuals_failure_without_breaking_the_view() -> None:
+    """An actuals failure leaves the forecast visible with sanitized guidance."""
+    extra: str = """def failing_actuals(*args, **kwargs):
+    raise RuntimeError("SECRET-ACTUALS-HOST")
+
+app.load_actuals = failing_actuals"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    assert "Reference:" in captions
+    assert "SECRET-ACTUALS-HOST" not in captions
+    assert len(app_test.dataframe) == 1
+
+
+def test_app_shows_no_overlap_guidance_when_actuals_are_empty() -> None:
+    """Empty actuals show the dynamic no-overlap caption without an error."""
+    extra: str = """app.load_actuals = lambda *args, **kwargs: pd.DataFrame(
+    columns=["origin", "series", "level", "h", "y"]
+)"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    assert "No overlapping actuals for origin 2026-09-01 06:00 UTC yet." in captions
+
+
+def test_app_sanitizes_monitoring_unavailable_state() -> None:
+    """A monitoring failure renders the unavailable state and a reference."""
+    extra: str = """def failing_monitoring():
+    raise RuntimeError("SECRET-MONITORING-HOST")
+
+app.load_monitoring = failing_monitoring"""
+    app_test: AppTest = _run_app(extra=extra, params={"view": "Monitoring"})
+    assert not app_test.exception
+    assert not app_test.error
+    infos: str = " ".join(str(item.value) for item in app_test.info)
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    assert "`gold_monitoring` is unavailable or empty on this connection." in infos
+    assert "Reference:" in captions
+    assert "SECRET-MONITORING-HOST" not in captions

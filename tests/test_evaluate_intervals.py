@@ -3,14 +3,51 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import evaluate_intervals
 import pandas as pd
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from fabric_forecast.intervals import add_calendar_columns
+
+
+def _capture_sql(engine: Engine) -> list[str]:
+    """Capture raw SQL statements executed against an engine.
+
+    Args:
+        engine: Engine to observe.
+
+    Returns:
+        A list that is appended with each executed statement.
+    """
+    statements: list[str] = []
+
+    def _listener(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        """Record one executed statement.
+
+        Args:
+            conn: DBAPI connection wrapper.
+            cursor: DBAPI cursor.
+            statement: Executed SQL text.
+            parameters: Bind parameters.
+            context: SQLAlchemy execution context.
+            executemany: Whether the call used executemany.
+        """
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _listener)
+    return statements
+
 
 PREDICTIONS_DDL: str = """
 CREATE TABLE gold_predictions (
@@ -119,3 +156,32 @@ def test_missing_bounds_raise_a_clear_error() -> None:
         evaluate_intervals.build_evaluation_frame(
             predictions, pd.DataFrame(columns=["service", "pickup_hour", "trips"])
         )
+
+
+def test_load_evaluation_frame_pushes_origin_filter_and_validates_schema(
+    tmp_path: Path,
+) -> None:
+    """The origin filter is a SQL predicate and an unsafe schema is rejected."""
+    engine: Engine = _engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    frame: pd.DataFrame = evaluate_intervals.load_evaluation_frame(
+        engine, schema="main", origin=ORIGIN
+    )
+    assert not frame.empty
+    assert "p.origin = ?" in statements[0]
+    with pytest.raises(ValueError):
+        evaluate_intervals.load_evaluation_frame(
+            engine, schema="main; DROP TABLE gold_predictions", origin=ORIGIN
+        )
+
+
+def test_main_rejects_invalid_schema_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An invalid schema fails before any SQL endpoint connection is attempted."""
+    monkeypatch.setenv("FABRIC_SQL_SCHEMA", "bad schema")
+    exit_code: int = evaluate_intervals.main([])
+    captured: Any = capsys.readouterr()
+    assert exit_code == 1
+    assert "invalid schema identifier" in captured.err
