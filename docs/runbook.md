@@ -786,6 +786,10 @@ The refreshed dashboard is read-only and keeps the forecast chart as the focal p
   state, and surfaces wall-clock issuance age/staleness independently of the stored replay lag
   (clock source and replay/legacy labeling included). Missing tables or endpoints render a clear
   sanitized unavailable state with a server-log reference.
+- **Bounded queries**: `scripts/dashboard.py` pushes origin/series/level filters, the latest
+  watermark row, and the monitoring lookback and display caps into SQL (dialect-aware `TOP` for
+  SQL Server / `LIMIT` otherwise), so the SQL endpoint never transfers unbounded history for
+  Python-side slicing.
 - **Navigation and links**: `Forecast` (default), `Accuracy` and `Monitoring`; state is shareable
   through query parameters `origin`, `level`, `series`, `view` and optional `origin2`, with safe
   fallbacks for invalid values.

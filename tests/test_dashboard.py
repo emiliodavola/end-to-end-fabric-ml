@@ -2,13 +2,50 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import dashboard
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
+
+
+def _capture_sql(engine: Engine) -> list[str]:
+    """Capture raw SQL statements executed against an engine.
+
+    Args:
+        engine: Engine to observe.
+
+    Returns:
+        A list that is appended with each executed statement.
+    """
+    statements: list[str] = []
+
+    def _listener(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        """Record one executed statement.
+
+        Args:
+            conn: DBAPI connection wrapper.
+            cursor: DBAPI cursor.
+            statement: Executed SQL text.
+            parameters: Bind parameters.
+            context: SQLAlchemy execution context.
+            executemany: Whether the call used executemany.
+        """
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _listener)
+    return statements
+
 
 DDL: str = """
 CREATE TABLE gold_predictions (
@@ -167,3 +204,45 @@ def test_load_predictions_on_an_empty_table(tmp_path: Path) -> None:
     frame = dashboard.load_predictions(engine, schema="")
     assert frame.empty
     assert list(frame.columns) == list(dashboard.DASHBOARD_COLUMNS)
+
+
+def test_recent_origins_limit_is_pushed_into_sql(tmp_path: Path) -> None:
+    """Origin selection caps rows in SQL instead of slicing in Python."""
+    engine: Engine = _engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    origins: list[object] = dashboard.recent_origins(engine, limit=1, schema="")
+    assert origins == [ORIGIN_B]
+    assert "LIMIT" in statements[-1].upper()
+
+
+def test_load_predictions_pushes_series_and_level_filters_into_sql(tmp_path: Path) -> None:
+    """Series and level predicates are applied by SQL, not after collection."""
+    engine: Engine = _engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    frame = dashboard.load_predictions(
+        engine, origin=ORIGIN_A, series="yellow", level="hour", schema=""
+    )
+    sql: str = statements[-1]
+    assert re.search(r"\bseries\s*=", sql, re.IGNORECASE)
+    assert re.search(r"\blevel\s*=", sql, re.IGNORECASE)
+    assert len(frame) == 1
+    assert float(frame["y_hat"].iloc[0]) == 10.0
+
+
+def test_row_limit_helper_uses_the_engine_dialect() -> None:
+    """SQL Server gets TOP and other dialects get LIMIT."""
+    plain: str = "SELECT * FROM t ORDER BY x DESC"
+    assert dashboard._with_row_limit(plain, 5, dialect_name="mssql") == (
+        "SELECT TOP (5) * FROM t ORDER BY x DESC"
+    )
+    assert dashboard._with_row_limit(plain, 5, dialect_name="sqlite") == (
+        "SELECT * FROM t ORDER BY x DESC LIMIT 5"
+    )
+    distinct: str = (
+        "SELECT DISTINCT origin FROM t WHERE variant = 'reconciled' ORDER BY origin DESC"
+    )
+    assert dashboard._with_row_limit(distinct, 12, dialect_name="mssql") == (
+        "SELECT DISTINCT TOP (12) origin FROM t WHERE variant = 'reconciled' ORDER BY origin DESC"
+    )
+    with pytest.raises(ValueError):
+        dashboard._with_row_limit(plain, 0, dialect_name="sqlite")
