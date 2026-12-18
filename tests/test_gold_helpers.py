@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import gold_helpers
 import pytest
@@ -31,6 +32,8 @@ def test_month_range_rejects_reversed_range() -> None:
 
 def test_month_bounds_cover_the_first_and_last_hour() -> None:
     """The grid starts at the first and ends at the last hour of the range."""
+    first: Any
+    last: Any
     first, last = gold_helpers.month_bounds("2026-02", "2026-07")
     assert first == datetime(2026, 2, 1, 0)
     assert last == datetime(2026, 7, 31, 23)
@@ -64,8 +67,8 @@ def test_dst_fold_and_skip_detection() -> None:
 
 def test_dst_hours_sets() -> None:
     """The fold and skip sets cover each year in the range."""
-    folds = gold_helpers.dst_hours(2025, 2026, fold=True)
-    skips = gold_helpers.dst_hours(2025, 2026, fold=False)
+    folds: Any = gold_helpers.dst_hours(2025, 2026, fold=True)
+    skips: Any = gold_helpers.dst_hours(2025, 2026, fold=False)
     assert datetime(2025, 11, 2, 1) in folds
     assert datetime(2026, 11, 1, 1) in folds
     assert datetime(2025, 3, 9, 2) in skips
@@ -74,8 +77,10 @@ def test_dst_hours_sets() -> None:
 
 def test_origin_bounds_full_critical_path() -> None:
     """Origins leave a full 168-hour history and a full target window."""
-    grid_start = datetime(2019, 2, 1, 0)
-    grid_end = datetime(2026, 7, 31, 23)
+    grid_start: datetime = datetime(2019, 2, 1, 0)
+    grid_end: datetime = datetime(2026, 7, 31, 23)
+    first: Any
+    last: Any
     first, last = gold_helpers.origin_bounds(grid_start, grid_end)
     assert first == datetime(2019, 2, 9, 0)
     assert last == datetime(2026, 7, 25, 0)
@@ -89,7 +94,7 @@ def test_origin_bounds_rejects_short_grid() -> None:
 
 def test_validate_gold_config_defaults() -> None:
     """An empty config resolves to all four services and the documented defaults."""
-    normalized = gold_helpers.validate_gold_config({})
+    normalized: Any = gold_helpers.validate_gold_config({})
     assert normalized["services"] == list(gold_helpers.VALID_SERVICES)
     assert normalized["start_month"] == "2019-02"
     assert normalized["end_month"] == "2026-07"
@@ -99,7 +104,7 @@ def test_validate_gold_config_defaults() -> None:
 
 def test_validate_gold_config_subset() -> None:
     """A subset config keeps its services and range."""
-    normalized = gold_helpers.validate_gold_config(
+    normalized: Any = gold_helpers.validate_gold_config(
         {"services": ["yellow", "fhvhv"], "start_month": "2026-07", "end_month": "2026-07"}
     )
     assert normalized["services"] == ["yellow", "fhvhv"]
@@ -119,8 +124,8 @@ def test_validate_gold_config_rejects_bad_range() -> None:
 
 def test_committed_gold_config_is_valid() -> None:
     """The committed conf/gold.json parses and validates."""
-    config = json.loads(GOLD_CONFIG.read_text(encoding="utf-8"))
-    normalized = gold_helpers.validate_gold_config(config)
+    config: Any = json.loads(GOLD_CONFIG.read_text(encoding="utf-8"))
+    normalized: Any = gold_helpers.validate_gold_config(config)
     assert normalized["services"] == list(gold_helpers.VALID_SERVICES)
     assert normalized["horizon_hours"] == 168
 

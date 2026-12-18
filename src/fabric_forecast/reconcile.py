@@ -161,8 +161,10 @@ def reconcile_cross_sectional(
             time_col=time_col,
             value_cols=("y", point_col),
         )
+    matrix: pd.DataFrame
+    tags: dict[str, np.ndarray]
     matrix, tags = summing_matrix()
-    hierarchy = HierarchicalReconciliation(reconcilers=[build_reconciler(method)])
+    hierarchy: Any = HierarchicalReconciliation(reconcilers=[build_reconciler(method)])
     if with_intervals:
         reconciled: pd.DataFrame = hierarchy.reconcile(
             Y_hat_df=forecast_cs,
@@ -317,7 +319,11 @@ def bootstrap_interval_paths(
                 high = np.maximum(high, point_values)
                 bounds[level] = (low, high)
             if 85 in bounds and 90 in bounds:
+                low85: Any
+                high85: Any
                 low85, high85 = bounds[85]
+                low90: Any
+                high90: Any
                 low90, high90 = bounds[90]
                 bounds[90] = (np.minimum(low90, low85), np.maximum(high90, high85))
             for block in range(blocks):
@@ -329,6 +335,8 @@ def bootstrap_interval_paths(
                     "backoff": bool(backoff),
                 }
                 for level in levels:
+                    low_arr: Any
+                    high_arr: Any
                     low_arr, high_arr = bounds[level]
                     row[f"lo_{level}"] = float(low_arr[block])
                     row[f"hi_{level}"] = float(high_arr[block])
@@ -394,6 +402,9 @@ def reconcile_cross_temporal(
     bootstrap: bool = interval_method == "origin_bootstrap_v1"
     if bootstrap and interval_residuals is None:
         raise ValueError("origin_bootstrap_v1 needs interval_residuals")
+    reconciled: pd.DataFrame
+    sampler: Any | None
+    series_order: list[str]
     reconciled, sampler, series_order = reconcile_cross_sectional(
         forecasts,
         calibration,
@@ -436,7 +447,7 @@ def reconcile_cross_temporal(
         )
     frames: list[pd.DataFrame] = [hourly]
     for level_name, block_hours in (("day", DAY_HOURS), ("week", WEEK_HOURS)):
-        quantiles = (
+        quantiles: Any = (
             _calibration_quantiles(residuals, block_hours, active_levels)
             if residuals is not None
             else None
@@ -833,7 +844,11 @@ def _temporal_level(
                 np.maximum(high, point_blocks),
             )
     if 85 in intervals and 90 in intervals:
+        low85: Any
+        high85: Any
         low85, high85 = intervals[85]
+        low90: Any
+        high90: Any
         low90, high90 = intervals[90]
         intervals[90] = (np.minimum(low90, low85), np.maximum(high90, high85))
     rows: list[dict[str, Any]] = []
@@ -847,6 +862,8 @@ def _temporal_level(
                 "base_y_hat": float(base_blocks[series_index, block]),
             }
             for level in levels:
+                low_arr: Any
+                high_arr: Any
                 low_arr, high_arr = intervals[level]
                 row[f"lo_{level}"] = float(low_arr[series_index, block])
                 row[f"hi_{level}"] = float(high_arr[series_index, block])

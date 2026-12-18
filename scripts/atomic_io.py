@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -24,6 +25,8 @@ def atomic_write_text(path: Path, text: str) -> None:
             destination is left untouched and the temporary file is removed.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor: Any
+    temporary_name: Any
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",

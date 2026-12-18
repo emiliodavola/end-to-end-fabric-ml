@@ -259,7 +259,7 @@ def parse_forecast_config(raw: Mapping[str, Any]) -> ForecastConfig:
 
     calibration_raw: Any = raw.get("interval_calibration")
     if calibration_raw is None:
-        interval_calibration = IntervalCalibration(
+        interval_calibration: IntervalCalibration = IntervalCalibration(
             method="legacy",
             origins=104,
             refit_weeks=13,

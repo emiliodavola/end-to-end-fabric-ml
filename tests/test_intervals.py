@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 import pytest
 
@@ -30,15 +32,15 @@ def test_pinball_loss_rejects_invalid_quantiles() -> None:
 
 def test_coverage_counts_the_bounds() -> None:
     """Values on either bound count as covered."""
-    actual = pd.Series([1.0, 2.0, 3.0, 4.0])
-    low = pd.Series([1.0, 1.0, 1.0, 1.0])
-    high = pd.Series([3.0, 3.0, 3.0, 3.0])
+    actual: pd.Series = pd.Series([1.0, 2.0, 3.0, 4.0])
+    low: pd.Series = pd.Series([1.0, 1.0, 1.0, 1.0])
+    high: pd.Series = pd.Series([3.0, 3.0, 3.0, 3.0])
     assert coverage(actual, low, high) == pytest.approx(0.75)
 
 
 def test_interval_metrics_and_groups() -> None:
     """The metrics aggregate coverage, width and pinball by group."""
-    frame = pd.DataFrame(
+    frame: pd.DataFrame = pd.DataFrame(
         {
             "level": ["hour", "hour", "day"],
             "series": ["yellow", "yellow", "yellow"],
@@ -50,12 +52,12 @@ def test_interval_metrics_and_groups() -> None:
             "hi_90": [13.0, 22.0, 130.0],
         }
     )
-    overall = interval_metrics(frame)
+    overall: Any = interval_metrics(frame)
     assert overall["n"] == 3.0
     assert overall["coverage_85"] == 1.0
     assert overall["coverage_90"] == 1.0
     assert overall["width_85"] == pytest.approx((3.0 + 3.0 + 30.0) / 3.0)
-    by = metrics_by(frame, ("level", "series"))
+    by: Any = metrics_by(frame, ("level", "series"))
     assert len(by) == 2
     assert set(by["level"]) == {"hour", "day"}
     assert by.loc[by["level"] == "day", "coverage_90"].iloc[0] == 1.0
@@ -63,12 +65,12 @@ def test_interval_metrics_and_groups() -> None:
 
 def test_add_calendar_columns_derives_hour_and_weekday() -> None:
     """The calendar columns follow the local target timestamp."""
-    frame = pd.DataFrame(
+    frame: pd.DataFrame = pd.DataFrame(
         {"target_start_local": pd.to_datetime(["2026-08-01 04:00", "2026-08-02 20:00"])}
     )
-    result = add_calendar_columns(frame)
+    result: Any = add_calendar_columns(frame)
     assert result["hour_of_day"].tolist() == [4, 20]
-    local = pd.to_datetime(frame["target_start_local"])
+    local: Any = pd.to_datetime(frame["target_start_local"])
     assert result["weekday_iso"].tolist() == (local.dt.dayofweek + 1).tolist()
     with pytest.raises(ValueError):
         add_calendar_columns(pd.DataFrame({"other": [1]}))
@@ -76,7 +78,7 @@ def test_add_calendar_columns_derives_hour_and_weekday() -> None:
 
 def test_metrics_by_groups_by_hour_and_weekday() -> None:
     """The metrics can be grouped by calendar columns."""
-    frame = pd.DataFrame(
+    frame: pd.DataFrame = pd.DataFrame(
         {
             "level": ["hour", "hour", "hour"],
             "series": ["yellow", "yellow", "yellow"],

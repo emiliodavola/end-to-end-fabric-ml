@@ -12,7 +12,11 @@ ANALYTICS: Path = ROOT / "fabric" / "analytics"
 
 
 def load_config() -> dict[str, Any]:
-    """Load the analytics profile TOML."""
+    """Load the analytics profile TOML.
+
+    Returns:
+        Result of ``load_config``.
+    """
     with CONFIG.open("rb") as handle:
         return tomllib.load(handle)
 

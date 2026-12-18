@@ -31,24 +31,42 @@ class FakeAutoForecast:
     fit_kwargs: dict[str, Any]
 
     def __init__(self, **kwargs: Any) -> None:
-        """Store the constructor arguments."""
+        """Store the constructor arguments.
+
+        Args:
+            **kwargs: Value passed as ``kwargs``.
+        """
         self.init_kwargs = kwargs
         self.fit_kwargs = {}
 
     def fit(self, **kwargs: Any) -> FakeAutoForecast:
-        """Store the fit arguments and return self."""
+        """Store the fit arguments and return self.
+
+        Args:
+            **kwargs: Value passed as ``kwargs``.
+
+        Returns:
+            Result of ``fit``.
+        """
         self.fit_kwargs = kwargs
         return self
 
 
 def factory(**kwargs: Any) -> FakeAutoForecast:
-    """Build a fake ``AutoMLForecast``."""
+    """Build a fake ``AutoMLForecast``.
+
+    Args:
+        **kwargs: Value passed as ``kwargs``.
+
+    Returns:
+        Result of ``factory``.
+    """
     return FakeAutoForecast(**kwargs)
 
 
 def test_build_uses_the_configured_frequency_and_seasonality() -> None:
     """The constructor receives freq='h' and season_length=24."""
-    auto = build_automlforecast(CONFIG, models={"fake": object()}, factory=factory)
+    auto: Any = build_automlforecast(CONFIG, models={"fake": object()}, factory=factory)
     assert isinstance(auto, FakeAutoForecast)
     assert auto.init_kwargs["freq"] == "h"
     assert auto.init_kwargs["season_length"] == 24
@@ -57,8 +75,10 @@ def test_build_uses_the_configured_frequency_and_seasonality() -> None:
 
 def test_selection_fit_uses_raw_steps_and_the_budget() -> None:
     """Selection fits the configured raw horizon with the smoke budget."""
-    frame = pd.DataFrame({"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]})
-    auto = fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    auto: Any = fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
     assert auto.fit_kwargs["h"] == CONFIG.raw_steps
     assert auto.fit_kwargs["n_windows"] == BUDGET.n_windows
     assert auto.fit_kwargs["num_samples"] == BUDGET.num_samples
@@ -70,13 +90,25 @@ class FakeMLForecast:
     """Capture the reconstructed MLForecast without tuning."""
 
     def __init__(self, **kwargs: Any) -> None:
-        """Store constructor arguments."""
+        """Store constructor arguments.
+
+        Args:
+            **kwargs: Value passed as ``kwargs``.
+        """
         self.init_kwargs: dict[str, Any] = kwargs
         self.fit_kwargs: dict[str, Any] = {}
         self.fit_rows: pd.DataFrame | None = None
 
     def fit(self, frame: pd.DataFrame, **kwargs: Any) -> FakeMLForecast:
-        """Store fit arguments and return self."""
+        """Store fit arguments and return self.
+
+        Args:
+            frame: Input frame.
+            **kwargs: Value passed as ``kwargs``.
+
+        Returns:
+            Result of ``fit``.
+        """
         self.fit_rows = frame
         self.fit_kwargs = kwargs
         return self
@@ -86,10 +118,20 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
     """Final refit uses the selected configuration and never invokes tuning again."""
     from sklearn.linear_model import LinearRegression
 
-    frame = pd.DataFrame({"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]})
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
     tuning_calls: list[int] = []
 
     def counting_factory(**kwargs: Any) -> FakeAutoForecast:
+        """Test helper ``counting_factory``.
+
+        Args:
+            **kwargs: Value passed as ``kwargs``.
+
+        Returns:
+            Result of ``counting_factory``.
+        """
         tuning_calls.append(1)
         return FakeAutoForecast(**kwargs)
 
@@ -98,7 +140,15 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
     created: list[FakeMLForecast] = []
 
     def mlf_factory(**kwargs: Any) -> FakeMLForecast:
-        instance = FakeMLForecast(**kwargs)
+        """Test helper ``mlf_factory``.
+
+        Args:
+            **kwargs: Value passed as ``kwargs``.
+
+        Returns:
+            Result of ``mlf_factory``.
+        """
+        instance: FakeMLForecast = FakeMLForecast(**kwargs)
         created.append(instance)
         return instance
 
@@ -107,7 +157,7 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
         "mlf_init_params": {"lags": [1, 24]},
         "mlf_fit_params": {"n_windows": 99, "h": 99, "num_samples": 99, "optimize_kwargs": {}},
     }
-    final = fit_final(
+    final: Any = fit_final(
         frame,
         CONFIG,
         BUDGET,
@@ -119,7 +169,7 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
     assert len(tuning_calls) == 1
     assert len(created) == 1
     assert final is created[0]
-    estimator = final.init_kwargs["models"]["fake"]
+    estimator: Any = final.init_kwargs["models"]["fake"]
     assert estimator.fit_intercept is False
     assert final.init_kwargs["lags"] == [1, 24]
     assert final.init_kwargs["freq"] == CONFIG.freq
@@ -131,7 +181,7 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
 
 def test_reconcile_validation_predictions_returns_one_y_hat_column() -> None:
     """Point-only reconciliation does not duplicate the y_hat column."""
-    times = pd.date_range("2026-06-01", periods=6, freq="h", tz="UTC")
+    times: pd.DatetimeIndex = pd.date_range("2026-06-01", periods=6, freq="h", tz="UTC")
     rows: list[dict[str, object]] = [
         {"unique_id": service, "ds": timestamp, "y_hat": float(index + step)}
         for index, service in enumerate(("yellow", "green", "fhv", "fhvhv"))
@@ -146,7 +196,7 @@ def test_reconcile_validation_predictions_returns_one_y_hat_column() -> None:
 
 def test_selected_configuration_extracts_the_best_trial() -> None:
     """The tuned lag configuration is read from the Optuna study."""
-    auto = SimpleNamespace(
+    auto: SimpleNamespace = SimpleNamespace(
         results_={
             "lgb": SimpleNamespace(
                 best_trial=SimpleNamespace(
@@ -155,16 +205,16 @@ def test_selected_configuration_extracts_the_best_trial() -> None:
             )
         }
     )
-    selected = selected_configuration(auto)
+    selected: Any = selected_configuration(auto)
     assert selected["lgb"]["mlf_init_params"]["lags"] == [24, 168]
 
 
 def test_scheme_window_filters_by_month() -> None:
     """The train window is inclusive on both month boundaries."""
-    frame = pd.DataFrame(
+    frame: pd.DataFrame = pd.DataFrame(
         {"ds": pd.to_datetime(["2026-01-15", "2026-02-15", "2026-03-15"], utc=True)}
     )
-    scheme = SplitScheme(
+    scheme: Any = SplitScheme(
         name="test",
         train_start="2026-01",
         train_end="2026-02",
@@ -173,5 +223,5 @@ def test_scheme_window_filters_by_month() -> None:
         test_start="2026-04",
         test_end="2026-04",
     )
-    filtered = scheme_window(scheme, frame)
+    filtered: Any = scheme_window(scheme, frame)
     assert len(filtered) == 2

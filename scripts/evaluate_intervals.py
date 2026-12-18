@@ -34,8 +34,8 @@ from sqlalchemy.engine import Engine
 
 from fabric_forecast.intervals import add_calendar_columns, interval_metrics, metrics_by
 
-SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-PREDICTIONS_QUERY_TEMPLATE = """
+SCHEMA_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PREDICTIONS_QUERY_TEMPLATE: str = """
     SELECT p.origin, p.series, p.level, p.h,
            p.y_hat, p.lo_85, p.hi_85, p.lo_90, p.hi_90,
            p.target_start_utc, p.target_end_utc,
@@ -45,7 +45,7 @@ PREDICTIONS_QUERY_TEMPLATE = """
     {origin_filter}
     ORDER BY p.origin, p.level, p.series, p.h
 """
-ACTUALS_QUERY_TEMPLATE = """
+ACTUALS_QUERY_TEMPLATE: str = """
     SELECT a.service, a.pickup_hour, a.trips
     FROM {table} AS a
     WHERE a.pickup_hour >= :start_local AND a.pickup_hour < :end_local
@@ -164,9 +164,9 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
             continue
         index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
         prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left = index.searchsorted(group["start_local"], side="left")
-        right = index.searchsorted(group["end_local"], side="left")
-        sums = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
+        left: Any = index.searchsorted(group["start_local"], side="left")
+        right: Any = index.searchsorted(group["end_local"], side="left")
+        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
         matched: pd.Series = pd.Series(right > left, index=group.index)
         selected: pd.DataFrame = group.loc[
             matched,

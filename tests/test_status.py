@@ -18,7 +18,17 @@ def _proc(
     stdout: str | None = None,
     stderr: str = "",
 ) -> subprocess.CompletedProcess[str]:
-    """Build a completed process with a JSON payload."""
+    """Build a completed process with a JSON payload.
+
+    Args:
+        payload: Payload value.
+        code: Process exit code.
+        stdout: Standard output text.
+        stderr: Standard error text.
+
+    Returns:
+        Result of ``_proc``.
+    """
     text: str = stdout if stdout is not None else json.dumps(payload or {})
     return subprocess.CompletedProcess(args=["fab"], returncode=code, stdout=text, stderr=stderr)
 
@@ -32,9 +42,29 @@ def _runner(
     summary: dict[str, object] | None = None,
     cp_code: int = 0,
 ) -> status.fabric_cli.Runner:
-    """Build a fake runner that answers every command the status uses."""
+    """Build a fake runner that answers every command the status uses.
+
+    Args:
+        seen: Recorded commands.
+        exists_message: Value passed as ``exists_message``.
+        items: Value passed as ``items``.
+        runs: Value passed as ``runs``.
+        summary: Value passed as ``summary``.
+        cp_code: Value passed as ``cp_code``.
+
+    Returns:
+        Result of ``_runner``.
+    """
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run the fake command runner.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``run``.
+        """
         seen.append(cmd)
         if cmd[1] == "exists":
             return _proc({"result": {"message": exists_message}})
@@ -54,7 +84,7 @@ def _runner(
 def test_collect_reports_an_absent_workspace() -> None:
     """An absent workspace is reported without listing or copying."""
     seen: list[list[str]] = []
-    report = status.collect("analytics", runner=_runner(seen, exists_message="false"))
+    report: Any = status.collect("analytics", runner=_runner(seen, exists_message="false"))
     assert report["exists"] is False
     assert report["items"] == []
     assert report["serving"] is None
@@ -70,7 +100,7 @@ def test_collect_reports_items_schedule_and_serving() -> None:
         "lag_minutes": 0,
         "lag_alert": False,
     }
-    report = status.collect(
+    report: Any = status.collect(
         "analytics",
         runner=_runner(seen, summary=summary),
     )
@@ -92,6 +122,14 @@ def test_download_summary_returns_none_when_the_summary_is_absent() -> None:
     """A genuinely missing summary file is reported as unknown."""
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run the fake command runner.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``run``.
+        """
         if cmd[1] == "exists":
             return _proc({"result": {"message": "false"}})
         raise AssertionError(f"unexpected command: {cmd}")
@@ -109,6 +147,14 @@ def test_download_summary_raises_for_invalid_json() -> None:
     """Malformed JSON is a query failure, not an absent summary."""
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run the fake command runner.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``run``.
+        """
         if cmd[1] == "exists":
             return _proc({"result": {"message": "true"}})
         Path(cmd[3]).write_text("not json", encoding="utf-8")
@@ -130,16 +176,30 @@ def test_job_runs_raises_on_query_failure() -> None:
 def test_main_returns_nonzero_on_query_failure(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Status exits nonzero and writes the error when a Fabric query fails."""
+    """Status exits nonzero and writes the error when a Fabric query fails.
+
+    Args:
+        capsys: Pytest standard stream capture fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
 
     def failing_collect(
         profile: str, *, runner: status.fabric_cli.Runner | None = None
     ) -> dict[str, Any]:
+        """Raise the configured failure.
+
+        Args:
+            profile: Value passed as ``profile``.
+            runner: Command runner callable.
+
+        Returns:
+            Result of ``failing_collect``.
+        """
         raise status.fabric_cli.FabricError("auth failed")
 
     monkeypatch.setattr(status, "collect", failing_collect)
     assert status.main(["--profile", "analytics", "--json"]) == 1
-    captured = capsys.readouterr()
+    captured: Any = capsys.readouterr()
     assert "auth failed" in captured.err
 
 
@@ -167,7 +227,12 @@ def test_render_includes_the_serving_lag() -> None:
 def test_main_json_prints_the_report(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``--json`` prints the raw report."""
+    """``--json`` prints the raw report.
+
+    Args:
+        capsys: Pytest standard stream capture fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     report: dict[str, Any] = {
         "profile": "dataplatform",
         "workspace": "ws_dataplatform_dev",
@@ -180,9 +245,18 @@ def test_main_json_prints_the_report(
     def fake_collect(
         profile: str, *, runner: status.fabric_cli.Runner | None = None
     ) -> dict[str, Any]:
+        """Return a fake value for the test.
+
+        Args:
+            profile: Value passed as ``profile``.
+            runner: Command runner callable.
+
+        Returns:
+            Result of ``fake_collect``.
+        """
         return report
 
     monkeypatch.setattr(status, "collect", fake_collect)
     assert status.main(["--profile", "dataplatform", "--json"]) == 0
-    captured = capsys.readouterr()
+    captured: Any = capsys.readouterr()
     assert '"workspace": "ws_dataplatform_dev"' in captured.out

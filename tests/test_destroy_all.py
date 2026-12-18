@@ -46,27 +46,56 @@ class FakeRenderClient(destroy_all.RenderClient):
         self.calls: list[str] = self.events
 
     def list_services(self) -> list[dict[str, Any]]:
-        """Return fake services."""
+        """Return fake services.
+
+        Returns:
+            Result of ``list_services``.
+        """
         self.events.append("render:list_services")
         return self.services
 
     def list_blueprints(self) -> list[dict[str, Any]]:
-        """Return fake Blueprints."""
+        """Return fake Blueprints.
+
+        Returns:
+            Result of ``list_blueprints``.
+        """
         self.events.append("render:list_blueprints")
         return self.blueprints
 
     def get_blueprint(self, blueprint_id: str) -> dict[str, Any]:
-        """Return fake Blueprint details."""
+        """Return fake Blueprint details.
+
+        Args:
+            blueprint_id: Value passed as ``blueprint_id``.
+
+        Returns:
+            Result of ``get_blueprint``.
+        """
         self.events.append(f"render:get_blueprint:{blueprint_id}")
         return self.details[blueprint_id]
 
     def disconnect_blueprint(self, blueprint_id: str) -> bool:
-        """Record a Blueprint disconnect."""
+        """Record a Blueprint disconnect.
+
+        Args:
+            blueprint_id: Value passed as ``blueprint_id``.
+
+        Returns:
+            Result of ``disconnect_blueprint``.
+        """
         self.events.append(f"render:disconnect:{blueprint_id}")
         return True
 
     def delete_service(self, service_id: str) -> bool:
-        """Record a service deletion, optionally failing."""
+        """Record a service deletion, optionally failing.
+
+        Args:
+            service_id: Value passed as ``service_id``.
+
+        Returns:
+            Result of ``delete_service``.
+        """
         self.events.append(f"render:delete:{service_id}")
         if self.fail_delete:
             raise destroy_all.RenderApiError("Render delete failed: HTTP 403", status=403)
@@ -74,16 +103,38 @@ class FakeRenderClient(destroy_all.RenderClient):
 
 
 def _proc(payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
-    """Build a successful fake ``fab`` process."""
+    """Build a successful fake ``fab`` process.
+
+    Args:
+        payload: Payload value.
+
+    Returns:
+        Result of ``_proc``.
+    """
     return subprocess.CompletedProcess(
         args=["fab"], returncode=0, stdout=json.dumps(payload), stderr=""
     )
 
 
 def _runner(events: list[str]) -> destroy.fabric_cli.Runner:
-    """Build a fake Fabric runner that records commands and reports presence."""
+    """Build a fake Fabric runner that records commands and reports presence.
+
+    Args:
+        events: Value passed as ``events``.
+
+    Returns:
+        Result of ``_runner``.
+    """
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run the fake command runner.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``run``.
+        """
         events.append(f"fabric:{' '.join(cmd[1:])}")
         if len(cmd) > 1 and cmd[1] == "exists":
             return _proc({"result": {"message": "true"}})
@@ -98,7 +149,16 @@ def _fake_client(
     include_resources: bool = False,
     fail_delete: bool = False,
 ) -> FakeRenderClient:
-    """Build a fake client with one service and matching Blueprint."""
+    """Build a fake client with one service and matching Blueprint.
+
+    Args:
+        events: Value passed as ``events``.
+        include_resources: Value passed as ``include_resources``.
+        fail_delete: Value passed as ``fail_delete``.
+
+    Returns:
+        Result of ``_fake_client``.
+    """
     blueprint: dict[str, Any] = {"id": BLUEPRINT_ID, "name": "fabric-forecast-dashboard"}
     details: dict[str, dict[str, Any]] = {
         BLUEPRINT_ID: {
@@ -121,7 +181,12 @@ def _fake_client(
 def test_build_plan_discovers_render_and_orders_fabric(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The plan includes Render and validates Fabric workspaces in safe order."""
+    """The plan includes Render and validates Fabric workspaces in safe order.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     client: FakeRenderClient = _fake_client()
     plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(target="all", render_client=client)
@@ -143,7 +208,12 @@ def test_build_plan_discovers_render_and_orders_fabric(
 def test_discover_render_plan_fetches_blueprint_detail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Blueprint resource membership is resolved via detail when missing."""
+    """Blueprint resource membership is resolved via detail when missing.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     client: FakeRenderClient = _fake_client(include_resources=False)
     plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(
@@ -158,7 +228,12 @@ def test_discover_render_plan_fetches_blueprint_detail(
 def test_build_plan_render_absent_is_empty_noop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No Render service or Blueprint produces an empty no-op plan."""
+    """No Render service or Blueprint produces an empty no-op plan.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     client: FakeRenderClient = FakeRenderClient()
     plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(
@@ -169,7 +244,11 @@ def test_build_plan_render_absent_is_empty_noop(
 
 
 def test_build_plan_rejects_duplicate_render_services(tmp_path: Path) -> None:
-    """Ambiguous Render service names are refused."""
+    """Ambiguous Render service names are refused.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     client: FakeRenderClient = FakeRenderClient(
         services=[
             {"id": "srv-a", "name": "fabric-forecast-dashboard"},
@@ -189,7 +268,12 @@ def test_items_rejects_malformed_render_payload() -> None:
 def test_execute_order_and_idempotent_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Execution order is Render Blueprint, service, analytics, dataplatform."""
+    """Execution order is Render Blueprint, service, analytics, dataplatform.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     events: list[str] = []
     client: FakeRenderClient = _fake_client(events=events)
@@ -226,23 +310,48 @@ class _FakeResponse:
     """Minimal urlopen context manager for retry tests."""
 
     def __init__(self, payload: dict[str, Any]) -> None:
+        """Initialize the test double.
+
+        Args:
+            payload: Payload value.
+        """
         self._raw: bytes = json.dumps(payload).encode("utf-8")
         self.status: int = 200
 
     def __enter__(self) -> _FakeResponse:
+        """Return the test double for context-manager use.
+
+        Returns:
+            Result of ``__enter__``.
+        """
         return self
 
     def __exit__(self, *args: object) -> None:
+        """Leave the context manager without suppressing exceptions.
+
+        Args:
+            *args: Arguments forwarded to the helper.
+        """
         return None
 
     def read(self) -> bytes:
+        """Return the stored file content.
+
+        Returns:
+            Result of ``read``.
+        """
         return self._raw
 
 
 def test_render_failure_stops_before_fabric(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Render API failure stops, records the error and preserves the partial report."""
+    """A Render API failure stops, records the error and preserves the partial report.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     events: list[str] = []
     client: FakeRenderClient = _fake_client(events=events, fail_delete=True)
@@ -260,11 +369,25 @@ def test_render_failure_stops_before_fabric(
 def test_fabric_failure_prints_partial_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A Fabric step failure stops later steps and still prints the partial report."""
+    """A Fabric step failure stops later steps and still prints the partial report.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     events: list[str] = []
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run the fake command runner.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``run``.
+        """
         events.append(f"fabric:{' '.join(cmd[1:])}")
         if cmd[1] == "exists":
             return _proc({"result": {"message": "true"}})
@@ -281,7 +404,11 @@ def test_fabric_failure_prints_partial_report(
 
 
 def test_render_listing_fails_closed_at_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A full page of 100 Render objects is refused instead of silently truncated."""
+    """A full page of 100 Render objects is refused instead of silently truncated.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     client: destroy_all.RenderClient = destroy_all.RenderClient("token")
     rows: list[dict[str, Any]] = [{"id": f"srv-{index}", "name": "x"} for index in range(100)]
     monkeypatch.setattr(client, "_request", lambda method, path: (200, rows))
@@ -292,7 +419,11 @@ def test_render_listing_fails_closed_at_page_limit(monkeypatch: pytest.MonkeyPat
 
 
 def test_render_get_retries_429_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Idempotent GETs retry transient HTTP 429 and timeout errors."""
+    """Idempotent GETs retry transient HTTP 429 and timeout errors.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     attempts: list[int] = []
     responses: list[object] = [
         destroy_all.urllib.error.HTTPError(
@@ -303,6 +434,15 @@ def test_render_get_retries_429_and_timeout(monkeypatch: pytest.MonkeyPatch) -> 
     ]
 
     def fake_urlopen(request: object, timeout: float = 0.0) -> object:
+        """Return a fake value for the test.
+
+        Args:
+            request: Pytest request fixture.
+            timeout: Value passed as ``timeout``.
+
+        Returns:
+            Result of ``fake_urlopen``.
+        """
         attempts.append(1)
         item: object = responses.pop(0)
         if isinstance(item, BaseException):
@@ -313,6 +453,8 @@ def test_render_get_retries_429_and_timeout(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(destroy_all.urllib.request, "urlopen", fake_urlopen)
     monkeypatch.setattr(destroy_all.time, "sleep", sleeps.append)
     client: destroy_all.RenderClient = destroy_all.RenderClient("token", retries=3, backoff=0.1)
+    status_code: Any
+    payload: Any
     status_code, payload = client._request("GET", "/services")
     assert status_code == 200 and payload == {"services": []}
     assert len(attempts) == 3 and len(sleeps) == 2
@@ -320,9 +462,22 @@ def test_render_get_retries_429_and_timeout(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_render_request_reports_exhausted_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Persistent timeouts become a clear RenderApiError after the bounded retries."""
+    """Persistent timeouts become a clear RenderApiError after the bounded retries.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
 
     def fake_urlopen(request: object, timeout: float = 0.0) -> object:
+        """Return a fake value for the test.
+
+        Args:
+            request: Pytest request fixture.
+            timeout: Value passed as ``timeout``.
+
+        Returns:
+            Result of ``fake_urlopen``.
+        """
         raise TimeoutError("timed out")
 
     monkeypatch.setattr(destroy_all.urllib.request, "urlopen", fake_urlopen)
@@ -335,7 +490,12 @@ def test_render_request_reports_exhausted_timeouts(monkeypatch: pytest.MonkeyPat
 def test_clean_params_removes_generated_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Generated parameter.yml files are removed after teardown."""
+    """Generated parameter.yml files are removed after teardown.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(destroy, "ROOT", tmp_path)
     param_files: list[Path] = []
     for profile in ("analytics", "dataplatform"):
@@ -352,7 +512,12 @@ def test_clean_params_removes_generated_files(
 def test_main_dry_run_and_yes_without_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Dry-run returns 2; render target requires RENDER_API_KEY; fabric alone does not."""
+    """Dry-run returns 2; render target requires RENDER_API_KEY; fabric alone does not.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
     monkeypatch.setenv("RENDER_API_KEY", "fake-token")
     monkeypatch.setattr(destroy_all, "RenderClient", lambda token: _fake_client())
     assert destroy_all.main(["--target", "render"]) == destroy_all.EXIT_PLAN
@@ -370,7 +535,12 @@ def test_main_dry_run_and_yes_without_key(
 def test_main_execute_render_with_yes(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """--yes executes the validated Render plan and prints the report."""
+    """--yes executes the validated Render plan and prints the report.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
     monkeypatch.setenv("RENDER_API_KEY", "fake-token")
     events: list[str] = []
     client: FakeRenderClient = _fake_client(events=events)

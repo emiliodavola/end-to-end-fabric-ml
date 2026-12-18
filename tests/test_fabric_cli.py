@@ -17,7 +17,17 @@ def _proc(
     stdout: str | None = None,
     stderr: str = "",
 ) -> subprocess.CompletedProcess[str]:
-    """Build a completed process with a JSON payload."""
+    """Build a completed process with a JSON payload.
+
+    Args:
+        payload: Payload value.
+        code: Process exit code.
+        stdout: Standard output text.
+        stderr: Standard error text.
+
+    Returns:
+        Result of ``_proc``.
+    """
     text: str = stdout if stdout is not None else json.dumps(payload or {})
     return subprocess.CompletedProcess(args=["fab"], returncode=code, stdout=text, stderr=stderr)
 
@@ -27,10 +37,18 @@ def test_run_fab_appends_json_and_parses_the_envelope() -> None:
     seen: list[list[str]] = []
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         seen.append(cmd)
         return _proc({"result": {"message": "true"}})
 
-    envelope = fabric_cli.run_fab(["exists", "ws.Workspace"], runner=runner)
+    envelope: Any = fabric_cli.run_fab(["exists", "ws.Workspace"], runner=runner)
     assert envelope["result"]["message"] == "true"
     assert seen == [["fab", "exists", "ws.Workspace", "--json"]]
 
@@ -51,6 +69,14 @@ def test_exists_reads_the_message() -> None:
     """``exists`` treats only literal true/false messages as answers."""
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         return _proc({"result": {"message": "false"}})
 
     assert fabric_cli.exists(
@@ -63,7 +89,24 @@ def test_exists_raises_on_malformed_output() -> None:
     """An empty or unexpected message fails closed instead of meaning absent."""
 
     def runner_for(payload: dict[str, Any]) -> fabric_cli.Runner:
+        """Test helper ``runner_for``.
+
+        Args:
+            payload: Payload value.
+
+        Returns:
+            Result of ``runner_for``.
+        """
+
         def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            """Test helper ``runner``.
+
+            Args:
+                cmd: Command arguments.
+
+            Returns:
+                Result of ``runner``.
+            """
             return _proc(payload)
 
         return runner
@@ -77,6 +120,14 @@ def test_ls_names_and_entries() -> None:
     """Listing returns object entries and names."""
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         return _proc({"result": {"data": [{"name": "a"}, {"name": "b"}]}})
 
     assert fabric_cli.ls_names("ws.Workspace", runner=runner) == {"a", "b"}
@@ -87,7 +138,24 @@ def test_ls_raises_on_malformed_entries() -> None:
     """Malformed listing payloads raise instead of silently returning empty data."""
 
     def runner_for(payload: dict[str, Any]) -> fabric_cli.Runner:
+        """Test helper ``runner_for``.
+
+        Args:
+            payload: Payload value.
+
+        Returns:
+            Result of ``runner_for``.
+        """
+
         def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            """Test helper ``runner``.
+
+            Args:
+                cmd: Command arguments.
+
+            Returns:
+                Result of ``runner``.
+            """
             return _proc(payload)
 
         return runner
@@ -110,6 +178,14 @@ def test_run_raw_does_not_append_json() -> None:
     seen: list[list[str]] = []
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         seen.append(cmd)
         return _proc(code=0)
 

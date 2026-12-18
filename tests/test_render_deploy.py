@@ -18,7 +18,11 @@ SHA_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _render_service() -> dict[str, Any]:
-    """Return the single Render web service declared by ``render.yaml``."""
+    """Return the single Render web service declared by ``render.yaml``.
+
+    Returns:
+        Result of ``_render_service``.
+    """
     document: dict[str, Any] = yaml.safe_load(RENDER_YAML.read_text(encoding="utf-8"))
     services: list[dict[str, Any]] = document["services"]
     assert len(services) == 1
@@ -26,7 +30,11 @@ def _render_service() -> dict[str, Any]:
 
 
 def _render_workflow() -> dict[str, Any]:
-    """Return the parsed Render deployment workflow with ``on`` normalized."""
+    """Return the parsed Render deployment workflow with ``on`` normalized.
+
+    Returns:
+        Result of ``_render_workflow``.
+    """
     loaded: Any = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert isinstance(loaded, dict)
     workflow: dict[str, Any] = {str(key): value for key, value in loaded.items()}
@@ -113,7 +121,9 @@ def test_pyproject_pins_build_backend_and_app_bounds_match_lock() -> None:
     }
     declared: dict[str, str] = {}
     for requirement in app_dependencies:
-        match = re.fullmatch(r"([A-Za-z0-9_.-]+)>=([0-9][A-Za-z0-9_.-]*)", requirement)
+        match: re.Match[str] | None = re.fullmatch(
+            r"([A-Za-z0-9_.-]+)>=([0-9][A-Za-z0-9_.-]*)", requirement
+        )
         assert match is not None, requirement
         declared[match.group(1)] = match.group(2)
     assert declared == {

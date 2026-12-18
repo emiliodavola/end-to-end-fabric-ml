@@ -35,7 +35,15 @@ def channel_frame(
     *,
     drop: tuple[str, pd.Timestamp] | None = None,
 ) -> pd.DataFrame:
-    """Build a synthetic four-channel hourly frame."""
+    """Build a synthetic four-channel hourly frame.
+
+    Args:
+        weeks: Value passed as ``weeks``.
+        drop: Value passed as ``drop``.
+
+    Returns:
+        Result of ``channel_frame``.
+    """
     end: pd.Timestamp = START + pd.Timedelta(hours=weeks * 168)
     times: pd.DatetimeIndex = pd.date_range(START, end, freq="h", inclusive="left")
     rows: list[dict[str, Any]] = []
@@ -50,9 +58,11 @@ def channel_frame(
             )
     frame: pd.DataFrame = pd.DataFrame(rows)
     if drop is not None:
-        service, timestamp = drop
+        drop_service: str
+        drop_timestamp: pd.Timestamp
+        drop_service, drop_timestamp = drop
         frame = frame.loc[
-            ~((frame["unique_id"] == service) & (frame["ds"] == timestamp))
+            ~((frame["unique_id"] == drop_service) & (frame["ds"] == drop_timestamp))
         ].reset_index(drop=True)
     return frame
 
@@ -68,19 +78,39 @@ class FakeIntervalForecast:
         self.last: pd.Timestamp = START
 
     def fit(self, frame: pd.DataFrame) -> FakeIntervalForecast:
-        """Record a refit and move the model end to the frame maximum."""
+        """Record a refit and move the model end to the frame maximum.
+
+        Args:
+            frame: Input frame.
+
+        Returns:
+            Result of ``fit``.
+        """
         type(self).events.append("fit")
         self.last = pd.Timestamp(frame["ds"].max())
         return self
 
     def update(self, frame: pd.DataFrame, validate_new_data: bool = False) -> None:
-        """Record an update and move the model end to the frame maximum."""
+        """Record an update and move the model end to the frame maximum.
+
+        Args:
+            frame: Input frame.
+            validate_new_data: Value passed as ``validate_new_data``.
+        """
         del validate_new_data
         type(self).events.append("update")
         self.last = pd.Timestamp(frame["ds"].max())
 
     def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
-        """Predict ``h`` hourly rows per channel after the last observation."""
+        """Predict ``h`` hourly rows per channel after the last observation.
+
+        Args:
+            h: Value passed as ``h``.
+            level: Value passed as ``level``.
+
+        Returns:
+            Result of ``predict``.
+        """
         del level
         start: pd.Timestamp = self.last + pd.Timedelta(hours=1)
         rows: list[dict[str, Any]] = []
@@ -134,7 +164,14 @@ def test_residuals_contract_and_calendar_columns() -> None:
 
 
 def residual_values_close(residuals: pd.DataFrame) -> bool:
-    """Return whether ``residual`` equals ``y - y_hat`` everywhere."""
+    """Return whether ``residual`` equals ``y - y_hat`` everywhere.
+
+    Args:
+        residuals: Value passed as ``residuals``.
+
+    Returns:
+        Result of ``residual_values_close``.
+    """
     expected: np.ndarray = residuals["y"].to_numpy() - residuals["y_hat"].to_numpy()
     return bool(np.allclose(residuals["residual"].to_numpy(), expected))
 
@@ -186,7 +223,15 @@ def test_incomplete_product_window_origin_is_dropped() -> None:
 
 
 def residual_table(origins: int = 5, hours: int = 168) -> pd.DataFrame:
-    """Build a synthetic residual table for the interval report."""
+    """Build a synthetic residual table for the interval report.
+
+    Args:
+        origins: Value passed as ``origins``.
+        hours: Value passed as ``hours``.
+
+    Returns:
+        Result of ``residual_table``.
+    """
     base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
     rows: list[dict[str, Any]] = []
     for origin_index in range(origins):

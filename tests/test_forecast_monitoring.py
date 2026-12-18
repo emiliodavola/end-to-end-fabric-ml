@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -68,9 +69,9 @@ def hourly_frame(
 
 def test_relative_error_is_the_model_over_the_lag7() -> None:
     """R_k divides the absolute model error by the absolute lag-7 error."""
-    actual = pd.Series([10.0, 20.0, 30.0])
-    predicted = pd.Series([9.0, 19.0, 29.0])
-    baseline = pd.Series([8.0, 18.0, 28.0])
+    actual: pd.Series = pd.Series([10.0, 20.0, 30.0])
+    predicted: pd.Series = pd.Series([9.0, 19.0, 29.0])
+    baseline: pd.Series = pd.Series([8.0, 18.0, 28.0])
     assert relative_error(actual, predicted, baseline) == pytest.approx(0.5)
 
 
@@ -149,7 +150,7 @@ def test_window_relative_error_rejects_a_duplicated_hour() -> None:
 
 def test_calibration_r0_is_the_median_of_complete_val_windows() -> None:
     """r0 is the median R_k of the out-of-sample windows, ignoring incomplete ones."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 4,
             "level": ["hour"] * 4,
@@ -180,7 +181,7 @@ def test_alert_uses_the_calibrated_r0_not_the_first_window() -> None:
 
 def test_retrain_decision_clears_when_latest_window_is_clean() -> None:
     """A historical alert streak does not keep retraining requested after a clean window."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 5,
             "level": ["hour"] * 5,
@@ -200,7 +201,7 @@ def test_retrain_decision_clears_when_latest_window_is_clean() -> None:
 
 def test_transient_dip_does_not_trigger_retraining() -> None:
     """One bad window is an alert candidate but never a retraining trigger."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 4,
             "level": ["hour"] * 4,
@@ -219,7 +220,7 @@ def test_transient_dip_does_not_trigger_retraining() -> None:
 
 def test_sustained_shift_triggers_after_three_windows() -> None:
     """Three consecutive breached windows request retraining with their context."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 4,
             "level": ["hour"] * 4,
@@ -239,7 +240,7 @@ def test_sustained_shift_triggers_after_three_windows() -> None:
 
 def test_calendar_one_off_does_not_trigger_retraining() -> None:
     """A single calendar deviation with normal neighbours stays quiet."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 5,
             "level": ["hour"] * 5,
@@ -280,7 +281,7 @@ def test_data_quality_alert_is_separate_from_the_model_alert() -> None:
 
 def test_normal_windows_stay_quiet() -> None:
     """A month of normal windows below the threshold raises no alert."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"] * 31,
             "level": ["hour"] * 31,
@@ -297,7 +298,7 @@ def test_normal_windows_stay_quiet() -> None:
 
 def test_build_monitoring_table_has_the_gold_schema() -> None:
     """The persisted frame carries the documented gold_monitoring columns."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow"],
             "level": ["hour"],
@@ -354,7 +355,7 @@ def test_window_loss_series_averages_channels_per_window() -> None:
 
 def test_aggregate_r_k_averages_the_channel_medians() -> None:
     """The holdout summary averages channel medians, never sums them."""
-    windows = pd.DataFrame(
+    windows: pd.DataFrame = pd.DataFrame(
         {
             "series": ["yellow", "yellow", "green", "green"],
             "level": ["hour"] * 4,
@@ -419,13 +420,13 @@ def test_zero_variance_challenger_promotes_unless_other_gates_block() -> None:
 
 def test_bootstrap_promotion_requires_no_existing_production_model() -> None:
     """A lost summary promotes only when the registry has no Production model."""
-    promote = bootstrap_promotion_guard(
+    promote: Any = bootstrap_promotion_guard(
         smoke=False, serving_uri="", holdout_available=True, production_exists=False
     )
     assert promote is not None
     assert promote.action == "promote"
     assert promote.reason == "bootstrap"
-    retain = bootstrap_promotion_guard(
+    retain: Any = bootstrap_promotion_guard(
         smoke=False, serving_uri="", holdout_available=True, production_exists=True
     )
     assert retain is not None
@@ -457,9 +458,9 @@ def test_bootstrap_promotion_requires_no_existing_production_model() -> None:
 def test_promotion_requires_the_margin() -> None:
     """A challenger promotes only when it beats the champion by the margin."""
     now: datetime = datetime(2026, 9, 1, tzinfo=UTC)
-    policy = PromotionPolicy(delta=0.20, dm_alpha=0.05, min_days=7)
-    promoted = promotion_decision(0.70, 1.00, policy=policy, dm_pvalue=0.01, now=now)
-    retained = promotion_decision(0.85, 1.00, policy=policy, dm_pvalue=0.01, now=now)
+    policy: Any = PromotionPolicy(delta=0.20, dm_alpha=0.05, min_days=7)
+    promoted: Any = promotion_decision(0.70, 1.00, policy=policy, dm_pvalue=0.01, now=now)
+    retained: Any = promotion_decision(0.85, 1.00, policy=policy, dm_pvalue=0.01, now=now)
     assert promoted.action == "promote"
     assert promoted.reason == "promoted"
     assert retained.action == "retain"
@@ -469,7 +470,7 @@ def test_promotion_requires_the_margin() -> None:
 def test_promotion_requires_significance_and_ties_retain() -> None:
     """An insignificant or unavailable Diebold-Mariano result retains the champion."""
     now: datetime = datetime(2026, 9, 1, tzinfo=UTC)
-    policy = PromotionPolicy()
+    policy: Any = PromotionPolicy()
     assert promotion_decision(0.70, 1.00, policy=policy, dm_pvalue=0.40, now=now).reason == (
         "insignificant"
     )
@@ -481,8 +482,8 @@ def test_promotion_requires_significance_and_ties_retain() -> None:
 def test_promotion_is_rate_limited_to_one_per_week() -> None:
     """A promotion inside the cooldown window is retained with its reason."""
     now: datetime = datetime(2026, 9, 1, tzinfo=UTC)
-    policy = PromotionPolicy(min_days=7)
-    decision = promotion_decision(
+    policy: Any = PromotionPolicy(min_days=7)
+    decision: Any = promotion_decision(
         0.70,
         1.00,
         policy=policy,

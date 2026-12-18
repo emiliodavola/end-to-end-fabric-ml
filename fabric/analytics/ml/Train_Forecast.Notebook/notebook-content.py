@@ -675,7 +675,7 @@ def main() -> dict[str, Any]:
 
 
 try:
-    result = main()
+    result: dict[str, Any] = main()
     print(json.dumps(result, indent=2, default=str))
 except Exception as exc:
     failure: dict[str, Any] = {

@@ -320,7 +320,11 @@ def _analytics_engine(tmp_path: Path) -> Engine:
 
 
 def test_load_actuals_aligns_windows_and_sums_channels(tmp_path: Path) -> None:
-    """Actuals aggregate demand per target window and channel mapping."""
+    """Actuals aggregate demand per target window and channel mapping.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     frame: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
     assert list(frame.columns) == list(dashboard.ACTUAL_COLUMNS)
@@ -344,7 +348,11 @@ def test_load_actuals_aligns_windows_and_sums_channels(tmp_path: Path) -> None:
 
 
 def test_load_predictions_converts_sql_local_times_from_utc(tmp_path: Path) -> None:
-    """SQL local columns stored as UTC instants are converted to New York time."""
+    """SQL local columns stored as UTC instants are converted to New York time.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     frame: pd.DataFrame = dashboard.load_predictions(engine, origin=ORIGIN, schema="")
     yellow: pd.DataFrame = (
@@ -364,7 +372,11 @@ def test_load_predictions_converts_sql_local_times_from_utc(tmp_path: Path) -> N
 
 
 def test_load_actuals_rejects_missing_utc_bounds(tmp_path: Path) -> None:
-    """A reconciled row without UTC target bounds fails loudly."""
+    """A reconciled row without UTC target bounds fails loudly.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     with engine.begin() as connection:
         connection.execute(
@@ -378,7 +390,11 @@ def test_load_actuals_rejects_missing_utc_bounds(tmp_path: Path) -> None:
 
 
 def test_attach_actuals_keeps_rows_without_overlap(tmp_path: Path) -> None:
-    """Unobserved prediction rows remain with a NaN actual value."""
+    """Unobserved prediction rows remain with a NaN actual value.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     predictions: pd.DataFrame = dashboard.load_predictions(engine, origin=ORIGIN, schema="")
     predictions = predictions.loc[
@@ -531,7 +547,11 @@ def test_parse_query_state_and_serialize_roundtrip() -> None:
 
 
 def test_monitoring_and_watermark_loaders(tmp_path: Path) -> None:
-    """Monitoring and watermark loaders return stable columns and summaries."""
+    """Monitoring and watermark loaders return stable columns and summaries.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     monitoring: pd.DataFrame = dashboard.load_monitoring(engine, schema="")
     assert list(monitoring.columns) == list(dashboard.MONITORING_COLUMNS)
@@ -557,7 +577,11 @@ def test_series_options_use_canonical_order() -> None:
 
 
 def test_load_actuals_rejects_an_interior_hour_gap(tmp_path: Path) -> None:
-    """A window with a missing interior hour is not treated as fully covered."""
+    """A window with a missing interior hour is not treated as fully covered.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = create_engine(f"sqlite:///{tmp_path / 'interior_gap.db'}")
     with engine.begin() as connection:
         connection.execute(text(PREDICTIONS_DDL))
@@ -592,7 +616,11 @@ def test_load_actuals_rejects_an_interior_hour_gap(tmp_path: Path) -> None:
 
 
 def test_load_watermark_tolerates_legacy_columns(tmp_path: Path) -> None:
-    """Legacy watermark tables without wall-clock columns load with nulls."""
+    """Legacy watermark tables without wall-clock columns load with nulls.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     watermark: pd.DataFrame = dashboard.load_watermark(engine, schema="")
     assert list(watermark.columns) == list(dashboard.WATERMARK_COLUMNS)
@@ -602,8 +630,8 @@ def test_load_watermark_tolerates_legacy_columns(tmp_path: Path) -> None:
 
 def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
     """Freshness uses wall-clock issuance and labels the clock source."""
-    now = pd.Timestamp("2026-12-17 12:00:00", tz="UTC")
-    fresh = dashboard.watermark_freshness(
+    now: pd.Timestamp = pd.Timestamp("2026-12-17 12:00:00", tz="UTC")
+    fresh: Any = dashboard.watermark_freshness(
         {
             "clock_source": "wall",
             "issued_at": "2026-12-17 11:55:00",
@@ -614,7 +642,7 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
     assert fresh["stale"] is False
     assert fresh["age_minutes"] == pytest.approx(5.0)
     assert fresh["clock_source"] == "wall"
-    stale = dashboard.watermark_freshness(
+    stale: Any = dashboard.watermark_freshness(
         {
             "clock_source": "replay",
             "issued_at": "2026-08-01 03:00:00",
@@ -625,10 +653,10 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
     assert stale["stale"] is True
     assert stale["age_minutes"] == pytest.approx(240.0)
     assert stale["clock_source"] == "replay"
-    legacy = dashboard.watermark_freshness({"issued_at": "2026-12-17 11:50:00"}, now=now)
+    legacy: Any = dashboard.watermark_freshness({"issued_at": "2026-12-17 11:50:00"}, now=now)
     assert legacy["legacy"] is True
     assert legacy["stale"] is False
-    missing = dashboard.watermark_freshness(None, now=now)
+    missing: Any = dashboard.watermark_freshness(None, now=now)
     assert missing["clock_source"] == "unknown"
     assert missing["stale"] is True
 
@@ -671,7 +699,11 @@ def test_summarize_monitoring_uses_latest_state_not_history() -> None:
 
 
 def test_load_monitoring_scopes_to_the_lookback_window(tmp_path: Path) -> None:
-    """An old alert outside the 35-day lookback is excluded."""
+    """An old alert outside the 35-day lookback is excluded.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     with engine.begin() as connection:
         connection.execute(
@@ -714,7 +746,11 @@ def test_load_monitoring_scopes_to_the_lookback_window(tmp_path: Path) -> None:
 
 
 def test_load_watermark_fetches_only_the_latest_row_in_sql(tmp_path: Path) -> None:
-    """The watermark loader returns one bounded row instead of all history."""
+    """The watermark loader returns one bounded row instead of all history.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     statements: list[str] = _capture_sql(engine)
     watermark: pd.DataFrame = dashboard.load_watermark(engine, schema="")
@@ -724,7 +760,11 @@ def test_load_watermark_fetches_only_the_latest_row_in_sql(tmp_path: Path) -> No
 
 
 def test_load_actuals_pushes_series_level_and_service_filters_into_sql(tmp_path: Path) -> None:
-    """Actuals windows and rows are filtered in SQL before collection."""
+    """Actuals windows and rows are filtered in SQL before collection.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     statements: list[str] = _capture_sql(engine)
     frame: pd.DataFrame = dashboard.load_actuals(
@@ -740,7 +780,11 @@ def test_load_actuals_pushes_series_level_and_service_filters_into_sql(tmp_path:
 
 
 def test_load_monitoring_recent_pushes_the_row_limit_into_sql(tmp_path: Path) -> None:
-    """The monitoring table display query is capped in SQL, newest first."""
+    """The monitoring table display query is capped in SQL, newest first.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _analytics_engine(tmp_path)
     statements: list[str] = _capture_sql(engine)
     recent: pd.DataFrame = dashboard.load_monitoring_recent(engine, limit=1, schema="")

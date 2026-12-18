@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 import pytest
 
@@ -16,7 +18,15 @@ from fabric_forecast.series import (
 
 
 def frame_from_local_hours(local_hours: list[str], service: str = "yellow") -> pd.DataFrame:
-    """Build a demand frame from naive New York local hour strings."""
+    """Build a demand frame from naive New York local hour strings.
+
+    Args:
+        local_hours: Value passed as ``local_hours``.
+        service: Value passed as ``service``.
+
+    Returns:
+        Result of ``frame_from_local_hours``.
+    """
     return pd.DataFrame(
         {
             "service": [service] * len(local_hours),
@@ -77,7 +87,7 @@ def test_impute_missing_hours_interpolates_instead_of_zero_filling() -> None:
     """Model inputs stay gap-free with interpolated neighbours and preserved flags."""
     frame: pd.DataFrame = frame_from_local_hours(["2026-01-01 00:00", "2026-01-01 02:00"])
     series: pd.DataFrame = build_model_series(frame)
-    observed_index = series.index[~series["is_dst_missing"]]
+    observed_index: Any = series.index[~series["is_dst_missing"]]
     series.loc[observed_index[0], "y"] = 1.0
     series.loc[observed_index[1], "y"] = 3.0
     imputed: pd.DataFrame = impute_missing_hours(series)
@@ -133,7 +143,7 @@ def test_missing_column_is_rejected() -> None:
 
 def test_common_last_finalized_uses_the_minimum_of_per_series_maxima() -> None:
     """A lagging channel sets the common frontier so every path aligns."""
-    frame = pd.DataFrame(
+    frame: pd.DataFrame = pd.DataFrame(
         {
             "unique_id": ["yellow"] * 3 + ["fhvhv"] * 2,
             "ds": pd.to_datetime(

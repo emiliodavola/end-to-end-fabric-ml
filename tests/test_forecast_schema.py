@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -16,7 +17,7 @@ from fabric_forecast.schema import (
     validate_predictions,
 )
 
-UTC = UTC
+UTC: Any = UTC
 ORIGIN: ForecastOrigin = ForecastOrigin(issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC))
 SERIES: tuple[str, ...] = ("total", "yellow", "green", "fhv", "fhvhv")
 
@@ -29,7 +30,11 @@ def test_level_max_h_for_four_weeks() -> None:
 
 
 def valid_frame() -> pd.DataFrame:
-    """Build a complete, coherent valid prediction frame."""
+    """Build a complete, coherent valid prediction frame.
+
+    Returns:
+        Result of ``valid_frame``.
+    """
     channel_base: dict[str, float] = {
         "yellow": 10.0,
         "green": 5.0,
@@ -58,7 +63,7 @@ def valid_frame() -> pd.DataFrame:
                         "reconciliation": "bottom_up",
                     }
                 )
-    frame = pd.DataFrame(rows)
+    frame: pd.DataFrame = pd.DataFrame(rows)
     frame = attach_target_columns(frame, ORIGIN)
     return attach_origin_columns(
         frame,
@@ -72,21 +77,21 @@ def valid_frame() -> pd.DataFrame:
 
 def test_valid_frame_passes() -> None:
     """A coherent frame with every schema column validates."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     assert set(GOLD_PREDICTIONS_COLUMNS) <= set(frame.columns)
     validate_predictions(frame)
 
 
 def test_missing_column_fails() -> None:
     """A missing schema column is an error."""
-    frame = valid_frame().drop(columns=["target_hour_local"])
+    frame: Any = valid_frame().drop(columns=["target_hour_local"])
     with pytest.raises(ValueError):
         validate_predictions(frame)
 
 
 def test_duplicate_grain_fails() -> None:
     """The declared grain must be unique."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -94,7 +99,7 @@ def test_duplicate_grain_fails() -> None:
 
 def test_point_outside_interval_fails() -> None:
     """The point must lie inside each interval pair."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame.loc[0, "y_hat"] = 100.0
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -102,7 +107,7 @@ def test_point_outside_interval_fails() -> None:
 
 def test_reconciled_requires_a_method() -> None:
     """Reconciled rows name the method; base rows do not."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame.loc[0, "reconciliation"] = None
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -110,7 +115,7 @@ def test_reconciled_requires_a_method() -> None:
 
 def test_base_rows_cannot_name_a_method() -> None:
     """Base rows are audit-only and carry no reconciliation method."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame.loc[0, "variant"] = "base"
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -118,7 +123,7 @@ def test_base_rows_cannot_name_a_method() -> None:
 
 def test_non_finite_interval_values_are_rejected() -> None:
     """NaN or infinite bounds are rejected by the schema validator."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame.loc[0, "lo_85"] = float("nan")
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -130,7 +135,7 @@ def test_non_finite_interval_values_are_rejected() -> None:
 
 def test_negative_interval_bounds_are_rejected() -> None:
     """Negative lower bounds are invalid."""
-    frame = valid_frame()
+    frame: pd.DataFrame = valid_frame()
     frame.loc[0, "lo_85"] = -1.0
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -138,8 +143,8 @@ def test_negative_interval_bounds_are_rejected() -> None:
 
 def test_cross_interval_ordering_is_enforced() -> None:
     """lo_90 must be <= lo_85 and hi_85 must be <= hi_90."""
-    frame = valid_frame()
-    row = frame.index[(frame["series"] == "yellow") & (frame["level"] == "hour")][0]
+    frame: pd.DataFrame = valid_frame()
+    row: Any = frame.index[(frame["series"] == "yellow") & (frame["level"] == "hour")][0]
     frame.loc[row, "lo_90"] = float(frame.loc[row, "lo_85"]) + 1.0
     with pytest.raises(ValueError):
         validate_predictions(frame)
@@ -151,8 +156,8 @@ def test_cross_interval_ordering_is_enforced() -> None:
 
 def test_cross_series_coherence_is_enforced() -> None:
     """The total point must equal the sum of the service channels."""
-    frame = valid_frame()
-    row = frame.index[
+    frame: pd.DataFrame = valid_frame()
+    row: Any = frame.index[
         (frame["series"] == "total") & (frame["level"] == "hour") & (frame["h"] == 0)
     ][0]
     frame.loc[row, "y_hat"] = float(frame.loc[row, "y_hat"]) + 1.0
@@ -162,15 +167,15 @@ def test_cross_series_coherence_is_enforced() -> None:
 
 def test_temporal_coherence_is_enforced() -> None:
     """Day and week points must equal the sums of hourly points."""
-    frame = valid_frame()
-    day_row = frame.index[
+    frame: pd.DataFrame = valid_frame()
+    day_row: Any = frame.index[
         (frame["series"] == "yellow") & (frame["level"] == "day") & (frame["h"] == 0)
     ][0]
     frame.loc[day_row, "y_hat"] = float(frame.loc[day_row, "y_hat"]) + 1.0
     with pytest.raises(ValueError):
         validate_predictions(frame)
     frame = valid_frame()
-    week_row = frame.index[(frame["series"] == "green") & (frame["level"] == "week")][0]
+    week_row: Any = frame.index[(frame["series"] == "green") & (frame["level"] == "week")][0]
     frame.loc[week_row, "y_hat"] = float(frame.loc[week_row, "y_hat"]) + 1.0
     with pytest.raises(ValueError):
         validate_predictions(frame)

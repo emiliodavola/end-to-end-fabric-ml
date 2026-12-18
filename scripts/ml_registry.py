@@ -30,7 +30,14 @@ ITEM_TYPES: dict[str, str] = {"MLExperiment": "mlExperiments", "MLModel": "mlMod
 
 
 def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope."""
+    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
+
+    Args:
+        *args: Arguments forwarded to the helper.
+
+    Returns:
+        Result of ``fab``.
+    """
     cmd: list[str] = ["fab", *args, "--json"]
     proc: subprocess.CompletedProcess[str] = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8"
@@ -45,7 +52,14 @@ def fab(*args: str) -> dict[str, Any]:
 
 
 def api_values(*args: str) -> list[dict[str, Any]]:
-    """Return the concatenated ``text.value`` payloads of a ``fab api`` call."""
+    """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
+
+    Args:
+        *args: Arguments forwarded to the helper.
+
+    Returns:
+        Result of ``api_values``.
+    """
     envelope: dict[str, Any] = fab("api", *args)
     values: list[dict[str, Any]] = []
     for chunk in envelope.get("result", {}).get("data", []):
@@ -56,14 +70,28 @@ def api_values(*args: str) -> list[dict[str, Any]]:
 
 
 def exists(path: str) -> bool:
-    """Return whether a workspace path exists."""
+    """Return whether a workspace path exists.
+
+    Args:
+        path: Target path.
+
+    Returns:
+        Result of ``exists``.
+    """
     envelope: dict[str, Any] = fab("exists", path)
     message: str = str(envelope.get("result", {}).get("message", "")).strip().lower()
     return message == "true"
 
 
 def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
-    """Load ``conf/<profile>.toml``."""
+    """Load ``conf/<profile>.toml``.
+
+    Args:
+        profile: Value passed as ``profile``.
+
+    Returns:
+        Result of ``load_config``.
+    """
     with (CONFIG_DIR / f"{profile}.toml").open("rb") as handle:
         return tomllib.load(handle)
 
@@ -89,7 +117,15 @@ def registry_settings(settings: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 def ensure_folder(workspace_path: str, folder: str) -> str:
-    """Create the nested folders and return the final CLI path."""
+    """Create the nested folders and return the final CLI path.
+
+    Args:
+        workspace_path: Value passed as ``workspace_path``.
+        folder: Value passed as ``folder``.
+
+    Returns:
+        Result of ``ensure_folder``.
+    """
     current: str = workspace_path
     for part in folder.split("/"):
         current = f"{current}/{part}.Folder"
@@ -155,7 +191,16 @@ def ensure_item(
     item_type: str,
     name: str,
 ) -> None:
-    """Create or move one ML item into the target folder."""
+    """Create or move one ML item into the target folder.
+
+    Args:
+        workspace_path: Value passed as ``workspace_path``.
+        workspace_id: Value passed as ``workspace_id``.
+        folder_path: Value passed as ``folder_path``.
+        folder_id: Value passed as ``folder_id``.
+        item_type: Value passed as ``item_type``.
+        name: Name value.
+    """
     list_path: str = f"workspaces/{workspace_id}/{ITEM_TYPES[item_type]}?recursive=true"
     items: list[dict[str, Any]] = api_values("-X", "get", list_path)
     found: dict[str, Any] | None = next(
@@ -193,6 +238,9 @@ def ensure_registry(
         workspace_id: Workspace id.
         settings: The profile's ``[ml]`` block.
     """
+    folder: str
+    experiment: str
+    model: str
     folder, experiment, model = registry_settings(settings)
     folder_path: str = ensure_folder(workspace_path, folder)
     folders: list[dict[str, Any]] = api_values("-X", "get", f"workspaces/{workspace_id}/folders")
@@ -202,7 +250,14 @@ def ensure_registry(
 
 
 def workspace_id_by_name(name: str) -> str:
-    """Return the workspace id for a display name."""
+    """Return the workspace id for a display name.
+
+    Args:
+        name: Name value.
+
+    Returns:
+        Result of ``workspace_id_by_name``.
+    """
     for workspace in api_values("-X", "get", "workspaces"):
         if str(workspace.get("displayName")) == name:
             return str(workspace["id"])
@@ -210,7 +265,14 @@ def workspace_id_by_name(name: str) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command-line arguments."""
+    """Parse the command-line arguments.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``parse_args``.
+    """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Ensure the MLflow experiment/model live in a workspace folder."
     )
@@ -219,7 +281,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Ensure the registry for a profile and return a process exit code."""
+    """Ensure the registry for a profile and return a process exit code.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``main``.
+    """
     args: argparse.Namespace = parse_args(argv)
     config: dict[str, Any] = load_config(str(args.profile))
     settings: Any = config.get("ml")

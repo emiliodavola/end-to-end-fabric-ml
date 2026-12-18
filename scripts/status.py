@@ -99,7 +99,7 @@ def download_summary(
         return None
     with tempfile.TemporaryDirectory() as tmp:
         destination: Path = Path(tmp) / "summary.json"
-        proc = fabric_cli.run_raw(["cp", source, str(destination), "-f"], runner=runner)
+        proc: Any = fabric_cli.run_raw(["cp", source, str(destination), "-f"], runner=runner)
         if proc.returncode != 0 or not destination.exists():
             detail: str = (proc.stderr or proc.stdout).strip()
             raise fabric_cli.FabricError(f"failed to download serving summary {source}: {detail}")

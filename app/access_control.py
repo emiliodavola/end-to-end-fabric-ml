@@ -21,6 +21,7 @@ import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 PBKDF2_ALGORITHM: str = "pbkdf2_sha256"
 PBKDF2_ITERATIONS: int = 600_000
@@ -126,6 +127,9 @@ def verify_password(password: str, stored_hash: str) -> bool:
     parsed: tuple[int, bytes, bytes] | None = _parse_hash(stored_hash)
     if parsed is None:
         return False
+    iterations: Any
+    salt: Any
+    expected: Any
     iterations, salt, expected = parsed
     digest: bytes = hashlib.pbkdf2_hmac(
         "sha256",

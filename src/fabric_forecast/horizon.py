@@ -52,17 +52,29 @@ class ForecastOrigin:
 
     @property
     def last_finalized(self) -> datetime:
-        """Return ``f = H - (D_max + 1)``, the last finalized hour."""
+        """Return ``f = H - (D_max + 1)``, the last finalized hour.
+
+        Returns:
+            Result of ``last_finalized``.
+        """
         return self.issuance_hour - timedelta(hours=self.d_max_hours + 1)
 
     @property
     def first_target(self) -> datetime:
-        """Return ``H + 1h``, the first product hour."""
+        """Return ``H + 1h``, the first product hour.
+
+        Returns:
+            Result of ``first_target``.
+        """
         return self.issuance_hour + HOUR
 
     @property
     def raw_steps(self) -> int:
-        """Return the raw prediction horizon, ``D_max + 1 + product_horizon``."""
+        """Return the raw prediction horizon, ``D_max + 1 + product_horizon``.
+
+        Returns:
+            Result of ``raw_steps``.
+        """
         return self.d_max_hours + 1 + self.product_horizon
 
     @classmethod

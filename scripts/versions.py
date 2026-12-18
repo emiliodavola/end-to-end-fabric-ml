@@ -146,6 +146,12 @@ def api_object(*args: str) -> dict[str, Any]:
 
     Some endpoints (for example ``spark/settings``) return the object directly
     instead of wrapping it in ``text.value``.
+
+    Args:
+        *args: Arguments forwarded to the helper.
+
+    Returns:
+        Result of ``api_object``.
     """
     envelope: dict[str, Any] = fab("api", *args)
     for chunk in envelope.get("result", {}).get("data", []):
@@ -160,7 +166,14 @@ def api_object(*args: str) -> dict[str, Any]:
 
 
 def load_toml(path: Path) -> dict[str, Any]:
-    """Load a TOML file."""
+    """Load a TOML file.
+
+    Args:
+        path: Target path.
+
+    Returns:
+        Result of ``load_toml``.
+    """
     with path.open("rb") as handle:
         return tomllib.load(handle)
 
@@ -215,7 +228,14 @@ def resolve_capacity(capacities: list[dict[str, Any]]) -> dict[str, str]:
 def workspace_runtimes(
     profiles: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, dict[str, str]]:
-    """Return the Spark runtime and pool for each configured workspace."""
+    """Return the Spark runtime and pool for each configured workspace.
+
+    Args:
+        profiles: Value passed as ``profiles``.
+
+    Returns:
+        Result of ``workspace_runtimes``.
+    """
     workspaces: list[dict[str, Any]] = api_values("-X", "get", "workspaces")
     by_name: dict[str, str] = {
         str(workspace.get("displayName")): str(workspace.get("id")) for workspace in workspaces
@@ -246,7 +266,11 @@ def workspace_runtimes(
 
 
 def build_manifest() -> dict[str, Any]:
-    """Collect the Fabric platform versions into one manifest."""
+    """Collect the Fabric platform versions into one manifest.
+
+    Returns:
+        Result of ``build_manifest``.
+    """
     profiles: dict[str, dict[str, Any]] = {}
     for profile in ("dataplatform", "analytics"):
         path: Path = CONFIG_DIR / f"{profile}.toml"
@@ -278,7 +302,14 @@ def build_manifest() -> dict[str, Any]:
 
 
 def render_markdown(manifest: Mapping[str, Any]) -> str:
-    """Render the Fabric platform versions as a Markdown document."""
+    """Render the Fabric platform versions as a Markdown document.
+
+    Args:
+        manifest: Value passed as ``manifest``.
+
+    Returns:
+        Result of ``render_markdown``.
+    """
     fabric: Mapping[str, Any] = manifest.get("fabric", {})
     capacity: Mapping[str, Any] = fabric.get("capacity", {})
     runtimes: Mapping[str, Any] = fabric.get("workspaces", {})
@@ -344,12 +375,26 @@ def render_markdown(manifest: Mapping[str, Any]) -> str:
 
 
 def comparable(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the manifest without volatile fields for drift checks."""
+    """Return the manifest without volatile fields for drift checks.
+
+    Args:
+        manifest: Value passed as ``manifest``.
+
+    Returns:
+        Result of ``comparable``.
+    """
     return {key: value for key, value in manifest.items() if key != "generated_at"}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command-line arguments."""
+    """Parse the command-line arguments.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``parse_args``.
+    """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Snapshot Fabric platform versions."
     )
@@ -359,7 +404,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Build the manifest, write it, or check for drift."""
+    """Build the manifest, write it, or check for drift.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``main``.
+    """
     args: argparse.Namespace = parse_args(argv)
     manifest: dict[str, Any] = build_manifest()
     if args.dry_run:

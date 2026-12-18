@@ -14,37 +14,44 @@ ROOT: Path = Path(__file__).resolve().parents[1]
 
 
 def _caps(*entries: tuple[str, str]) -> list[dict[str, object]]:
-    """Build a capacity payload list from ``(displayName, sku)`` pairs."""
+    """Build a capacity payload list from ``(displayName, sku)`` pairs.
+
+    Args:
+        *entries: Value passed as ``entries``.
+
+    Returns:
+        Result of ``_caps``.
+    """
     return [{"displayName": name, "sku": sku} for name, sku in entries]
 
 
 def test_fabric_capacity_names_excludes_pp_skus() -> None:
     """Only ``FTL*``/``F*`` capacities are considered."""
-    capacities = _caps(("Trial", "FTL64"), ("PPU", "PP3"))
+    capacities: list[dict[str, object]] = _caps(("Trial", "FTL64"), ("PPU", "PP3"))
     assert bootstrap.fabric_capacity_names(capacities) == ["Trial"]
 
 
 def test_select_capacity_single_candidate() -> None:
     """A single Fabric capacity resolves automatically."""
-    capacities = _caps(("Trial", "FTL64"), ("PPU", "PP3"))
+    capacities: list[dict[str, object]] = _caps(("Trial", "FTL64"), ("PPU", "PP3"))
     assert bootstrap.select_capacity(capacities, "", None) == "Trial"
 
 
 def test_select_capacity_explicit_name_wins() -> None:
     """An explicit configured name wins over the automatic resolution."""
-    capacities = _caps(("Trial", "FTL64"), ("Paid", "F2"))
+    capacities: list[dict[str, object]] = _caps(("Trial", "FTL64"), ("Paid", "F2"))
     assert bootstrap.select_capacity(capacities, "Paid", None) == "Paid"
 
 
 def test_select_capacity_env_override_wins() -> None:
     """The ``FABRIC_CAPACITY`` override wins over the config value."""
-    capacities = _caps(("Trial", "FTL64"), ("Paid", "F2"))
+    capacities: list[dict[str, object]] = _caps(("Trial", "FTL64"), ("Paid", "F2"))
     assert bootstrap.select_capacity(capacities, "Paid", "Trial") == "Trial"
 
 
 def test_select_capacity_ambiguous_fails() -> None:
     """Two Fabric capacities without a pin are an error, not a guess."""
-    capacities = _caps(("Trial", "FTL64"), ("Paid", "F2"))
+    capacities: list[dict[str, object]] = _caps(("Trial", "FTL64"), ("Paid", "F2"))
     with pytest.raises(SystemExit):
         bootstrap.select_capacity(capacities, "", None)
 
@@ -82,7 +89,7 @@ def test_configured_lakehouses_defaults_to_medallion() -> None:
 
 def test_configured_lakehouses_uses_table_mapping() -> None:
     """A [lakehouses] table maps names to folders."""
-    config = {"lakehouses": {"lh_a": "a", "lh_b": "b"}}
+    config: dict[Any, Any] = {"lakehouses": {"lh_a": "a", "lh_b": "b"}}
     assert bootstrap.configured_lakehouses(config) == [("lh_a", "a"), ("lh_b", "b")]
 
 
@@ -98,13 +105,21 @@ def test_configured_lakehouses_rejects_empty() -> None:
 
 
 def _dataplatform_config() -> dict[str, Any]:
-    """Load the committed dataplatform profile config."""
+    """Load the committed dataplatform profile config.
+
+    Returns:
+        Result of ``_dataplatform_config``.
+    """
     with (ROOT / "conf" / "dataplatform.toml").open("rb") as handle:
         return tomllib.load(handle)
 
 
 def _analytics_config() -> dict[str, Any]:
-    """Build the analytics profile config used by the issue fixture."""
+    """Build the analytics profile config used by the issue fixture.
+
+    Returns:
+        Result of ``_analytics_config``.
+    """
     return {
         "capacity": "",
         "workspace": "ws_analytics_dev",
@@ -137,13 +152,27 @@ def _analytics_config() -> dict[str, Any]:
 
 
 def _rules(text: str) -> list[dict[str, Any]]:
-    """Parse the generated parameter file and return its rule list."""
+    """Parse the generated parameter file and return its rule list.
+
+    Args:
+        text: Input text.
+
+    Returns:
+        Result of ``_rules``.
+    """
     document: dict[str, Any] = yaml.safe_load(text)
     return list(document["find_replace"])
 
 
 def _rule_key(rule: dict[str, Any]) -> tuple[str, str, tuple[str, ...], str, str]:
-    """Return an order-insensitive key for a single parameter rule."""
+    """Return an order-insensitive key for a single parameter rule.
+
+    Args:
+        rule: Value passed as ``rule``.
+
+    Returns:
+        Result of ``_rule_key``.
+    """
     replace: dict[str, Any] = rule.get("replace_value", {})
     return (
         str(rule.get("find_value")),
@@ -299,16 +328,33 @@ def test_render_parameter_yaml_requires_lakehouse_ids() -> None:
 
 
 def test_validate_source_workspace_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A profile without source_workspace skips the live check."""
+    """A profile without source_workspace skips the live check.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(bootstrap, "workspace_id_by_name", lambda _: pytest.fail("called"))
     assert bootstrap.validate_source_workspace({}) is None
 
 
 def test_validate_source_workspace_resolves_gold(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A source workspace must expose lh_gold."""
+    """A source workspace must expose lh_gold.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     calls: list[tuple[str, list[str]]] = []
 
     def fake_lakehouse_ids(workspace_id: str, names: list[str]) -> dict[str, str]:
+        """Return a fake value for the test.
+
+        Args:
+            workspace_id: Value passed as ``workspace_id``.
+            names: Value passed as ``names``.
+
+        Returns:
+            Result of ``fake_lakehouse_ids``.
+        """
         calls.append((workspace_id, names))
         return {"lh_gold": "gold-id"}
 
@@ -319,7 +365,11 @@ def test_validate_source_workspace_resolves_gold(monkeypatch: pytest.MonkeyPatch
 
 
 def test_workspace_id_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The workspace id is resolved by display name."""
+    """The workspace id is resolved by display name.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(
         bootstrap, "api_values", lambda *args: [{"displayName": "ws", "id": "id-1"}]
     )
@@ -327,14 +377,22 @@ def test_workspace_id_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_workspace_id_by_name_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unknown workspace is an error."""
+    """An unknown workspace is an error.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(bootstrap, "api_values", lambda *args: [])
     with pytest.raises(SystemExit):
         bootstrap.workspace_id_by_name("ws")
 
 
 def test_lakehouse_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lakehouse ids are resolved from the workspace items."""
+    """Lakehouse ids are resolved from the workspace items.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(
         bootstrap,
         "api_values",
@@ -351,7 +409,11 @@ def test_lakehouse_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_lakehouse_ids_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing requested lakehouse is an error."""
+    """A missing requested lakehouse is an error.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(
         bootstrap,
         "api_values",
@@ -362,10 +424,22 @@ def test_lakehouse_ids_missing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ensure_files_config_creates_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing Files/_config directory is created."""
+    """A missing Files/_config directory is created.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     calls: list[tuple[str, ...]] = []
 
     def fake_fab(*args: str) -> dict[str, object]:
+        """Return a fake value for the test.
+
+        Args:
+            *args: Arguments forwarded to the helper.
+
+        Returns:
+            Result of ``fake_fab``.
+        """
         calls.append(args)
         return {}
 
@@ -377,10 +451,22 @@ def test_ensure_files_config_creates_missing(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_ensure_files_config_skips_existing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An existing Files/_config directory is not recreated."""
+    """An existing Files/_config directory is not recreated.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     calls: list[tuple[str, ...]] = []
 
     def fake_fab(*args: str) -> dict[str, object]:
+        """Return a fake value for the test.
+
+        Args:
+            *args: Arguments forwarded to the helper.
+
+        Returns:
+            Result of ``fake_fab``.
+        """
         calls.append(args)
         return {}
 
@@ -392,10 +478,22 @@ def test_ensure_files_config_skips_existing(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_ensure_files_reference_creates_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing Files/reference directory is created."""
+    """A missing Files/reference directory is created.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     calls: list[tuple[str, ...]] = []
 
     def fake_fab(*args: str) -> dict[str, object]:
+        """Return a fake value for the test.
+
+        Args:
+            *args: Arguments forwarded to the helper.
+
+        Returns:
+            Result of ``fake_fab``.
+        """
         calls.append(args)
         return {}
 
@@ -407,10 +505,22 @@ def test_ensure_files_reference_creates_missing(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_ensure_files_reference_skips_existing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An existing Files/reference directory is not recreated."""
+    """An existing Files/reference directory is not recreated.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     calls: list[tuple[str, ...]] = []
 
     def fake_fab(*args: str) -> dict[str, object]:
+        """Return a fake value for the test.
+
+        Args:
+            *args: Arguments forwarded to the helper.
+
+        Returns:
+            Result of ``fake_fab``.
+        """
         calls.append(args)
         return {}
 
@@ -429,7 +539,12 @@ def test_parameter_file_is_profile_scoped() -> None:
 
 
 def test_load_config_uses_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The profile name selects ``conf/<profile>.toml``."""
+    """The profile name selects ``conf/<profile>.toml``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     (tmp_path / "dataplatform.toml").write_text('workspace = "ws_test"\n', encoding="utf-8")
     monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
     assert bootstrap.load_config("dataplatform")["workspace"] == "ws_test"

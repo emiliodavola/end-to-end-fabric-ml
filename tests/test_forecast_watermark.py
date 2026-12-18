@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -21,12 +22,12 @@ from fabric_forecast.watermark import (
     watermark_decision,
 )
 
-UTC = UTC
+UTC: Any = UTC
 
 
 def test_origin_is_derived_from_the_last_finalized_hour() -> None:
     """H = f + (D_max + 1)."""
-    last = datetime(2026, 8, 1, 9, tzinfo=UTC)
+    last: datetime = datetime(2026, 8, 1, 9, tzinfo=UTC)
     origin: ForecastOrigin = next_origin(last)
     assert origin.issuance_hour == datetime(2026, 8, 1, 12, tzinfo=UTC)
     assert origin.last_finalized == last
@@ -34,7 +35,7 @@ def test_origin_is_derived_from_the_last_finalized_hour() -> None:
 
 def test_origin_carries_the_configured_horizon() -> None:
     """The origin keeps the product horizon for the downstream job."""
-    last = datetime(2026, 8, 1, 9, tzinfo=UTC)
+    last: datetime = datetime(2026, 8, 1, 9, tzinfo=UTC)
     origin: ForecastOrigin = next_origin(last, product_horizon=672)
     assert origin.product_horizon == 672
 
@@ -48,7 +49,7 @@ def test_lag_is_zero_when_current_and_positive_when_behind() -> None:
 
 def test_lease_blocks_until_it_expires() -> None:
     """An active lease prevents a second run; an expired one does not."""
-    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    now: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
     lease: Lease = new_lease("run-1", now, minutes=30)
     assert not can_start(now + timedelta(minutes=10), lease)
     assert can_start(now + timedelta(minutes=31), lease)
@@ -58,7 +59,7 @@ def test_lease_blocks_until_it_expires() -> None:
 def test_watermark_carries_the_lease_and_status() -> None:
     """The persisted row exposes origin, data_through and lease fields."""
     origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
-    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    now: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
     lease: Lease = new_lease("run-1", now)
     watermark: Watermark = build_watermark(
         origin,
@@ -83,7 +84,7 @@ def test_naive_last_finalized_is_rejected() -> None:
 
 def test_watermark_decision_skips_issued_and_active_leases() -> None:
     """Issued origins and live leases skip; a stale lease retries."""
-    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    now: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
     origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
     issued: Watermark = build_watermark(
         origin, issued_at=now, now=now, status="issued", run_id="run-1"
@@ -121,8 +122,10 @@ def test_watermark_decision_skips_issued_and_active_leases() -> None:
 
 def test_replay_clock_wins_while_replay_is_active() -> None:
     """S9: lag and leasing use the simulated slot during a replay."""
-    wall = datetime(2026, 12, 9, tzinfo=UTC)
-    simulated = datetime(2026, 8, 1, 3, 0, tzinfo=UTC)
+    wall: datetime = datetime(2026, 12, 9, tzinfo=UTC)
+    simulated: datetime = datetime(2026, 8, 1, 3, 0, tzinfo=UTC)
+    now: Any
+    source: Any
     now, source = resolve_clock(wall, "replay", simulated)
     assert source == "replay"
     assert now == simulated
@@ -130,7 +133,9 @@ def test_replay_clock_wins_while_replay_is_active() -> None:
 
 def test_replay_clock_attaches_utc_to_a_naive_slot() -> None:
     """Spark returns naive timestamps; the replay clock is UTC."""
-    wall = datetime(2026, 12, 9, tzinfo=UTC)
+    wall: datetime = datetime(2026, 12, 9, tzinfo=UTC)
+    now: Any
+    source: Any
     now, source = resolve_clock(wall, "replay", datetime(2026, 8, 1, 3, 0))
     assert source == "replay"
     assert now == datetime(2026, 8, 1, 3, 0, tzinfo=UTC)
@@ -138,7 +143,7 @@ def test_replay_clock_attaches_utc_to_a_naive_slot() -> None:
 
 def test_wall_clock_is_used_outside_the_replay() -> None:
     """An idle or missing replay clock never overrides the wall clock."""
-    wall = datetime(2026, 12, 9, tzinfo=UTC)
+    wall: datetime = datetime(2026, 12, 9, tzinfo=UTC)
     assert resolve_clock(wall, None, None) == (wall, "wall")
     assert resolve_clock(wall, "idle", datetime(2026, 8, 1)) == (wall, "wall")
     assert resolve_clock(wall, "replay", None) == (wall, "wall")
@@ -153,8 +158,8 @@ def test_resolve_clock_rejects_a_naive_wall_clock() -> None:
 def test_watermark_records_wall_clock_and_clock_source() -> None:
     """The watermark separates effective issuance from wall-clock production time."""
     origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
-    replay_now = datetime(2026, 8, 1, 12, tzinfo=UTC)
-    wall_now = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    replay_now: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    wall_now: datetime = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
     watermark: Watermark = build_watermark(
         origin,
         issued_at=replay_now,
@@ -177,7 +182,7 @@ def test_watermark_records_wall_clock_and_clock_source() -> None:
 def test_claim_predicates_simulate_two_concurrent_runs() -> None:
     """Only one run can claim an active lease; an expired lease can be reclaimed."""
     origin: ForecastOrigin = next_origin(datetime(2026, 8, 1, 9, tzinfo=UTC))
-    now = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    now: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
     running: Watermark = build_watermark(
         origin,
         issued_at=now,

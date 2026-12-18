@@ -10,20 +10,33 @@ import pytest
 
 from fabric_forecast.horizon import ForecastOrigin, forecast_path
 
-UTC = UTC
+UTC: Any = UTC
 
 
 class FakeForecast:
     """A minimal ``MLForecast``-compatible object for alignment tests."""
 
     def __init__(self, steps: int, start: datetime) -> None:
-        """Build a fake that predicts ``steps`` hourly rows from ``start``."""
+        """Build a fake that predicts ``steps`` hourly rows from ``start``.
+
+        Args:
+            steps: Value passed as ``steps``.
+            start: Value passed as ``start``.
+        """
         self.steps = steps
         self.start = start
         self.models_ = {"champion": object()}
 
     def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
-        """Return hourly predictions from the configured start."""
+        """Return hourly predictions from the configured start.
+
+        Args:
+            h: Value passed as ``h``.
+            level: Value passed as ``level``.
+
+        Returns:
+            Result of ``predict``.
+        """
         del level
         rows: list[dict[str, Any]] = []
         for series in ("yellow", "green"):
