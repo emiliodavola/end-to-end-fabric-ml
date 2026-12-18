@@ -111,6 +111,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-18 | Shared tooling consolidation (#182) | `fabric_cli` is the single `fab` wrapper with timeout/retry for idempotent reads; month, capacity and interval helpers are shared; profile schedule/status paths come from `conf/<profile>.toml`; Environment publish logs elapsed time and rejects missing Environment folders. |
 | 2026-12-18 | Canonical window + batched ingest live (#180/#110/#104) | Uploaded `conf/window.json` and current `ingest.json`/`silver.json`/`gold.json` to the three lakehouse `_config` folders; republished all 9 dataplatform notebooks from `feat/dataplatform-reliability` (PR #185); each `_config` lists `window.json`. |
 | 2026-12-18 | Quality gates + config-derived sample live (#180/#105) | Uploaded updated `conf/ingest.json` (cast-null threshold) and `conf/silver.json` (validation sample/thresholds) to `lh_bronze`/`lh_silver` `_config`; republished all 9 dataplatform notebooks from `feat/dataplatform-quality-gates` (PR #186), including `Ingest_Bronze`, `Build_Silver` and `Validate_Silver`. |
+| 2026-12-18 | Silver build ledger config + notebook live (#180/#100) | Uploaded `conf/silver.json` with ledger/reset settings to `lh_silver/Files/_config/silver.json`; republished all 9 dataplatform notebooks from `feat/dataplatform-silver-ledger` (PR #187). `silver_build_ledger` is created/updated by the next `Build_Silver` run. |
 
 ## Environment layout (current)
 
@@ -132,7 +133,7 @@ conf/
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
   window.json       # canonical ingestion window (start_month, end_month); uploaded to each _config
   ingest.json       # bronze ingester config (services, keep_landing, reset_tables, quality)
-  silver.json       # silver config (services, target table, reset, validation sample/thresholds)
+  silver.json       # silver config (services, target table, reset/ledger, validation sample/thresholds)
   gold.json         # gold builder config (services, horizon, D_max, reset flag)
   forecast.json     # forecast config (splits A/B/C, cv, selection, h=675, product_horizon=672)
   forecast-requirements.in    # direct forecast stack dependencies
@@ -180,6 +181,7 @@ scripts/
   window_config.py  # load/validate the canonical ingestion window
   ingest_helpers.py # pure bronze ingestion audit-log row helpers (notebook mirrors)
   quality_helpers.py # silver validation settings and quality-gate threshold checks
+  silver_ledger.py  # per-month silver build ledger and skip/reset decision helpers
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
@@ -941,7 +943,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    uv run fab job run-status "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --id <id> --json
    ```
    Monitor `lh_silver/Files/_silver_log/progress.json`; the final `summary.json` must show
-   `processed: 90` and `failed: []`.
+   `processed: 90` and `failed: []`. `Build_Silver` keeps a `silver_build_ledger` row per
+   `(service, year_month)` with the bronze fingerprint (`row_count:etag`), silver row count and
+   `status` (`done`/`failed`); an unchanged `done` month with existing silver rows is skipped
+   (`skipped` summary), a changed/missing month or a month listed in `conf/silver.json`
+   `reset_months` is rebuilt, and `reset_table: true` drops the full target table. Ledger writes
+   are one batch per run and failed months remain resumable.
 6. **Validate silver** (~3 minutes):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Silver.Notebook" --json

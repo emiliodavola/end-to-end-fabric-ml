@@ -45,6 +45,7 @@ if not os.path.exists(CONFIG_PATH):
 TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
 )
+YEAR_MONTH_PATTERN: re.Pattern[str] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def validate_table_name(value: str) -> str:
@@ -119,6 +120,20 @@ for threshold_name, threshold_value in (
         raise ValueError(f"{threshold_name} must be between 0 and 1")
 target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
 reset_table: bool = bool(config.get("reset_table", False))
+ledger_raw: object = config.get("ledger", {})
+if not isinstance(ledger_raw, dict):
+    raise ValueError("silver.json ledger must be an object")
+ledger_config: dict[str, Any] = dict(ledger_raw)
+ledger_table: str = validate_table_name(str(ledger_config.get("table", "silver_build_ledger")))
+skip_unchanged: bool = bool(ledger_config.get("skip_unchanged", True))
+reset_months_raw: object = config.get("reset_months", [])
+if not isinstance(reset_months_raw, list):
+    raise ValueError("silver.json reset_months must be a list")
+reset_months: set[str] = set()
+for reset_value in reset_months_raw:
+    reset_month: str = str(reset_value).strip()
+    if not YEAR_MONTH_PATTERN.fullmatch(reset_month):
+        raise ValueError(f"invalid reset_months value: {reset_value!r}")
 
 if reset_table:
     spark.sql(f"DROP TABLE IF EXISTS {target_table}")
@@ -374,6 +389,97 @@ def write_errors() -> None:
         json.dump(failed, handle, indent=2)
 
 
+LEDGER_COLUMNS: list[str] = [
+    "service",
+    "year_month",
+    "source_fingerprint",
+    "row_count",
+    "status",
+    "updated_at",
+]
+ledger_entries: dict[tuple[str, str], dict[str, object]] = {}
+if spark.catalog.tableExists(ledger_table):
+    for ledger_row in spark.table(ledger_table).collect():
+        entry_data: dict[str, object] = ledger_row.asDict()
+        ledger_entries[
+            (str(entry_data.get("service", "")), str(entry_data.get("year_month", "")))
+        ] = entry_data
+ledger_dirty: bool = False
+
+
+def source_fingerprint(row_count: int, etag: str) -> str:
+    """Build the deterministic bronze source fingerprint.
+
+    Args:
+        row_count: Bronze row count for the service-month.
+        etag: Source ETag stored in bronze rows.
+
+    Returns:
+        The fingerprint string.
+    """
+    if row_count < 0:
+        raise ValueError("row_count must be non-negative")
+    return f"{row_count}:{etag.strip()}"
+
+
+def ledger_can_skip(
+    service: str, month: str, fingerprint: str, silver_row_count: int
+) -> bool:
+    """Return whether a service-month may be skipped using the ledger.
+
+    Args:
+        service: Service/channel name.
+        month: Month key, ``YYYY-MM``.
+        fingerprint: Current bronze source fingerprint.
+        silver_row_count: Existing silver rows for the service-month.
+
+    Returns:
+        True only for an unchanged done entry with existing silver rows.
+    """
+    if month in reset_months or silver_row_count <= 0:
+        return False
+    entry: dict[str, object] | None = ledger_entries.get((service, month))
+    return (
+        entry is not None
+        and str(entry.get("status", "")) == "done"
+        and str(entry.get("source_fingerprint", "")) == fingerprint
+    )
+
+
+def persist_ledger() -> None:
+    """Persist the accumulated ledger entries once per run."""
+    if not ledger_dirty:
+        return
+    ledger_rows: list[tuple[object, ...]] = [
+        (
+            service,
+            month,
+            str(entry.get("source_fingerprint", "")),
+            int(entry.get("row_count", 0) or 0),
+            str(entry.get("status", "")),
+            str(entry.get("updated_at", "")),
+        )
+        for (service, month), entry in sorted(ledger_entries.items())
+    ]
+    schema: str = (
+        "service string, year_month string, source_fingerprint string, "
+        "row_count long, status string, updated_at string"
+    )
+    new_ledger: DataFrame = spark.createDataFrame(ledger_rows, schema=schema)
+    if spark.catalog.tableExists(ledger_table):
+        existing_ledger: DataFrame = spark.table(ledger_table)
+        for column_name in LEDGER_COLUMNS:
+            if column_name not in existing_ledger.columns:
+                existing_ledger = existing_ledger.withColumn(column_name, F.lit(""))
+        keys: DataFrame = new_ledger.select("service", "year_month")
+        merged_ledger: DataFrame = existing_ledger.select(*LEDGER_COLUMNS).join(
+            keys, ["service", "year_month"], "left_anti"
+        ).unionByName(new_ledger.select(*LEDGER_COLUMNS))
+    else:
+        merged_ledger = new_ledger
+    merged_ledger.write.mode("overwrite").format("delta").saveAsTable(ledger_table)
+
+
 months: list[str] = month_range(start_month, end_month)
 processed: int = 0
 skipped: int = 0
@@ -381,7 +487,50 @@ failed: list[dict[str, str]] = []
 
 for month in months:
     write_progress(month)
+    month_fingerprints: dict[str, str] = {}
     try:
+        bronze_month_counts: dict[str, int] = {}
+        for service in services:
+            stats_row: Any = (
+                spark.read.table(f"{BRONZE_PREFIX}.bronze_{service}")
+                .where(F.col("year_month") == month)
+                .agg(F.count("*").alias("row_count"), F.max(F.col("_etag")).alias("etag"))
+                .first()
+            )
+            source_count: int = int(stats_row["row_count"] or 0)
+            bronze_month_counts[service] = source_count
+            month_fingerprints[service] = source_fingerprint(
+                source_count, str(stats_row["etag"] or "")
+            )
+        missing_bronze_services: list[str] = [
+            service for service, count in bronze_month_counts.items() if count <= 0
+        ]
+        if missing_bronze_services:
+            raise ValueError(
+                f"missing bronze rows for {month}: services={missing_bronze_services}"
+            )
+        silver_month_counts: dict[str, int] = {}
+        if spark.catalog.tableExists(target_table):
+            for count_row in (
+                spark.table(target_table)
+                .where(F.col("year_month") == month)
+                .groupBy("service")
+                .count()
+                .collect()
+            ):
+                silver_month_counts[str(count_row["service"])] = int(count_row["count"] or 0)
+        if skip_unchanged and all(
+            ledger_can_skip(
+                service,
+                month,
+                month_fingerprints.get(service, ""),
+                silver_month_counts.get(service, 0),
+            )
+            for service in services
+        ):
+            skipped += 1
+            print(f"SKIP {month} (ledger fingerprint unchanged)")
+            continue
         frames: list[DataFrame] = []
         missing_service_months: list[str] = []
         for service in services:
@@ -450,12 +599,39 @@ for month in months:
             .saveAsTable(target_table)
         )
         ensure_cdf(target_table)
+        ledger_updated_at: str = datetime.now(timezone.utc).isoformat()
+        silver_by_service: dict[str, int] = {
+            str(row["service"]): int(row["rows"] or 0) for row in quality_rows
+        }
+        for service in services:
+            ledger_entries[(service, month)] = {
+                "service": service,
+                "year_month": month,
+                "source_fingerprint": month_fingerprints.get(service, ""),
+                "row_count": silver_by_service.get(service, 0),
+                "status": "done",
+                "updated_at": ledger_updated_at,
+            }
+        ledger_dirty = True
         processed += 1
         print(f"OK {month} services={services}")
     except Exception as exc:
         failed.append({"month": month, "error": str(exc)})
+        failed_updated_at: str = datetime.now(timezone.utc).isoformat()
+        for service in services:
+            ledger_entries[(service, month)] = {
+                "service": service,
+                "year_month": month,
+                "source_fingerprint": month_fingerprints.get(service, ""),
+                "row_count": 0,
+                "status": "failed",
+                "updated_at": failed_updated_at,
+            }
+        ledger_dirty = True
         write_errors()
         print(f"FAIL {month}: {exc}")
+
+persist_ledger()
 
 summary: dict[str, object] = {
     "months": len(months),
