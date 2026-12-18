@@ -127,7 +127,7 @@ fabric/        # Fabric item definitions in Git format, one profile per workspac
 conf/          # dataplatform.toml, analytics.toml, window.json, manifest.csv, ingest.json,
                # silver.json, gold.json, forecast.json, forecast-requirements.{in,lock},
                # fabric-versions.json, reference/
-scripts/       # bootstrap, deploy, manifest, window_config, gold_helpers, ml_registry,
+scripts/       # bootstrap, deploy, manifest, window_config, ingest_helpers, gold_helpers, ml_registry,
                # schedule_forecast, versions, replay (ledger + slot planner), fabric_cli,
                # fabric_config, month_utils, capacity_utils, status, destroy, destroy_all,
                # dashboard, evaluate_intervals, check_conventions

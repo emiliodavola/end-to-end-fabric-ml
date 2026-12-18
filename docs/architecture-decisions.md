@@ -1081,6 +1081,7 @@ scripts/bootstrap.py    # workspace + lakehouses + schemas + ml/registry (idempo
 scripts/deploy.py       # fabric-cicd create-or-update + Environment wheel staging
 scripts/manifest.py     # regenerate conf/manifest.csv from conf/window.json (one HEAD per file)
 scripts/window_config.py # load/validate the canonical ingestion window
+scripts/ingest_helpers.py # pure bronze ingestion audit-log row helpers
 scripts/gold_helpers.py # pure gold config, month-grid and US-DST helpers
 scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
 scripts/schedule_forecast.py  # hourly Serve_Forecast schedule

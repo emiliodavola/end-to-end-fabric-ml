@@ -176,6 +176,7 @@ scripts/
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
   manifest.py       # regenerate conf/manifest.csv from conf/window.json (one HEAD per file)
   window_config.py  # load/validate the canonical ingestion window
+  ingest_helpers.py # pure bronze ingestion audit-log row helpers (notebook mirrors)
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
@@ -917,7 +918,9 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    uv run fab job run-status "ws_dataplatform_dev.Workspace/bronze.Folder/Ingest_Bronze.Notebook" --id <id> --json
    ```
    Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester
-   enables CDF on every `bronze_<service>` table as it creates it.
+   enables CDF on every `bronze_<service>` table as it creates it, checks each partition with
+   bounded reads, writes `bronze_ingest_log` once per run, and persists failed attempts with
+   `status='failed'` and a `reason`.
 5. **Build silver** (~61 minutes for 2019-02 → 2026-07):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --json
