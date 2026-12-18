@@ -22,6 +22,9 @@ status-all:
     uv run python scripts/status.py --profile dataplatform
     uv run python scripts/status.py --profile analytics
 
+upload-configs profile="dataplatform":
+    uv run python scripts/upload_configs.py --profile {{quote(profile)}}
+
 destroy profile="dataplatform" workspace="" *extra:
     uv run python scripts/destroy.py --profile {{quote(profile)}} --workspace {{quote(workspace)}} {{quote(extra)}}
 

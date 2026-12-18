@@ -130,7 +130,8 @@ conf/          # dataplatform.toml, analytics.toml, window.json, manifest.csv, i
 scripts/       # bootstrap, deploy, manifest, window_config, ingest_helpers, quality_helpers,
                # silver_ledger, gold_helpers, ml_registry, schedule_forecast, versions, replay
                # (ledger + slot planner), fabric_cli, fabric_config, month_utils, capacity_utils,
-               # status, destroy, destroy_all, dashboard, evaluate_intervals, check_conventions
+               # upload_configs, status, destroy, destroy_all, dashboard, evaluate_intervals,
+               # check_conventions
                # planned: ingest
 app/           # external Streamlit dashboard over the SQL endpoint
 Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lock
@@ -144,7 +145,7 @@ odd/tasks/     # ODD feature documents: analytics-consumer, august-replay, bug-s
                # shared-tooling
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
-justfile       # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
+justfile       # implemented: bootstrap | deploy | status | status-all | upload-configs | destroy | destroy-all | versions | test | lint
                # pending: ingest | replay | drill
 ```
 
@@ -179,6 +180,8 @@ uv run python scripts/versions.py               # Fabric platform version manife
 uv run python scripts/schedule_forecast.py      # hourly Serve_Forecast schedule
 uv run python scripts/schedule_forecast.py --item monitor   # hourly Monitor_Forecast schedule
 uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
+uv run python scripts/upload_configs.py --dry-run       # idempotent config/reference upload plan
+uv run python scripts/upload_configs.py                 # idempotent create-or-update upload
 uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
 uv run python scripts/destroy_all.py            # full Render + Fabric teardown plan; add --yes
 uv sync --frozen --group app
@@ -194,7 +197,7 @@ gh workflow run deploy-render.yml --ref main              # deploy dashboard to 
 `just` wrappers (install `just` first):
 
 ```bash
-just bootstrap|deploy|status|status-all|destroy|destroy-all|versions|test|lint
+just bootstrap|deploy|status|status-all|upload-configs|destroy|destroy-all|versions|test|lint
 ```
 
 `ingest`, `replay` and `drill` wait for their scripts.

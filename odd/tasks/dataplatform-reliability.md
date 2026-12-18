@@ -23,7 +23,7 @@ Branch: `feat/dataplatform-reliability`. Delivery: work-unit commits on this bra
 | T2 | S3 | inline | done | bounded Ingest_Bronze checks; one batched audit-log write; failed rows with reason; helper tests |
 | T3 | S4 | inline | done | `quality_helpers.py` config/thresholds; cast-null drift gate in Ingest; Build_Silver validity/zone gates; Validate_Silver validity/zone/duplicate gates + config sample; tests |
 | T4 | S5 | inline | done | `silver_build_ledger` fingerprints/status; unchanged-month skip; changed/failed rebuild; selective `reset_months`; helper/tests |
-| T5 | S6 | inline | pending | #108 |
+| T5 | S6 | inline | done | status dataplatform sections (manifest/ingest/validation/replay/counts), config-driven paths, explicit Fabric failures; `upload_configs.py` + just recipe + tests |
 | T6 | S7 | inline | pending | #103 |
 | T7 | S8 | inline | pending | docs/tests/full gates |
 
@@ -44,3 +44,5 @@ L6 (2026-12-18): live Fabric synchronization for T3 (#105) on `ws_dataplatform_d
 L7: T4 (#100) delivered: added `conf/silver.json` ledger config (`silver_build_ledger`, `skip_unchanged`) and `reset_months`; `scripts/silver_ledger.py` pure fingerprint/skip helpers; Build_Silver reads ledger, skips unchanged `done` months with existing silver rows, records `done`/`failed` rows per `(service, year_month)` with bronze `row_count:etag` fingerprints, rebuilds changed/failed/reset months and persists the ledger once per run. Tests and runbook/ADR/AGENTS updated.
 
 L8 (2026-12-18): live Fabric synchronization for T4 (#100) on `ws_dataplatform_dev`: uploaded updated `conf/silver.json` to `lh_silver/Files/_config/silver.json` (`ls` confirms); republished all 9 dataplatform notebooks with `scripts/deploy.py --profile dataplatform --types Notebook` (Published successfully). The next Build_Silver run creates/persists `silver_build_ledger`.
+
+L9: T5 (#108) delivered: `conf/dataplatform.toml` adds `[dataplatform_status]` paths and `[uploads]`; `conf/analytics.toml` adds `[uploads]`; `status.py` reports manifest coverage, ingest summary/progress, silver/gold validation, replay ledger/watermark/clock plus summary/progress, and silver/gold table/file-entry counts with explicit Fabric errors; `scripts/upload_configs.py` performs idempotent `fab cp -f` uploads, exposed via `just upload-configs`; tests and docs added.

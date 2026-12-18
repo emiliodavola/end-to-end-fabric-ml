@@ -8,6 +8,8 @@ temporary directory and parsed. A missing summary is reported as ``null``.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import sys
 import tempfile
@@ -17,6 +19,8 @@ from typing import Any
 
 import fabric_cli
 import fabric_config
+import window_config
+from month_utils import month_range
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -75,6 +79,40 @@ def job_runs(item_path: str, *, runner: fabric_cli.Runner | None = None) -> list
     return rows
 
 
+def _download_text(
+    workspace: str,
+    relative_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> str | None:
+    """Download a workspace-relative text file, returning ``None`` if absent.
+
+    Args:
+        workspace: Workspace display name.
+        relative_path: Path inside the workspace (``...Lakehouse/Files/...``).
+        runner: Subprocess runner.
+
+    Returns:
+        The file text, or ``None`` when the file does not exist.
+
+    Raises:
+        fabric_cli.FabricError: If the copy fails or the downloaded file cannot be read.
+    """
+    source: str = f"{workspace}.Workspace/{relative_path}"
+    if not fabric_cli.exists(source, runner=runner):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        destination: Path = Path(tmp) / Path(relative_path).name
+        proc: Any = fabric_cli.run_raw(["cp", source, str(destination), "-f"], runner=runner)
+        if proc.returncode != 0 or not destination.exists():
+            detail: str = (proc.stderr or proc.stdout).strip()
+            raise fabric_cli.FabricError(f"failed to download {source}: {detail}")
+        try:
+            return destination.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise fabric_cli.FabricError(f"failed to read downloaded file {source}") from exc
+
+
 def download_summary(
     workspace: str,
     summary_path: str | None = None,
@@ -82,9 +120,6 @@ def download_summary(
     runner: fabric_cli.Runner | None = None,
 ) -> dict[str, Any] | None:
     """Download and parse the serving summary.
-
-    Absence is distinguished from failure: a missing summary file returns
-    ``None``, while a failed download or malformed JSON raises.
 
     Args:
         workspace: Workspace display name that holds the analytics lakehouse.
@@ -111,26 +146,205 @@ def download_summary(
                 f"profile {DEFAULT_PROFILE!r} has no [status] summary configuration"
             )
         resolved_path = settings["summary_path"]
-    source: str = f"{workspace}.Workspace/{resolved_path}"
-    if not fabric_cli.exists(source, runner=runner):
+    raw: str | None = _download_text(workspace, resolved_path, runner=runner)
+    if raw is None:
         return None
-    with tempfile.TemporaryDirectory() as tmp:
-        destination: Path = Path(tmp) / "summary.json"
-        proc: Any = fabric_cli.run_raw(["cp", source, str(destination), "-f"], runner=runner)
-        if proc.returncode != 0 or not destination.exists():
-            detail: str = (proc.stderr or proc.stdout).strip()
-            raise fabric_cli.FabricError(f"failed to download serving summary {source}: {detail}")
-        try:
-            raw: str = destination.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise fabric_cli.FabricError(f"failed to read serving summary {source}") from exc
-        try:
-            payload: Any = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise fabric_cli.FabricError(f"serving summary {source} is not valid JSON") from exc
+    try:
+        payload: Any = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise fabric_cli.FabricError(f"serving summary {resolved_path} is not valid JSON") from exc
     if not isinstance(payload, dict):
-        raise fabric_cli.FabricError(f"serving summary {source} is not a JSON object")
+        raise fabric_cli.FabricError(f"serving summary {resolved_path} is not a JSON object")
     return dict(payload)
+
+
+def download_optional_json(
+    workspace: str,
+    relative_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> dict[str, Any] | None:
+    """Download an optional workspace JSON object.
+
+    Args:
+        workspace: Workspace display name.
+        relative_path: Workspace-relative JSON path.
+        runner: Subprocess runner.
+
+    Returns:
+        The parsed object, or ``None`` when absent.
+
+    Raises:
+        fabric_cli.FabricError: If download or JSON parsing fails.
+    """
+    raw: str | None = _download_text(workspace, relative_path, runner=runner)
+    if raw is None:
+        return None
+    try:
+        payload: Any = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise fabric_cli.FabricError(f"{relative_path} is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise fabric_cli.FabricError(f"{relative_path} is not a JSON object")
+    return dict(payload)
+
+
+def download_optional_csv(
+    workspace: str,
+    relative_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> list[dict[str, str]] | None:
+    """Download an optional workspace CSV file as string rows.
+
+    Args:
+        workspace: Workspace display name.
+        relative_path: Workspace-relative CSV path.
+        runner: Subprocess runner.
+
+    Returns:
+        The CSV rows, or ``None`` when absent.
+
+    Raises:
+        fabric_cli.FabricError: If download or CSV parsing fails.
+    """
+    raw: str | None = _download_text(workspace, relative_path, runner=runner)
+    if raw is None:
+        return None
+    try:
+        return [dict(row) for row in csv.DictReader(io.StringIO(raw, newline=""))]
+    except csv.Error as exc:
+        raise fabric_cli.FabricError(f"{relative_path} is not valid CSV") from exc
+
+
+def manifest_coverage(
+    workspace: str,
+    relative_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> dict[str, Any] | None:
+    """Report manifest status counts and coverage of the canonical window.
+
+    Args:
+        workspace: Workspace display name.
+        relative_path: Workspace-relative manifest CSV path.
+        runner: Subprocess runner.
+
+    Returns:
+        Coverage summary, or ``None`` when the manifest is absent.
+
+    Raises:
+        fabric_cli.FabricError: If download/parsing fails.
+    """
+    rows: list[dict[str, str]] | None = download_optional_csv(
+        workspace, relative_path, runner=runner
+    )
+    if rows is None:
+        return None
+    window: window_config.IngestionWindow = window_config.load_window()
+    expected_months: list[str] = month_range(window.start_month, window.end_month)
+    services: list[str] = sorted(
+        {str(row.get("service", "")).strip() for row in rows if str(row.get("service", "")).strip()}
+    )
+    statuses: dict[str, int] = {}
+    present: set[tuple[str, str]] = set()
+    for row in rows:
+        status: str = str(row.get("status", "")).strip()
+        statuses[status] = statuses.get(status, 0) + 1
+        if status == "present":
+            present.add(
+                (str(row.get("service", "")).strip(), str(row.get("year_month", "")).strip())
+            )
+    expected: set[tuple[str, str]] = {
+        (service, month) for service in services for month in expected_months
+    }
+    missing: list[tuple[str, str]] = sorted(expected - present)
+    per_service: dict[str, dict[str, Any]] = {
+        service: {
+            "present": sum(1 for item in present if item[0] == service),
+            "expected": len(expected_months),
+            "complete": all((service, month) in present for month in expected_months),
+        }
+        for service in services
+    }
+    return {
+        "rows": len(rows),
+        "statuses": statuses,
+        "window": {"start_month": window.start_month, "end_month": window.end_month},
+        "services": per_service,
+        "missing_count": len(missing),
+        "complete": not missing and bool(expected),
+    }
+
+
+def replay_status(
+    workspace: str,
+    config: dict[str, str],
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> dict[str, Any]:
+    """Report replay summary/progress and ledger/watermark/clock table presence.
+
+    Args:
+        workspace: Workspace display name.
+        config: Validated ``dataplatform_status`` settings.
+        runner: Subprocess runner.
+
+    Returns:
+        Replay state summary.
+    """
+    gold_path: str = f"{workspace}.Workspace/{config['gold_lakehouse_path']}"
+    tables: set[str] = fabric_cli.ls_names(f"{gold_path}/Tables/dbo", runner=runner)
+    summary: dict[str, Any] | None = download_optional_json(
+        workspace, config["replay_summary_path"], runner=runner
+    )
+    progress: dict[str, Any] | None = download_optional_json(
+        workspace, config["replay_progress_path"], runner=runner
+    )
+    ledger_counts: Any = None
+    if isinstance(summary, dict):
+        ledger_counts = summary.get("ledger")
+    if ledger_counts is None and isinstance(progress, dict):
+        ledger_counts = progress.get("ledger")
+    return {
+        "ledger": {
+            "table_present": "gold_replay_ledger" in tables,
+            "counts": ledger_counts,
+            "complete": summary.get("complete") if isinstance(summary, dict) else None,
+            "status": summary.get("status") if isinstance(summary, dict) else None,
+        },
+        "watermark": {"table_present": "gold_replay_watermark" in tables},
+        "clock": {"table_present": "gold_replay_clock" in tables},
+        "summary": summary,
+        "progress": progress,
+    }
+
+
+def lakehouse_counts(
+    workspace: str,
+    relative_path: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+) -> dict[str, Any]:
+    """Report table and top-level file-entry counts for a lakehouse.
+
+    Args:
+        workspace: Workspace display name.
+        relative_path: Workspace-relative lakehouse path.
+        runner: Subprocess runner.
+
+    Returns:
+        Counts and names for ``Tables/dbo`` and ``Files``.
+    """
+    base: str = f"{workspace}.Workspace/{relative_path}"
+    tables: list[str] = sorted(fabric_cli.ls_names(f"{base}/Tables/dbo", runner=runner))
+    files: list[str] = sorted(fabric_cli.ls_names(f"{base}/Files", runner=runner))
+    return {
+        "table_count": len(tables),
+        "file_count": len(files),
+        "tables": tables,
+        "files": files,
+    }
 
 
 def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[str, Any]:
@@ -152,6 +366,12 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
         status_config: dict[str, str] | None = fabric_config.status_settings(profile, CONFIG_DIR)
     except ValueError as exc:
         raise fabric_cli.FabricError(str(exc)) from exc
+    try:
+        dataplatform_config: dict[str, str] | None = fabric_config.dataplatform_status_settings(
+            profile, CONFIG_DIR
+        )
+    except ValueError as exc:
+        raise fabric_cli.FabricError(str(exc)) from exc
     report: dict[str, Any] = {
         "profile": profile,
         "workspace": workspace,
@@ -160,6 +380,11 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
         "schedule": [],
         "serving": None,
         "status_configured": status_config is not None,
+        "manifest": None,
+        "ingest": None,
+        "validations": None,
+        "replay": None,
+        "file_counts": None,
     }
     if not fabric_cli.exists(workspace_path, runner=runner):
         return report
@@ -172,6 +397,35 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
         report["serving"] = download_summary(
             workspace, status_config["summary_path"], runner=runner
         )
+    if dataplatform_config is not None:
+        report["manifest"] = manifest_coverage(
+            workspace, dataplatform_config["manifest_path"], runner=runner
+        )
+        report["ingest"] = {
+            "summary": download_optional_json(
+                workspace, dataplatform_config["ingest_summary_path"], runner=runner
+            ),
+            "progress": download_optional_json(
+                workspace, dataplatform_config["ingest_progress_path"], runner=runner
+            ),
+        }
+        report["validations"] = {
+            "silver": download_optional_json(
+                workspace, dataplatform_config["silver_validation_path"], runner=runner
+            ),
+            "gold": download_optional_json(
+                workspace, dataplatform_config["gold_validation_path"], runner=runner
+            ),
+        }
+        report["replay"] = replay_status(workspace, dataplatform_config, runner=runner)
+        report["file_counts"] = {
+            "silver": lakehouse_counts(
+                workspace, dataplatform_config["silver_lakehouse_path"], runner=runner
+            ),
+            "gold": lakehouse_counts(
+                workspace, dataplatform_config["gold_lakehouse_path"], runner=runner
+            ),
+        }
     return report
 
 
@@ -205,6 +459,52 @@ def render(report: dict[str, Any]) -> str:
             lines.append(f"lag_alert: {serving.get('lag_alert', 'unknown')}")
         else:
             lines.append("serving: unknown (summary not found)")
+    manifest: Any = report.get("manifest")
+    if isinstance(manifest, dict):
+        lines.append(
+            f"manifest: complete={manifest.get('complete')} rows={manifest.get('rows')} "
+            f"missing={manifest.get('missing_count')} statuses={manifest.get('statuses')}"
+        )
+    elif report.get("manifest") is None and report.get("status_configured") is False:
+        lines.append("manifest: unknown")
+    ingest: Any = report.get("ingest")
+    if isinstance(ingest, dict):
+        summary: Any = ingest.get("summary")
+        if isinstance(summary, dict):
+            lines.append(
+                f"ingest: {summary.get('status', 'unknown')} processed={summary.get('processed')} "
+                f"skipped={summary.get('skipped')} failed={summary.get('failed')}"
+            )
+        else:
+            lines.append("ingest: unknown (summary not found)")
+    validations: Any = report.get("validations")
+    if isinstance(validations, dict):
+        for name in ("silver", "gold"):
+            payload: Any = validations.get(name)
+            status_text: str = (
+                str(payload.get("status", "unknown")) if isinstance(payload, dict) else "unknown"
+            )
+            lines.append(f"{name} validation: {status_text}")
+    replay: Any = report.get("replay")
+    if isinstance(replay, dict):
+        ledger: Any = replay.get("ledger", {})
+        watermark: Any = replay.get("watermark", {})
+        clock: Any = replay.get("clock", {})
+        lines.append(
+            "replay: ledger table="
+            f"{ledger.get('table_present')} counts={ledger.get('counts')} "
+            f"complete={ledger.get('complete')}; watermark table="
+            f"{watermark.get('table_present')}; clock table={clock.get('table_present')}"
+        )
+    counts: Any = report.get("file_counts")
+    if isinstance(counts, dict):
+        silver_counts: Any = counts.get("silver", {})
+        gold_counts: Any = counts.get("gold", {})
+        lines.append(
+            f"files: silver tables={silver_counts.get('table_count')} "
+            f"entries={silver_counts.get('file_count')}; gold tables="
+            f"{gold_counts.get('table_count')} entries={gold_counts.get('file_count')}"
+        )
     return "\n".join(lines)
 
 

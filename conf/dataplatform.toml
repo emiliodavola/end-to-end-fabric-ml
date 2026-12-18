@@ -37,3 +37,31 @@ default_item = "replay"
 
 [scheduling.items]
 replay = "ops.Folder/Replay_Month.Notebook"
+
+[dataplatform_status]
+manifest_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv"
+ingest_summary_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_ingest_log/bulk_summary.json"
+ingest_progress_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_ingest_log/progress.json"
+silver_validation_path = "silver.Folder/lh_silver.Lakehouse/Files/_validation/silver_validation.json"
+gold_validation_path = "gold.Folder/lh_gold.Lakehouse/Files/_validation/gold_validation.json"
+replay_summary_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/summary.json"
+replay_progress_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/progress.json"
+silver_lakehouse_path = "silver.Folder/lh_silver.Lakehouse"
+gold_lakehouse_path = "gold.Folder/lh_gold.Lakehouse"
+
+[uploads]
+lh_bronze = [
+  { source = "conf/manifest.csv", target = "Files/_config/manifest.csv" },
+  { source = "conf/window.json", target = "Files/_config/window.json" },
+  { source = "conf/ingest.json", target = "Files/_config/ingest.json" },
+]
+lh_silver = [
+  { source = "conf/window.json", target = "Files/_config/window.json" },
+  { source = "conf/silver.json", target = "Files/_config/silver.json" },
+]
+lh_gold = [
+  { source = "conf/window.json", target = "Files/_config/window.json" },
+  { source = "conf/gold.json", target = "Files/_config/gold.json" },
+  { source = "conf/reference/tlc_codes.csv", target = "Files/reference/tlc_codes.csv" },
+  { source = "conf/reference/taxi_zone_lookup.csv", target = "Files/reference/taxi_zone_lookup.csv" },
+]
