@@ -944,8 +944,10 @@ rebuilds remains a documented follow-up.
 - **Dependabot** — monthly `uv` and `github-actions` updates in `.github/dependabot.yml`.
 - **pre-commit** — runs ruff, gitleaks and hygiene hooks and blocks commits to `main`/`master`
 - **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
-  mypy, pytest and the dependency audit on every pull request and `main` push, plus a `Secret scan`
-  job over the full history; it needs no Azure/Fabric credentials.
+  mypy, pytest and the dependency audit on every pull request and `main` push. An
+  `App dependency tests` job syncs `uv sync --frozen --group app` and runs the dashboard/Streamlit
+  tests without the forecast group; a `Secret scan` job covers the full history. It needs no
+  Azure/Fabric credentials.
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
 - `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
   runtime-sensitive `datetime.UTC`); mypy still excludes it.
