@@ -58,7 +58,8 @@ def test_prepare_replay_splits_the_month_into_slot_chunks() -> None:
     """The notebook downloads the official files and partitions by slot label."""
     source: str = text("Prepare_Replay")
     assert "d37ci6vzurychx.cloudfront.net/trip-data" in source
-    assert 'partitionBy("slice_label")' in source
+    assert 'partitionBy("slice_day")' in source
+    assert "slice_day" in source
     assert "Files/_replay" in source
     assert "prepare_summary_" in source
 

@@ -24,8 +24,8 @@ Branch: `feat/dataplatform-reliability`. Delivery: work-unit commits on this bra
 | T3 | S4 | inline | done | `quality_helpers.py` config/thresholds; cast-null drift gate in Ingest; Build_Silver validity/zone gates; Validate_Silver validity/zone/duplicate gates + config sample; tests |
 | T4 | S5 | inline | done | `silver_build_ledger` fingerprints/status; unchanged-month skip; changed/failed rebuild; selective `reset_months`; helper/tests |
 | T5 | S6 | inline | done | status dataplatform sections (manifest/ingest/validation/replay/counts), config-driven paths, explicit Fabric failures; `upload_configs.py` + just recipe + tests |
-| T6 | S7 | inline | pending | #103 |
-| T7 | S8 | inline | pending | docs/tests/full gates |
+| T6 | S7 | inline | done | replay day-partition batching + Replay_Month coalesce; Maintenance notebook OPTIMIZE/VACUUM retention 168h + numFiles/size summary; status reads summary; command/recipe/tests |
+| T7 | S8 | inline | done | docs/tests/full gates; 569 passed, conventions/ruff/format/mypy clean |
 
 ## Log
 
@@ -48,3 +48,5 @@ L8 (2026-12-18): live Fabric synchronization for T4 (#100) on `ws_dataplatform_d
 L9: T5 (#108) delivered: `conf/dataplatform.toml` adds `[dataplatform_status]` paths and `[uploads]`; `conf/analytics.toml` adds `[uploads]`; `status.py` reports manifest coverage, ingest summary/progress, silver/gold validation, replay ledger/watermark/clock plus summary/progress, and silver/gold table/file-entry counts with explicit Fabric errors; `scripts/upload_configs.py` performs idempotent `fab cp -f` uploads, exposed via `just upload-configs`; tests and docs added.
 
 L10 (2026-12-18): live Fabric synchronization for T5 (#108): ran `scripts/upload_configs.py` for dataplatform (9 files incl. reference) and analytics (1 forecast config); `fab ls` confirmed all configs/reference present. Republished all 9 dataplatform notebooks and all 5 analytics notebooks with `scripts/deploy.py --types Notebook` (both Published). `status.py --profile dataplatform --json` confirmed live manifest/ingest/validation/replay/file-count sections; no jobs executed.
+
+L11: T6 (#103) delivered: `Prepare_Replay` writes day-batched `slice_day` partitions with repartition; `Replay_Month` reads old and new layouts and coalesces silver/gold appends; new `fabric/dataplatform/ops/Maintenance.Notebook` runs OPTIMIZE + VACUUM RETAIN 168 HOURS (explicit >=168 floor, DRY_RUN/RUN_VACUUM), records `numFiles`/`sizeInBytes` in `_maintenance_log/summary.json`, surfaced by status; `scripts/maintenance.py` + `just maintenance`; helpers and tests added; runbook/ADR/AGENTS/docs updated. T7 docs/tests/full gates validated.

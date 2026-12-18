@@ -442,9 +442,15 @@ def prepare_service(service: str) -> dict[str, Any]:
         .withColumn("_ingested_at", F.lit(datetime.now(timezone.utc).isoformat()))
         .withColumn("_batch_id", F.lit(f"{service}-{MONTH}-{uuid.uuid4().hex[:8]}"))
         .withColumn("slice_label", slot_label(F.col(pickup), SLICE_MINUTES))
+        .withColumn("slice_day", F.substring(F.col("slice_label"), 1, 10))
     )
     target: str = f"{REPLAY_ROOT}/{service}"
-    enriched.write.mode("overwrite").partitionBy("slice_label").parquet(target)
+    (
+        enriched.repartition(F.col("slice_day"))
+        .write.mode("overwrite")
+        .partitionBy("slice_day")
+        .parquet(target)
+    )
     rows: int = enriched.count()
     slots: int = enriched.select("slice_label").distinct().count()
     return {
