@@ -26,7 +26,8 @@ def test_monitor_notebook_uses_the_library_and_the_tables() -> None:
     assert "gold_monitoring" in text
     assert "forecast_monitoring_baseline" in text
     assert "AlertPolicy" in text
-    assert "retrain_decision" in text
+    assert "evaluate_monitoring_run" in text
+    assert "load_monitoring_predictions" in text
     assert "MONITORING_SCHEMA" in text
 
 
@@ -38,8 +39,7 @@ def test_monitor_notebook_declares_the_environment_block() -> None:
 
 
 def test_monitor_notebook_appends_windows_without_rewriting_history() -> None:
-    """The MERGE inserts new windows only and keeps historical alert rows unchanged."""
+    """The notebook delegates the insert-only MERGE to the library."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "WHEN NOT MATCHED THEN INSERT *" in text
+    assert "write_monitoring_table" in text
     assert "WHEN MATCHED THEN UPDATE SET *" not in text
-    assert "latest_evaluated" in text

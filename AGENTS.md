@@ -33,6 +33,11 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
     renamed, update the `justfile` and the documented commands in the same pull request;
     `tests/test_justfile.py` guards that every wrapped script exists.
+15. **No functions or classes in Fabric notebooks.** Keep `fabric/**/notebook-content.py` as thin
+    parameters, imports and top-level entrypoints; shared helpers, business logic and adapters
+    belong in `src/fabric_forecast` (or another shared wheel), not in the notebook. Do not add
+    `def` or `class` declarations to a notebook. Existing notebook-local definitions are tracked
+    for migration in #191; `scripts/check_conventions.py` enforcement will land with that refactor.
 
 ## Git workflow
 
@@ -106,6 +111,12 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
   in `forecast_monitoring_baseline`; incomplete windows raise a completeness signal, not a model
   alert. The retraining trigger is persisted with its context and dispatched by the CLI/schedule,
   never by a portal click.
+- **Hourly reads are pushed into Spark before collection.** `Serve_Forecast` filters
+  `forecast_interval_residuals` by the active `model_version`/`interval_method` and selects only the
+  bootstrap columns before `toPandas()`; `Monitor_Forecast` applies the 35-day cutoff, the lag-7
+  lookback, the series and level/variant filters and column pruning in Spark. Notebook orchestration
+  phases live in `fabric_forecast.orchestration` with behavioral tests using fake Spark/MLflow
+  adapters; persisted output schemas and interval/monitoring math are unchanged.
 - **`fab mklink` needs `-f` headless.** Without it the CLI looks for a Windows console and fails;
   the shortcut is created with `--type oneLake --target <relative path> -f`.
 - **A stale gold table makes the forecast lag.** The serving job computes `H = f + 3h` from the last
@@ -139,10 +150,10 @@ Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lo
 render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
-odd/tasks/     # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
-               # dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown,
-               # gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment,
-               # shared-tooling
+odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
+               # august-replay, bug-sweep, dashboard-refresh, dataplatform-profile,
+               # dataplatform-reliability, full-teardown, gold-layer, hourly-forecast,
+               # interval-calibration, monitoring, render-deployment, shared-tooling
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
 justfile       # implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint

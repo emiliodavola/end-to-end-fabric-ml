@@ -39,6 +39,15 @@ from mlforecast import flavor as mlforecast_flavor
 from fabric_forecast.config import ForecastConfig, load_forecast_config
 from fabric_forecast.horizon import ForecastOrigin
 from fabric_forecast.job import run_hourly_job
+from fabric_forecast.orchestration import (
+    build_failure_summary,
+    build_serving_issued_summary,
+    build_serving_skip_summary,
+    load_serving_calibration,
+    load_summary_json,
+    select_serving_configuration,
+    write_summary_json,
+)
 from fabric_forecast.series import (
     assert_missing_hours,
     build_model_series,
@@ -82,8 +91,7 @@ def write_summary(payload: dict[str, Any]) -> None:
     Args:
         payload: Summary payload.
     """
-    with open(f"{RESULT_DIR}/summary.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
+    write_summary_json(f"{RESULT_DIR}/summary.json", payload)
 
 
 def read_train_summary() -> dict[str, Any]:
@@ -92,10 +100,7 @@ def read_train_summary() -> dict[str, Any]:
     Returns:
         The parsed summary, or an empty mapping when it does not exist.
     """
-    if not os.path.exists(TRAIN_SUMMARY_PATH):
-        return {}
-    with open(TRAIN_SUMMARY_PATH, encoding="utf-8") as handle:
-        return json.load(handle)
+    return load_summary_json(TRAIN_SUMMARY_PATH)
 
 
 def read_replay_clock() -> tuple[str | None, datetime | None]:
@@ -357,13 +362,15 @@ def main() -> dict[str, Any]:
     """
     config: ForecastConfig = load_forecast_config(CONFIG_PATH)
     train_summary: dict[str, Any] = read_train_summary()
-    champion: dict[str, Any] = train_summary.get("champion", {})
-    model_uri: str = str(champion.get("model_uri") or DEFAULT_MODEL_URI)
-    reconciliation_method: str = str(
-        champion.get("reconciliation")
-        or train_summary.get("reconciliation")
-        or DEFAULT_RECONCILIATION
+    selection = select_serving_configuration(
+        train_summary,
+        default_model_uri=DEFAULT_MODEL_URI,
+        default_reconciliation=DEFAULT_RECONCILIATION,
     )
+    model_uri: str = selection.model_uri
+    reconciliation_method: str = selection.reconciliation
+    serving_version: str = selection.serving_version
+    interval_method: str = selection.interval_method
     gold: pd.DataFrame = (
         spark.read.table(HOURLY_TABLE)
         .select("service", "pickup_hour", "trips")
@@ -387,19 +394,17 @@ def main() -> dict[str, Any]:
     ensure_watermark_columns()
     existing: Watermark | None = read_watermark(origin_sql)
     if not FORCE_REISSUE and watermark_decision(existing, now) == "skip":
-        skipped: dict[str, Any] = {
-            "status": "skipped",
-            "origin": origin_sql,
-            "data_through": last_finalized.isoformat(),
-            "clock_source": clock_source,
-            "issued_wall_at": wall_now.isoformat(),
-            "reason": "origin already issued or a live lease is held",
-            "existing_status": None if existing is None else existing.status,
-            "lease_owner": None if existing is None else existing.lease_owner,
-            "lease_until": None if existing is None else existing.lease_until,
-            "run_id": run_id,
-            "finished_at": now.isoformat(),
-        }
+        skipped: dict[str, Any] = build_serving_skip_summary(
+            reason="origin already issued or a live lease is held",
+            origin_sql=origin_sql,
+            last_finalized=last_finalized,
+            clock_source=clock_source,
+            issued_wall_at=wall_now,
+            run_id=run_id,
+            now=now,
+            existing=existing,
+            include_existing=True,
+        )
         write_summary(skipped)
         return skipped
 
@@ -415,16 +420,17 @@ def main() -> dict[str, Any]:
         issued_wall_at=wall_now,
     )
     if not claim_watermark(running, force=FORCE_REISSUE):
-        skipped = {
-            "status": "skipped",
-            "origin": origin_sql,
-            "data_through": last_finalized.isoformat(),
-            "clock_source": clock_source,
-            "issued_wall_at": wall_now.isoformat(),
-            "reason": "another run claimed this origin lease",
-            "run_id": run_id,
-            "finished_at": now.isoformat(),
-        }
+        skipped = build_serving_skip_summary(
+            reason="another run claimed this origin lease",
+            origin_sql=origin_sql,
+            last_finalized=last_finalized,
+            clock_source=clock_source,
+            issued_wall_at=wall_now,
+            run_id=run_id,
+            now=now,
+            existing=None,
+            include_existing=False,
+        )
         write_summary(skipped)
         return skipped
     try:
@@ -440,28 +446,16 @@ def main() -> dict[str, Any]:
         ]
         if not new_rows.empty:
             model.update(new_rows, validate_new_data=True)
-        serving_version: str = str(champion.get("registered_version") or "")
-        summary_method: str = str(train_summary.get("interval_method") or "")
-        interval_method: str = summary_method or "legacy"
-        interval_residuals: pd.DataFrame | None = None
-        calibration_run_id: str | None = None
-        calibration: pd.DataFrame
-        if interval_method == "origin_bootstrap_v1":
-            calibration = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])
-            if spark.catalog.tableExists(INTERVAL_RESIDUALS_TABLE):
-                residual_table: pd.DataFrame = spark.read.table(
-                    INTERVAL_RESIDUALS_TABLE
-                ).toPandas()
-                selected: pd.DataFrame = residual_table.loc[
-                    (residual_table["model_version"].astype(str) == serving_version)
-                    & (residual_table["interval_method"].astype(str) == interval_method)
-                ].copy()
-                if not selected.empty:
-                    interval_residuals = selected
-                    calibration_run_id = str(selected["run_id"].iloc[0])
-        else:
-            calibration = spark.read.table(CALIBRATION_TABLE).toPandas()
-            calibration["ds"] = pd.to_datetime(calibration["ds"], utc=True)
+        calibration_state = load_serving_calibration(
+            spark,
+            interval_method=interval_method,
+            serving_version=serving_version,
+            residuals_table=INTERVAL_RESIDUALS_TABLE,
+            calibration_table=CALIBRATION_TABLE,
+        )
+        calibration: pd.DataFrame = calibration_state.calibration
+        interval_residuals: pd.DataFrame | None = calibration_state.interval_residuals
+        calibration_run_id: str | None = calibration_state.calibration_run_id
         result = run_hourly_job(
             model,
             series,
@@ -492,31 +486,22 @@ def main() -> dict[str, Any]:
             issued_wall_at=wall_now,
         )
         write_watermark(issued, require_owner=True)
-        level_counts: dict[str, int] = {
-            str(key): int(value)
-            for key, value in result.predictions.groupby("level").size().items()
-        }
-        summary: dict[str, Any] = {
-            "status": "issued",
-            "origin": origin_sql,
-            "data_through": last_finalized.isoformat(),
-            "issued_at": now.isoformat(),
-            "issued_wall_at": wall_now.isoformat(),
-            "clock_source": clock_source,
-            "clock_now": now.isoformat(),
-            "lag_minutes": issued.lag_minutes,
-            "lag_alert": issued.lag_minutes > LAG_ALERT_MINUTES,
-            "run_id": run_id,
-            "model_uri": model_uri,
-            "reconciliation": reconciliation_method,
-            "interval_method": interval_method,
-            "calibration_run_id": calibration_run_id,
-            "rows": len(result.predictions),
-            "missing_hours": missing_counts,
-            "level_counts": level_counts,
-            "series": int(result.predictions["series"].nunique()),
-            "finished_at": datetime.now(timezone.utc).isoformat(),
-        }
+        summary: dict[str, Any] = build_serving_issued_summary(
+            origin_sql=origin_sql,
+            last_finalized=last_finalized,
+            issued_at=now,
+            issued_wall_at=wall_now,
+            clock_source=clock_source,
+            issued=issued,
+            lag_alert_minutes=LAG_ALERT_MINUTES,
+            run_id=run_id,
+            model_uri=model_uri,
+            reconciliation=reconciliation_method,
+            interval_method=interval_method,
+            calibration_run_id=calibration_run_id,
+            predictions=result.predictions,
+            missing_counts=missing_counts,
+        )
         write_summary(summary)
         return summary
     except Exception as exc:
@@ -534,14 +519,12 @@ def main() -> dict[str, Any]:
                 ),
                 require_owner=True,
             )
-        failure: dict[str, Any] = {
-            "status": "failed",
-            "origin": origin_sql,
-            "data_through": last_finalized.isoformat(),
-            "error": str(exc),
-            "run_id": run_id,
-            "finished_at": datetime.now(timezone.utc).isoformat(),
-        }
+        failure: dict[str, Any] = build_failure_summary(
+            exc,
+            origin_sql=origin_sql,
+            data_through=last_finalized.isoformat(),
+            run_id=run_id,
+        )
         write_summary(failure)
         raise
 
@@ -550,11 +533,7 @@ try:
     result: dict[str, Any] = main()
     print(json.dumps(result, indent=2, default=str))
 except Exception as exc:
-    failure: dict[str, Any] = {
-        "status": "failed",
-        "error": str(exc),
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-    }
+    failure: dict[str, Any] = build_failure_summary(exc)
     write_summary(failure)
     print(json.dumps(failure, indent=2, default=str))
     raise
