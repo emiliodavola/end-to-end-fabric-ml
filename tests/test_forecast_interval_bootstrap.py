@@ -17,7 +17,14 @@ BASE: dict[str, float] = {"yellow": 100.0, "green": 10.0, "fhv": 50.0, "fhvhv": 
 
 
 def hourly_points(hours: int) -> pd.DataFrame:
-    """Build reconciled hourly points for the total and the four channels."""
+    """Build reconciled hourly points for the total and the four channels.
+
+    Args:
+        hours: Value passed as ``hours``.
+
+    Returns:
+        Result of ``hourly_points``.
+    """
     start: pd.Timestamp = pd.Timestamp("2026-08-01", tz="UTC")
     rows: list[dict[str, object]] = []
     for service in SERVICES:
@@ -36,7 +43,16 @@ def hourly_points(hours: int) -> pd.DataFrame:
 
 
 def residual_frame(origins: int, hours: int, *, vary: bool = True) -> pd.DataFrame:
-    """Build synthetic origin residuals varying by hour-of-day and horizon."""
+    """Build synthetic origin residuals varying by hour-of-day and horizon.
+
+    Args:
+        origins: Value passed as ``origins``.
+        hours: Value passed as ``hours``.
+        vary: Value passed as ``vary``.
+
+    Returns:
+        Result of ``residual_frame``.
+    """
     rows: list[dict[str, object]] = []
     base_origin: pd.Timestamp = pd.Timestamp("2026-01-04", tz="UTC")
     for origin in range(origins):

@@ -195,7 +195,12 @@ def validate_predictions(
 
 
 def _validate_levels(frame: pd.DataFrame, product_horizon: int = DEFAULT_PRODUCT_HORIZON) -> None:
-    """Check each level's ``h`` range and non-negative points."""
+    """Check each level's ``h`` range and non-negative points.
+
+    Args:
+        frame: Input frame.
+        product_horizon: Value passed as ``product_horizon``.
+    """
     for level, max_h in level_max_h(product_horizon).items():
         subset: pd.DataFrame = frame.loc[frame["level"] == level]
         if subset.empty:
@@ -208,7 +213,11 @@ def _validate_levels(frame: pd.DataFrame, product_horizon: int = DEFAULT_PRODUCT
 
 
 def _validate_variants(frame: pd.DataFrame) -> None:
-    """Check that reconciled rows name a method and base rows do not."""
+    """Check that reconciled rows name a method and base rows do not.
+
+    Args:
+        frame: Input frame.
+    """
     reconciled: pd.DataFrame = frame.loc[frame["variant"] == "reconciled"]
     unknown: set[str] = set(reconciled["reconciliation"].dropna().astype(str))
     if not unknown <= set(VALID_RECONCILIATIONS):
@@ -221,7 +230,11 @@ def _validate_variants(frame: pd.DataFrame) -> None:
 
 
 def _validate_intervals(frame: pd.DataFrame) -> None:
-    """Check non-negativity, ordering, containment and finite bounds."""
+    """Check non-negativity, ordering, containment and finite bounds.
+
+    Args:
+        frame: Input frame.
+    """
     point: np.ndarray = frame["y_hat"].to_numpy(dtype=float)
     if not bool(np.isfinite(point).all()):
         raise ValueError("the point forecast has non-finite values")
@@ -249,7 +262,11 @@ def _validate_intervals(frame: pd.DataFrame) -> None:
 
 
 def _validate_coherence(frame: pd.DataFrame) -> None:
-    """Check cross-sectional and temporal point coherence for reconciled rows."""
+    """Check cross-sectional and temporal point coherence for reconciled rows.
+
+    Args:
+        frame: Input frame.
+    """
     reconciled: pd.DataFrame = frame.loc[frame["variant"] == "reconciled"]
     if reconciled.empty:
         return
@@ -289,7 +306,11 @@ def _validate_coherence(frame: pd.DataFrame) -> None:
 
 
 def _validate_windows(frame: pd.DataFrame) -> None:
-    """Check the target window length and timezone awareness."""
+    """Check the target window length and timezone awareness.
+
+    Args:
+        frame: Input frame.
+    """
     for level, hours in LEVEL_HOURS.items():
         subset: pd.DataFrame = frame.loc[frame["level"] == level]
         if subset.empty:
@@ -304,7 +325,11 @@ def _validate_windows(frame: pd.DataFrame) -> None:
 
 
 def _validate_keys(frame: pd.DataFrame) -> None:
-    """Check the declared grain is unique."""
+    """Check the declared grain is unique.
+
+    Args:
+        frame: Input frame.
+    """
     duplicated: pd.Series = frame.duplicated(subset=list(KEY_COLUMNS), keep=False)
     if duplicated.any():
         raise ValueError("duplicate rows for (origin, series, level, h, variant, reconciliation)")

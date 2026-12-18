@@ -80,7 +80,14 @@ ORIGIN: str = "2026-08-01 04:00:00"
 
 
 def _engine(tmp_path: Path) -> Engine:
-    """Build a SQLite fixture with UTC target bounds and New York local actuals."""
+    """Build a SQLite fixture with UTC target bounds and New York local actuals.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+
+    Returns:
+        Result of ``_engine``.
+    """
     engine: Engine = create_engine(f"sqlite:///{tmp_path / 'intervals.db'}")
     with engine.begin() as connection:
         connection.execute(text(PREDICTIONS_DDL))
@@ -116,7 +123,11 @@ def _engine(tmp_path: Path) -> Engine:
 def test_load_evaluation_frame_aligns_utc_bounds_to_new_york_local(
     tmp_path: Path,
 ) -> None:
-    """UTC target bounds join to the New York local pickup hours, not a 4h shift."""
+    """UTC target bounds join to the New York local pickup hours, not a 4h shift.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _engine(tmp_path)
     frame: pd.DataFrame = evaluate_intervals.load_evaluation_frame(
         engine, schema="main", origin=ORIGIN
@@ -136,7 +147,11 @@ def test_load_evaluation_frame_aligns_utc_bounds_to_new_york_local(
 
 
 def test_load_evaluation_frame_empty_without_overlap(tmp_path: Path) -> None:
-    """No actual rows in the local window yield the stable empty frame."""
+    """No actual rows in the local window yield the stable empty frame.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _engine(tmp_path)
     with engine.begin() as connection:
         connection.execute(text("DELETE FROM gold_demand_hourly"))
@@ -161,7 +176,11 @@ def test_missing_bounds_raise_a_clear_error() -> None:
 def test_load_evaluation_frame_pushes_origin_filter_and_validates_schema(
     tmp_path: Path,
 ) -> None:
-    """The origin filter is a SQL predicate and an unsafe schema is rejected."""
+    """The origin filter is a SQL predicate and an unsafe schema is rejected.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     engine: Engine = _engine(tmp_path)
     statements: list[str] = _capture_sql(engine)
     frame: pd.DataFrame = evaluate_intervals.load_evaluation_frame(
@@ -179,7 +198,12 @@ def test_main_rejects_invalid_schema_before_connecting(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An invalid schema fails before any SQL endpoint connection is attempted."""
+    """An invalid schema fails before any SQL endpoint connection is attempted.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
     monkeypatch.setenv("FABRIC_SQL_SCHEMA", "bad schema")
     exit_code: int = evaluate_intervals.main([])
     captured: Any = capsys.readouterr()

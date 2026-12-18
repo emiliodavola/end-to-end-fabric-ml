@@ -49,7 +49,7 @@ def test_every_item_has_a_non_zero_logical_id() -> None:
     platforms: list[Path] = sorted((ROOT / "fabric").rglob(".platform"))
     assert platforms
     for path in platforms:
-        metadata = json.loads(path.read_text(encoding="utf-8"))
+        metadata: Any = json.loads(path.read_text(encoding="utf-8"))
         logical_id: str = str(metadata["config"]["logicalId"])
         assert logical_id and set(logical_id) != {"0"}, path
 

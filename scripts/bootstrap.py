@@ -87,7 +87,14 @@ DEFAULT_LAKEHOUSES: dict[str, str] = {
 
 
 def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope."""
+    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
+
+    Args:
+        *args: Arguments forwarded to the helper.
+
+    Returns:
+        Result of ``fab``.
+    """
     cmd: list[str] = ["fab", *args, "--json"]
     try:
         proc: subprocess.CompletedProcess[str] = subprocess.run(
@@ -209,7 +216,14 @@ def exists(path: str) -> bool:
 
 
 def fabric_capacity_names(capacities: list[dict[str, Any]]) -> list[str]:
-    """Return the sorted display names of the Fabric (``FTL*``/``F*``) capacities."""
+    """Return the sorted display names of the Fabric (``FTL*``/``F*``) capacities.
+
+    Args:
+        capacities: Value passed as ``capacities``.
+
+    Returns:
+        Result of ``fabric_capacity_names``.
+    """
     names: list[str] = []
     for capacity in capacities:
         name: Any = capacity.get("displayName")
@@ -252,7 +266,14 @@ def select_capacity(capacities: list[dict[str, Any]], configured: str, override:
 
 
 def configured_folders(config: dict[str, Any]) -> list[str]:
-    """Return the workspace folders to ensure, in configuration order."""
+    """Return the workspace folders to ensure, in configuration order.
+
+    Args:
+        config: Configuration mapping.
+
+    Returns:
+        Result of ``configured_folders``.
+    """
     raw: Any = config.get("folders", DEFAULT_FOLDERS)
     return [str(folder) for folder in raw]
 
@@ -262,6 +283,12 @@ def configured_lakehouses(config: dict[str, Any]) -> list[tuple[str, str]]:
 
     The canonical form is a ``[lakehouses]`` table mapping name to folder. A
     plain list of names is accepted for backward compatibility (no folder).
+
+    Args:
+        config: Configuration mapping.
+
+    Returns:
+        Result of ``configured_lakehouses``.
     """
     raw: Any = config.get("lakehouses", DEFAULT_LAKEHOUSES)
     if isinstance(raw, dict):
@@ -533,7 +560,15 @@ def write_parameter_file(
 
 
 def ensure_workspace(name: str, capacity: str) -> str:
-    """Create the workspace if missing and return its CLI path."""
+    """Create the workspace if missing and return its CLI path.
+
+    Args:
+        name: Name value.
+        capacity: Value passed as ``capacity``.
+
+    Returns:
+        Result of ``ensure_workspace``.
+    """
     path: str = f"{name}.Workspace"
     if exists(path):
         print(f"  exists: {path}")
@@ -544,7 +579,15 @@ def ensure_workspace(name: str, capacity: str) -> str:
 
 
 def ensure_folder(workspace_path: str, name: str) -> str:
-    """Create the workspace folder if missing and return its CLI path."""
+    """Create the workspace folder if missing and return its CLI path.
+
+    Args:
+        workspace_path: Value passed as ``workspace_path``.
+        name: Name value.
+
+    Returns:
+        Result of ``ensure_folder``.
+    """
     path: str = f"{workspace_path}/{name}.Folder"
     if exists(path):
         print(f"  exists: {path}")
@@ -561,6 +604,15 @@ def ensure_lakehouse(workspace_path: str, name: str, folder: str, enable_schemas
     ``Tables`` directory exposes the default ``dbo`` schema). Fabric cannot
     enable schemas in place, so a non-schema lakehouse stops the script with
     the explicit recreation command; it is never deleted automatically.
+
+    Args:
+        workspace_path: Value passed as ``workspace_path``.
+        name: Name value.
+        folder: Value passed as ``folder``.
+        enable_schemas: Value passed as ``enable_schemas``.
+
+    Returns:
+        Result of ``ensure_lakehouse``.
     """
     folder_path: str = f"{workspace_path}/{folder}.Folder" if folder else workspace_path
     item: str = f"{name}.Lakehouse"

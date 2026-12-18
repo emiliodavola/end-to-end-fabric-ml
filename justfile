@@ -36,4 +36,5 @@ test:
 
 lint:
     uv run ruff check .
+    uv run python scripts/check_conventions.py
     uv run mypy scripts src tests

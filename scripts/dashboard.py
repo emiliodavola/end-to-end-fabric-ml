@@ -95,12 +95,14 @@ PINBALL_QUANTILES: dict[int, tuple[float, float, float]] = {
 }
 _KPI_WINDOWS: dict[str, int | None] = {"hour": 24, "day": 7, "week": None}
 
-_SCHEMA_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_LATEST_ORIGIN_TEMPLATE = "SELECT MAX(origin) AS origin FROM {table} WHERE variant = 'reconciled'"
-_RECENT_ORIGINS_TEMPLATE = (
+_SCHEMA_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LATEST_ORIGIN_TEMPLATE: str = (
+    "SELECT MAX(origin) AS origin FROM {table} WHERE variant = 'reconciled'"
+)
+_RECENT_ORIGINS_TEMPLATE: str = (
     "SELECT DISTINCT origin FROM {table} WHERE variant = 'reconciled' ORDER BY origin DESC"
 )
-_PREDICTIONS_TEMPLATE = """
+_PREDICTIONS_TEMPLATE: str = """
     SELECT origin, origin_local, series, level, h,
            target_start_local, target_end_local,
            target_start_utc, target_end_utc,
@@ -110,26 +112,26 @@ _PREDICTIONS_TEMPLATE = """
     WHERE {where}
     ORDER BY series, level, h
 """
-_PREDICTION_WINDOWS_TEMPLATE = """
+_PREDICTION_WINDOWS_TEMPLATE: str = """
     SELECT origin, series, level, h, target_start_utc, target_end_utc
     FROM {table}
     WHERE {where}
     ORDER BY series, level, h
 """
-_ACTUAL_ROWS_TEMPLATE = """
+_ACTUAL_ROWS_TEMPLATE: str = """
     SELECT service, pickup_hour, trips
     FROM {table}
     WHERE pickup_hour >= :start_local AND pickup_hour < :end_local{service_filter}
     ORDER BY pickup_hour, service
 """
-_MONITORING_LATEST_TEMPLATE = "SELECT MAX(window_end) FROM {table}"
-_MONITORING_WINDOWED_TEMPLATE = (
+_MONITORING_LATEST_TEMPLATE: str = "SELECT MAX(window_end) FROM {table}"
+_MONITORING_WINDOWED_TEMPLATE: str = (
     "SELECT {columns} FROM {table} WHERE window_end >= :cutoff ORDER BY window_end"
 )
-_MONITORING_RECENT_TEMPLATE = (
+_MONITORING_RECENT_TEMPLATE: str = (
     "SELECT {columns} FROM {table} WHERE window_end >= :cutoff ORDER BY window_end DESC"
 )
-_WATERMARK_TEMPLATE = "SELECT * FROM {table} ORDER BY origin DESC"
+_WATERMARK_TEMPLATE: str = "SELECT * FROM {table} ORDER BY origin DESC"
 
 
 def qualified_table(name: str, schema: str = DEFAULT_SCHEMA) -> str:
@@ -177,7 +179,7 @@ def latest_origin(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> Any | None
     Returns:
         The newest origin, or ``None`` when the table is empty.
     """
-    query = text(_LATEST_ORIGIN_TEMPLATE.format(table=table_name(schema)))
+    query: Any = text(_LATEST_ORIGIN_TEMPLATE.format(table=table_name(schema)))
     with engine.connect() as connection:
         row: Any = connection.execute(query).first()
     return None if row is None else row[0]
@@ -257,7 +259,7 @@ def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCH
     if limit < 1:
         raise ValueError("limit must be at least 1")
     query_sql: str = _RECENT_ORIGINS_TEMPLATE.format(table=table_name(schema))
-    query = text(_with_row_limit(query_sql, limit, dialect_name=engine.dialect.name))
+    query: Any = text(_with_row_limit(query_sql, limit, dialect_name=engine.dialect.name))
     with engine.connect() as connection:
         rows: list[Any] = list(connection.execute(query).fetchall())
     return [row[0] for row in rows]
@@ -345,8 +347,10 @@ def load_predictions(
     target: Any = origin if origin is not None else latest_origin(engine, schema=schema)
     if target is None:
         return pd.DataFrame(columns=list(DASHBOARD_COLUMNS))
+    where: str
+    params: dict[str, Any]
     where, params = _origin_where(target, series=series, level=level)
-    query = text(_PREDICTIONS_TEMPLATE.format(table=table_name(schema), where=where))
+    query: Any = text(_PREDICTIONS_TEMPLATE.format(table=table_name(schema), where=where))
     with engine.connect() as connection:
         frame: pd.DataFrame = pd.read_sql(query, connection, params=params)
     if frame.empty:
@@ -391,8 +395,12 @@ def load_actuals(
     empty: pd.DataFrame = pd.DataFrame(columns=list(ACTUAL_COLUMNS))
     if target is None:
         return empty
+    where: str
+    params: dict[str, Any]
     where, params = _origin_where(target, series=series, level=level)
-    windows_query = text(_PREDICTION_WINDOWS_TEMPLATE.format(table=table_name(schema), where=where))
+    windows_query: Any = text(
+        _PREDICTION_WINDOWS_TEMPLATE.format(table=table_name(schema), where=where)
+    )
     with engine.connect() as connection:
         windows: pd.DataFrame = pd.read_sql(windows_query, connection, params=params)
     if windows.empty:
@@ -412,7 +420,7 @@ def load_actuals(
     if series is not None and series != "total":
         service_filter = " AND service = :service"
         actual_params["service"] = series
-    actuals_query = text(
+    actuals_query: Any = text(
         _ACTUAL_ROWS_TEMPLATE.format(
             table=qualified_table(GOLD_DEMAND_TABLE, schema),
             service_filter=service_filter,
@@ -444,9 +452,9 @@ def load_actuals(
             continue
         index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
         prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left = index.searchsorted(group["start_local"], side="left")
-        right = index.searchsorted(group["end_local"], side="left")
-        sums = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
+        left: Any = index.searchsorted(group["start_local"], side="left")
+        right: Any = index.searchsorted(group["end_local"], side="left")
+        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
         observed_start: pd.Timestamp = index.min()
         observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
         expected_hours: pd.Series = (
@@ -529,7 +537,7 @@ def load_monitoring(
         if latest is None:
             return pd.DataFrame(columns=list(MONITORING_COLUMNS))
         cutoff: pd.Timestamp = pd.to_datetime(latest) - pd.Timedelta(lookback_days, unit="D")
-        query = text(_MONITORING_WINDOWED_TEMPLATE.format(columns=columns, table=table))
+        query: Any = text(_MONITORING_WINDOWED_TEMPLATE.format(columns=columns, table=table))
         frame: pd.DataFrame = pd.read_sql(
             query, connection, params={"cutoff": cutoff.strftime("%Y-%m-%d %H:%M:%S")}
         )

@@ -12,7 +12,7 @@ import pytest
 
 def test_parse_args_defaults() -> None:
     """The deploy defaults target the Notebook type, DEV and dataplatform."""
-    args = deploy.parse_args([])
+    args: Any = deploy.parse_args([])
     assert args.environment == "DEV"
     assert args.profile == "dataplatform"
     assert deploy.parse_types(str(args.types)) == ["Notebook"]
@@ -35,7 +35,11 @@ def test_parse_types_rejects_empty() -> None:
 
 
 def test_clean_generated_caches_removes_pycache_and_bytecode(tmp_path: Path) -> None:
-    """Local Python caches are removed before publication."""
+    """Local Python caches are removed before publication.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     item: Path = tmp_path / "Item.Notebook"
     cache: Path = item / "__pycache__"
     cache.mkdir(parents=True)
@@ -49,7 +53,11 @@ def test_clean_generated_caches_removes_pycache_and_bytecode(tmp_path: Path) -> 
 
 
 def test_azure_cli_hint_reports_missing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing az with no service-principal variables produces a hint."""
+    """A missing az with no service-principal variables produces a hint.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
     hint: str | None = deploy.azure_cli_hint({})
     assert hint is not None
@@ -57,7 +65,11 @@ def test_azure_cli_hint_reports_missing_cli(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_azure_cli_hint_is_quiet_with_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An az on PATH suppresses the hint."""
+    """An az on PATH suppresses the hint.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(deploy.shutil, "which", lambda _: "az")
     assert deploy.azure_cli_hint({}) is None
 
@@ -65,7 +77,12 @@ def test_azure_cli_hint_is_quiet_with_cli(monkeypatch: pytest.MonkeyPatch) -> No
 def test_azure_cli_dirs_reads_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The CLI root comes from ProgramFiles, not a hardcoded drive."""
+    """The CLI root comes from ProgramFiles, not a hardcoded drive.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     candidate: Path = tmp_path.joinpath(*deploy.AZURE_CLI_SUBPATH)
     candidate.mkdir(parents=True)
     monkeypatch.setattr(deploy.os, "environ", {"ProgramFiles": str(tmp_path)})
@@ -75,7 +92,12 @@ def test_azure_cli_dirs_reads_the_environment(
 def test_ensure_azure_cli_on_path_adds_discovered_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A discovered CLI directory is prepended when az is missing."""
+    """A discovered CLI directory is prepended when az is missing.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     (tmp_path / "az.cmd").write_text("", encoding="utf-8")
     monkeypatch.setattr(deploy, "azure_cli_dirs", lambda: [tmp_path])
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
@@ -87,7 +109,11 @@ def test_ensure_azure_cli_on_path_adds_discovered_dir(
 def test_ensure_azure_cli_on_path_skips_when_az_present(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An az already on PATH is left untouched."""
+    """An az already on PATH is left untouched.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(deploy.shutil, "which", lambda _: "az")
     assert deploy.ensure_azure_cli_on_path() is False
 
@@ -95,14 +121,23 @@ def test_ensure_azure_cli_on_path_skips_when_az_present(
 def test_ensure_azure_cli_on_path_skips_when_no_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No discovered directory leaves PATH untouched."""
+    """No discovered directory leaves PATH untouched.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(deploy, "azure_cli_dirs", lambda: [])
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
     assert deploy.ensure_azure_cli_on_path() is False
 
 
 def test_workspace_options_uses_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Options come from config and point at the dataplatform profile root."""
+    """Options come from config and point at the dataplatform profile root.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
     fabric_dir.mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
@@ -119,7 +154,12 @@ def test_workspace_options_uses_config(tmp_path: Path, monkeypatch: pytest.Monke
 def test_workspace_options_requires_parameter_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing generated parameter file is an error."""
+    """A missing generated parameter file is an error.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     fabric_dir: Path = tmp_path / "fabric"
     fabric_dir.mkdir()
     monkeypatch.setattr(deploy, "FABRIC_DIR", fabric_dir)
@@ -136,7 +176,11 @@ def test_workspace_options_requires_workspace() -> None:
 
 
 def test_validate_parameter_file_rejects_missing_environment_key(tmp_path: Path) -> None:
-    """A rule without the requested environment key fails before publishing."""
+    """A rule without the requested environment key fails before publishing.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     path: Path = tmp_path / "parameter.yml"
     path.write_text(
         "find_replace:\n  - find_value: abc\n    replace_value:\n      PROD: xyz\n",
@@ -150,7 +194,12 @@ def test_validate_parameter_file_rejects_missing_environment_key(tmp_path: Path)
 def test_main_rejects_workspace_override_conflicting_with_parameter_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A --workspace override that differs from the profile is refused."""
+    """A --workspace override that differs from the profile is refused.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
     fabric_dir.mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
@@ -164,7 +213,11 @@ def test_main_rejects_workspace_override_conflicting_with_parameter_file(
 
 
 def test_workspace_options_validates_environment_key(tmp_path: Path) -> None:
-    """The workspace options reject a parameter file lacking the environment key."""
+    """The workspace options reject a parameter file lacking the environment key.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
     fabric_dir.mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text(
@@ -181,7 +234,12 @@ def test_workspace_options_validates_environment_key(tmp_path: Path) -> None:
 
 
 def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``main`` builds the workspace and publishes every in-scope item."""
+    """``main`` builds the workspace and publishes every in-scope item.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
     published: list[object] = []
 
@@ -189,6 +247,11 @@ def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         """Capture the keyword arguments passed to ``FabricWorkspace``."""
 
         def __init__(self, **kwargs: Any) -> None:
+            """Initialize the test double.
+
+            Args:
+                **kwargs: Value passed as ``kwargs``.
+            """
             captured.update(kwargs)
 
     fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
@@ -212,7 +275,12 @@ def test_main_publishes_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_main_publishes_analytics_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``--profile analytics`` deploys from ``fabric/analytics``."""
+    """``--profile analytics`` deploys from ``fabric/analytics``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
     published: list[object] = []
 
@@ -220,6 +288,11 @@ def test_main_publishes_analytics_profile(tmp_path: Path, monkeypatch: pytest.Mo
         """Capture the keyword arguments passed to ``FabricWorkspace``."""
 
         def __init__(self, **kwargs: Any) -> None:
+            """Initialize the test double.
+
+            Args:
+                **kwargs: Value passed as ``kwargs``.
+            """
             captured.update(kwargs)
 
     fabric_dir: Path = tmp_path / "fabric" / "analytics"
@@ -243,7 +316,11 @@ def test_main_publishes_analytics_profile(tmp_path: Path, monkeypatch: pytest.Mo
 def test_workspace_options_analytics_requires_parameter_file(
     tmp_path: Path,
 ) -> None:
-    """The analytics profile root still requires its generated parameter file."""
+    """The analytics profile root still requires its generated parameter file.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     analytics: Path = tmp_path / "fabric" / "analytics"
     analytics.mkdir(parents=True)
     with pytest.raises(SystemExit):
@@ -264,9 +341,23 @@ def test_wheel_distribution_name_normalizes_underscores() -> None:
 def test_build_project_wheel_returns_the_newest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``uv build`` is invoked in the repository and the newest wheel is returned."""
+    """``uv build`` is invoked in the repository and the newest wheel is returned.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
 
     def fake_run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        """Return a fake value for the test.
+
+        Args:
+            command: Value passed as ``command``.
+            **_: Value passed as ``_``.
+
+        Returns:
+            Result of ``fake_run``.
+        """
         (tmp_path / "fabric_forecast-0.1.0-py3-none-any.whl").write_bytes(b"new")
         return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -278,14 +369,22 @@ def test_build_project_wheel_returns_the_newest(
 
 
 def test_build_project_wheel_fails_without_uv(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing uv is an explicit error, not a silent empty Environment."""
+    """A missing uv is an explicit error, not a silent empty Environment.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
     with pytest.raises(SystemExit):
         deploy.build_project_wheel()
 
 
 def test_stage_environment_wheels_replaces_same_distribution(tmp_path: Path) -> None:
-    """Staging removes old versions of the same distribution and keeps others."""
+    """Staging removes old versions of the same distribution and keeps others.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
     profile: Path = tmp_path / "fabric" / "analytics"
     libraries: Path = (
         profile / "ml" / "Forecast_Environment.Environment" / "Libraries" / "CustomLibraries"
@@ -309,7 +408,12 @@ def test_stage_environment_wheels_replaces_same_distribution(tmp_path: Path) -> 
 def test_main_stages_the_wheel_for_the_environment_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``--types Environment`` builds and stages the wheel before publishing."""
+    """``--types Environment`` builds and stages the wheel before publishing.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
     was_staged: list[Path] = []
 
@@ -317,6 +421,11 @@ def test_main_stages_the_wheel_for_the_environment_type(
         """Capture the keyword arguments passed to ``FabricWorkspace``."""
 
         def __init__(self, **kwargs: Any) -> None:
+            """Initialize the test double.
+
+            Args:
+                **kwargs: Value passed as ``kwargs``.
+            """
             captured.update(kwargs)
 
     fabric_dir: Path = tmp_path / "fabric" / "analytics"
@@ -335,7 +444,15 @@ def test_main_stages_the_wheel_for_the_environment_type(
     monkeypatch.setattr(deploy, "build_project_wheel", lambda: wheel)
 
     def fake_stage(_root: Path, staged_wheel: Path) -> list[Path]:
-        """Record the wheel passed to the staging step."""
+        """Record the wheel passed to the staging step.
+
+        Args:
+            _root: Path for ``_root``.
+            staged_wheel: Path for ``staged_wheel``.
+
+        Returns:
+            Result of ``fake_stage``.
+        """
         was_staged.append(staged_wheel)
         return []
 

@@ -48,7 +48,7 @@ def platform(name: str) -> dict[str, Any]:
 
 def test_prepare_replay_platform() -> None:
     """The item is a Notebook with a logical id."""
-    metadata = platform("Prepare_Replay")
+    metadata: dict[str, Any] = platform("Prepare_Replay")
     assert metadata["metadata"]["type"] == "Notebook"
     assert metadata["metadata"]["displayName"] == "Prepare_Replay"
     assert metadata["config"]["logicalId"]
@@ -97,7 +97,7 @@ def test_prepare_replay_declares_the_bronze_lakehouse() -> None:
 
 def test_replay_notebook_platform() -> None:
     """The item is a Notebook with a logical id."""
-    metadata = platform("Replay_Month")
+    metadata: dict[str, Any] = platform("Replay_Month")
     assert metadata["metadata"]["type"] == "Notebook"
     assert metadata["metadata"]["displayName"] == "Replay_Month"
     assert metadata["config"]["logicalId"]
@@ -172,7 +172,7 @@ def test_replay_notebook_writes_gold_from_a_service_watermark() -> None:
 
 def test_validate_replay_platform() -> None:
     """The equivalence notebook is a Notebook with a logical id."""
-    metadata = platform("Validate_Replay")
+    metadata: dict[str, Any] = platform("Validate_Replay")
     assert metadata["metadata"]["type"] == "Notebook"
     assert metadata["metadata"]["displayName"] == "Validate_Replay"
     assert metadata["config"]["logicalId"]

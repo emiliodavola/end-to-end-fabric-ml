@@ -58,13 +58,19 @@ def test_environment_targets_runtime_two() -> None:
 
 
 def _environment_pins() -> dict[str, str]:
-    """Parse the exact ``name==version`` pins from ``environment.yml``."""
+    """Parse the exact ``name==version`` pins from ``environment.yml``.
+
+    Returns:
+        Result of ``_environment_pins``.
+    """
     text: str = (PUBLIC_LIBRARIES / "environment.yml").read_text(encoding="utf-8")
     pins: dict[str, str] = {}
     for line in text.splitlines():
         stripped: str = line.strip()
         if stripped.startswith("- ") and "==" in stripped:
             package: str = stripped.removeprefix("- ").strip()
+            name: Any
+            version: Any
             name, version = package.split("==", 1)
             pins[name] = version
     return pins
@@ -77,6 +83,8 @@ def test_environment_pins_the_committed_lock_closure() -> None:
         stripped: str = line.strip()
         if not stripped or stripped.startswith("#") or "==" not in stripped:
             continue
+        name: Any
+        version: Any
         name, version = stripped.split("==", 1)
         lock_pins[name] = version
     environment_pins: dict[str, str] = _environment_pins()
@@ -98,5 +106,7 @@ def test_local_forecast_group_mirrors_environment_direct_pins() -> None:
     environment_pins: dict[str, str] = _environment_pins()
     assert forecast_group
     for requirement in forecast_group:
+        name: Any
+        version: Any
         name, version = requirement.split("==", 1)
         assert environment_pins.get(name) == version, requirement

@@ -19,7 +19,11 @@ CONFIG: Path = ROOT / "conf" / "forecast.json"
 
 
 def raw_config() -> dict[str, Any]:
-    """Load the committed forecast configuration as raw JSON."""
+    """Load the committed forecast configuration as raw JSON.
+
+    Returns:
+        Result of ``raw_config``.
+    """
     return json.loads(CONFIG.read_text(encoding="utf-8"))
 
 
@@ -96,7 +100,7 @@ def test_missing_selection_split_is_rejected() -> None:
 def test_committed_interval_calibration_contract() -> None:
     """The committed file encodes the #70 interval calibration defaults."""
     config: ForecastConfig = load_forecast_config(CONFIG)
-    calibration = config.interval_calibration
+    calibration: Any = config.interval_calibration
     assert calibration.method == "origin_bootstrap_v1"
     assert calibration.origins == 104
     assert calibration.refit_weeks == 13

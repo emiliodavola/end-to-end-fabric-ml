@@ -81,11 +81,17 @@ def month_range(start: str, end: str) -> list[str]:
     Raises:
         ValueError: If a month is malformed or ``start`` is after ``end``.
     """
+    start_year: int
+    start_month: int
     start_year, start_month = _parse_month(start)
+    end_year: int
+    end_month: int
     end_year, end_month = _parse_month(end)
     if (start_year, start_month) > (end_year, end_month):
         raise ValueError(f"start {start!r} is after end {end!r}")
     months: list[str] = []
+    year: int
+    month: int
     year, month = start_year, start_month
     while (year, month) <= (end_year, end_month):
         months.append(f"{year:04d}-{month:02d}")
@@ -96,7 +102,14 @@ def month_range(start: str, end: str) -> list[str]:
 
 
 def _parse_month(value: str) -> tuple[int, int]:
-    """Split a ``YYYY-MM`` string into ``(year, month)`` integers."""
+    """Split a ``YYYY-MM`` string into ``(year, month)`` integers.
+
+    Args:
+        value: Input value.
+
+    Returns:
+        Result of ``_parse_month``.
+    """
     parts: list[str] = value.split("-")
     if len(parts) != 2 or len(parts[0]) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
         raise ValueError(f"invalid month {value!r}, expected YYYY-MM")
@@ -108,12 +121,27 @@ def _parse_month(value: str) -> tuple[int, int]:
 
 
 def manifest_url(service: str, year_month: str) -> str:
-    """Build the official CloudFront URL for one service and month."""
+    """Build the official CloudFront URL for one service and month.
+
+    Args:
+        service: Value passed as ``service``.
+        year_month: Value passed as ``year_month``.
+
+    Returns:
+        Result of ``manifest_url``.
+    """
     return f"{BASE_URL}/{service}_tripdata_{year_month}.parquet"
 
 
 def _clean_etag(value: str) -> str:
-    """Drop the surrounding quotes CloudFront puts around an ETag."""
+    """Drop the surrounding quotes CloudFront puts around an ETag.
+
+    Args:
+        value: Input value.
+
+    Returns:
+        Result of ``_clean_etag``.
+    """
     return value.strip().strip('"')
 
 
@@ -123,6 +151,14 @@ def http_head(url: str, timeout: float, attempts: int) -> tuple[int, dict[str, s
     Retries transient network failures ``attempts`` times. An HTTP error
     response (e.g. 403/404 for a missing file) is returned as its status code,
     not raised.
+
+    Args:
+        url: Value passed as ``url``.
+        timeout: Value passed as ``timeout``.
+        attempts: Value passed as ``attempts``.
+
+    Returns:
+        Result of ``http_head``.
     """
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -150,10 +186,21 @@ def probe(service: str, year_month: str, timeout: float, attempts: int) -> Manif
 
     A 200 is ``present``; a 403/404 is ``missing`` (recorded with empty metadata,
     never zero); any other outcome or transport failure is ``error``.
+
+    Args:
+        service: Value passed as ``service``.
+        year_month: Value passed as ``year_month``.
+        timeout: Value passed as ``timeout``.
+        attempts: Value passed as ``attempts``.
+
+    Returns:
+        Result of ``probe``.
     """
     url: str = manifest_url(service, year_month)
     base: dict[str, Any] = {"service": service, "year_month": year_month, "url": url}
     try:
+        status: int
+        headers: dict[str, str]
         status, headers = http_head(url, timeout, attempts)
     except ConnectionError:
         return ManifestRow(**base, size="", etag="", last_modified="", status="error")
@@ -177,11 +224,22 @@ def build_rows(
     attempts: int,
     workers: int,
 ) -> list[ManifestRow]:
-    """Probe every ``(service, month)`` pair concurrently and return ordered rows."""
+    """Probe every ``(service, month)`` pair concurrently and return ordered rows.
+
+    Args:
+        services: Value passed as ``services``.
+        months: Value passed as ``months``.
+        timeout: Value passed as ``timeout``.
+        attempts: Value passed as ``attempts``.
+        workers: Value passed as ``workers``.
+
+    Returns:
+        Result of ``build_rows``.
+    """
     service_list: list[str] = list(services)
     rows: dict[tuple[str, str], ManifestRow] = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {
+        futures: Any = {
             pool.submit(probe, service, month, timeout, attempts): (service, month)
             for service in service_list
             for month in months
@@ -208,7 +266,14 @@ def write_manifest(rows: list[ManifestRow], output: Path) -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command-line arguments."""
+    """Parse the command-line arguments.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``parse_args``.
+    """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Generate the NYC TLC ingestion manifest (one HEAD per file)."
     )
@@ -232,7 +297,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Build the manifest and print a summary of the probe outcomes."""
+    """Build the manifest and print a summary of the probe outcomes.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Result of ``main``.
+    """
     args: argparse.Namespace = parse_args(argv)
     months: list[str] = month_range(str(args.start), str(args.end))
     services: list[str] = [s.strip() for s in str(args.services).split(",") if s.strip()]

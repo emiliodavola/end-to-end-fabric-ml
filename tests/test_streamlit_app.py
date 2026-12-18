@@ -227,17 +227,30 @@ class FakeCredential:
 def test_build_engine_configures_pool_and_token_creator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The engine uses pre-ping, recycling and a per-connection token creator."""
+    """The engine uses pre-ping, recycling and a per-connection token creator.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
 
     def fake_create_engine(url: str, **kwargs: Any) -> str:
+        """Return a fake value for the test.
+
+        Args:
+            url: Value passed as ``url``.
+            **kwargs: Value passed as ``kwargs``.
+
+        Returns:
+            Result of ``fake_create_engine``.
+        """
         captured["url"] = url
         captured.update(kwargs)
         return "engine"
 
     monkeypatch.setattr(sqlalchemy, "create_engine", fake_create_engine)
-    credential = FakeCredential(["token-1"])
-    result = streamlit_app._build_engine("server", "db", credential=credential)
+    credential: FakeCredential = FakeCredential(["token-1"])
+    result: Any = streamlit_app._build_engine("server", "db", credential=credential)
     assert result == "engine"
     assert captured["pool_pre_ping"] is True
     assert captured["pool_recycle"] == streamlit_app.POOL_RECYCLE_SECONDS
@@ -249,16 +262,29 @@ def test_build_engine_configures_pool_and_token_creator(
 def test_connection_creator_fetches_a_fresh_token_per_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A new connection after token expiry receives the refreshed token."""
+    """A new connection after token expiry receives the refreshed token.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     opened: list[tuple[str, str]] = []
 
     def fake_open(connection_string: str, token: str) -> object:
+        """Return a fake value for the test.
+
+        Args:
+            connection_string: Value passed as ``connection_string``.
+            token: Value passed as ``token``.
+
+        Returns:
+            Result of ``fake_open``.
+        """
         opened.append((connection_string, token))
         return object()
 
     monkeypatch.setattr(streamlit_app, "_open_connection", fake_open)
-    credential = FakeCredential(["expired-token", "fresh-token"])
-    creator = streamlit_app._connection_creator("DRIVER=test", credential)
+    credential: FakeCredential = FakeCredential(["expired-token", "fresh-token"])
+    creator: Any = streamlit_app._connection_creator("DRIVER=test", credential)
     creator()
     creator()
     assert opened == [("DRIVER=test", "expired-token"), ("DRIVER=test", "fresh-token")]
@@ -268,14 +294,26 @@ def test_connection_creator_fetches_a_fresh_token_per_connection(
 def test_dispose_engines_disposes_both_cached_pools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Refresh disposes the pooled engines without rebuilding the credential."""
+    """Refresh disposes the pooled engines without rebuilding the credential.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     disposed: list[str] = []
 
     class FakeEngine:
+        """Test double ``FakeEngine``."""
+
         def __init__(self, name: str) -> None:
+            """Initialize the test double.
+
+            Args:
+                name: Name value.
+            """
             self.name: str = name
 
         def dispose(self) -> None:
+            """Dispose the fake engine."""
             disposed.append(self.name)
 
     monkeypatch.setattr(streamlit_app, "engine", lambda: FakeEngine("primary"))
@@ -317,9 +355,13 @@ def test_classify_exception_distinguishes_failure_categories() -> None:
 def test_safe_error_sanitizes_ui_and_logs_reference(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """User guidance hides the raw exception while the server log keeps it."""
+    """User guidance hides the raw exception while the server log keeps it.
+
+    Args:
+        caplog: Pytest log capture fixture.
+    """
     caplog.set_level(logging.ERROR, logger="fabric_forecast.dashboard")
-    error = streamlit_app.safe_error(
+    error: Any = streamlit_app.safe_error(
         RuntimeError("SECRET-INTERNAL-HOST login failed"), context="load predictions"
     )
     assert "SECRET-INTERNAL-HOST" not in error.message
@@ -341,7 +383,11 @@ def test_category_guidance_is_distinct() -> None:
 def test_app_does_not_render_raw_exception_text(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A mocked failure renders only sanitized guidance with a reference."""
+    """A mocked failure renders only sanitized guidance with a reference.
+
+    Args:
+        caplog: Pytest log capture fixture.
+    """
     from streamlit.testing.v1 import AppTest
 
     code: str = f"""
@@ -356,7 +402,7 @@ app.load_origins = boom
 app.main()
 """
     with caplog.at_level(logging.ERROR, logger="fabric_forecast.dashboard"):
-        app_test = AppTest.from_string(code).run(timeout=10)
+        app_test: Any = AppTest.from_string(code).run(timeout=10)
     rendered: str = " ".join(str(item.value) for item in app_test.error)
     assert rendered
     assert "SECRET-INTERNAL-HOST-DO-NOT-SHOW" not in rendered

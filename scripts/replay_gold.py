@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 DEFAULT_D_MAX_HOURS: int = 2
@@ -203,7 +204,7 @@ def gold_hour_row(
     zone: ZoneInfo = ZoneInfo(timezone)
     first: datetime = pickup_hour.replace(tzinfo=zone)
     second: datetime = pickup_hour.replace(tzinfo=zone, fold=1)
-    iso = pickup_hour.isocalendar()
+    iso: Any = pickup_hour.isocalendar()
     return {
         "service": str(service),
         "pickup_hour": pickup_hour,

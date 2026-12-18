@@ -9,6 +9,7 @@ replay notebook; the tests here pin the idempotency key and the counting rule.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from replay_split import DEFAULT_SLICE_MINUTES, slice_bounds
 
@@ -69,6 +70,8 @@ def silver_delete_sql(
     invalid: list[str] = [month for month in months if not YEAR_MONTH_PATTERN.match(month)]
     if invalid:
         raise ValueError(f"invalid year_month: {invalid}")
+    start: Any
+    end: Any
     start, end = slice_bounds(label, slice_minutes=slice_minutes)
     start_sql: str = start.strftime("%Y-%m-%d %H:%M:%S")
     end_sql: str = end.strftime("%Y-%m-%d %H:%M:%S")

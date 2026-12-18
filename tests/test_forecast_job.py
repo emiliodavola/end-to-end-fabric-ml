@@ -15,7 +15,7 @@ from fabric_forecast.job import run_hourly_job
 from fabric_forecast.reconcile import SERVICES
 from fabric_forecast.schema import GOLD_PREDICTIONS_COLUMNS
 
-UTC = UTC
+UTC: Any = UTC
 ROOT: Path = Path(__file__).resolve().parents[1]
 ORIGIN: ForecastOrigin = ForecastOrigin(issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC))
 
@@ -28,7 +28,15 @@ class FakeChampion:
         self.models_ = {"champion": object()}
 
     def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
-        """Predict ``h`` hourly rows per channel from f+1."""
+        """Predict ``h`` hourly rows per channel from f+1.
+
+        Args:
+            h: Value passed as ``h``.
+            level: Value passed as ``level``.
+
+        Returns:
+            Result of ``predict``.
+        """
         del level
         start: pd.Timestamp = pd.Timestamp(ORIGIN.last_finalized) + pd.Timedelta(hours=1)
         rows: list[dict[str, Any]] = []
@@ -45,9 +53,16 @@ class FakeChampion:
 
 
 def observed_series(hours: int = 48) -> pd.DataFrame:
-    """Build the observed channel series ending at f."""
+    """Build the observed channel series ending at f.
+
+    Args:
+        hours: Value passed as ``hours``.
+
+    Returns:
+        Result of ``observed_series``.
+    """
     end: pd.Timestamp = pd.Timestamp(ORIGIN.last_finalized)
-    times = pd.date_range(end=end, periods=hours, freq="h", tz="UTC")
+    times: pd.DatetimeIndex = pd.date_range(end=end, periods=hours, freq="h", tz="UTC")
     rows: list[dict[str, Any]] = []
     for index, service in enumerate(SERVICES):
         for step, timestamp in enumerate(times):
@@ -64,7 +79,7 @@ def observed_series(hours: int = 48) -> pd.DataFrame:
 
 def test_job_produces_the_schema_and_alignment() -> None:
     """The job returns a validated 880-row product aligned at H+1."""
-    result = run_hourly_job(
+    result: Any = run_hourly_job(
         FakeChampion(),
         observed_series(),
         observed_series(),
@@ -77,7 +92,7 @@ def test_job_produces_the_schema_and_alignment() -> None:
     )
     assert len(result.predictions) == 5 * (168 + 7 + 1)
     assert set(GOLD_PREDICTIONS_COLUMNS) <= set(result.predictions.columns)
-    first_hour = (
+    first_hour: Any = (
         result.predictions.loc[
             (result.predictions["series"] == "yellow") & (result.predictions["level"] == "hour")
         ]
@@ -90,7 +105,7 @@ def test_job_produces_the_schema_and_alignment() -> None:
 
 def test_job_rejects_a_series_that_is_behind_the_origin() -> None:
     """The observed series must end exactly at f."""
-    behind = observed_series()
+    behind: pd.DataFrame = observed_series()
     behind = behind.loc[behind["ds"] < pd.Timestamp(ORIGIN.last_finalized)]
     with pytest.raises(ValueError):
         run_hourly_job(
@@ -105,7 +120,14 @@ def test_job_rejects_a_series_that_is_behind_the_origin() -> None:
 
 
 def bootstrap_residuals(hours: int = 168) -> pd.DataFrame:
-    """Build deterministic channel residuals for the bootstrapped job test."""
+    """Build deterministic channel residuals for the bootstrapped job test.
+
+    Args:
+        hours: Value passed as ``hours``.
+
+    Returns:
+        Result of ``bootstrap_residuals``.
+    """
     base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
     rows: list[dict[str, Any]] = []
     for origin_index in range(2):
@@ -126,7 +148,7 @@ def bootstrap_residuals(hours: int = 168) -> pd.DataFrame:
 
 def test_job_origin_bootstrap_intervals_are_valid() -> None:
     """The job can attach coherent origin-bootstrap bounds."""
-    result = run_hourly_job(
+    result: Any = run_hourly_job(
         FakeChampion(),
         observed_series(),
         observed_series(),
@@ -153,7 +175,7 @@ def test_job_origin_bootstrap_intervals_are_valid() -> None:
 
 def test_job_rejects_an_ambiguous_model() -> None:
     """The champion must expose exactly one fitted model."""
-    champion = FakeChampion()
+    champion: FakeChampion = FakeChampion()
     champion.models_ = {"first": object(), "second": object()}
     with pytest.raises(ValueError):
         run_hourly_job(

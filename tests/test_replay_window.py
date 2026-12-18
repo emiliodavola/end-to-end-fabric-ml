@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from replay import ReplayPlan
@@ -34,7 +35,7 @@ def _constant(name: str) -> str:
     Raises:
         AssertionError: If the parameter is missing.
     """
-    match = re.search(
+    match: re.Match[str] | None = re.search(
         rf'^{name}: str = "([^"]+)"',
         NOTEBOOK.read_text(encoding="utf-8"),
         re.MULTILINE,
@@ -45,19 +46,19 @@ def _constant(name: str) -> str:
 
 def test_plan_reaches_the_last_august_hour() -> None:
     """S4/S8: the plan must finalize 2026-08-31 23:00, not stop at 20:00."""
-    plan = ReplayPlan(
+    plan: Any = ReplayPlan(
         slot_to_aware(_constant("REPLAY_START")),
         slot_to_aware(_constant("REPLAY_END")),
         services=("yellow", "green", "fhv", "fhvhv"),
     )
-    last = plan.slot_at(plan.slot_count() - 1)
-    local = finalized_hour(last).astimezone(NY).replace(tzinfo=None)
+    last: Any = plan.slot_at(plan.slot_count() - 1)
+    local: Any = finalized_hour(last).astimezone(NY).replace(tzinfo=None)
     assert local == datetime(2026, 8, 31, 23, 0)
 
 
 def test_leading_quarantine_does_not_drop_a_finalized_hour() -> None:
     """S7/S8: a missing watermark backfills the hours finalized during the gap."""
-    written = hours_from_watermark(
+    written: Any = hours_from_watermark(
         None,
         datetime(2026, 8, 1, 1, 0),
         not_before=datetime(2026, 8, 1, 0, 0),
@@ -69,7 +70,7 @@ def test_leading_quarantine_does_not_drop_a_finalized_hour() -> None:
 
 def test_clock_only_slots_write_the_last_august_hours() -> None:
     """S4: September clock ticks finalize 21:00-23:00 without writing September."""
-    written = hours_from_watermark(
+    written: Any = hours_from_watermark(
         datetime(2026, 8, 31, 20, 0),
         datetime(2026, 9, 1, 2, 0),
         not_before=datetime(2026, 8, 1, 0, 0),

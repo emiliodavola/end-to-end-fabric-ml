@@ -171,6 +171,7 @@ scripts/
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # shared fab wrapper (JSON envelope, existence, listing)
   status.py         # read-only workspace/items/runs/serving summary
+  check_conventions.py  # AGENTS.md rules 8-9 docstring/annotation checker
   destroy.py        # guarded workspace teardown (exact name + --yes)
   dashboard.py      # dashboard data contract over the SQL endpoint
   evaluate_intervals.py  # coverage/pinball report over gold_predictions + gold_demand_hourly
@@ -948,6 +949,13 @@ rebuilds remains a documented follow-up.
 
 - **ruff** — lint + format: `uv run ruff check .`, `uv run ruff format --check .` (CI), `uv run ruff format .` (write)
 - **mypy** — type checking (pragmatic, non-strict): `uv run mypy scripts src tests`
+- **conventions** — `uv run python scripts/check_conventions.py` enforces AGENTS.md rules 8-9
+  (docstrings with Args/Returns and typed declarations) across `scripts/`, `src/`, `tests/`,
+  `app/` and notebook function signatures; it runs in pre-commit, `just lint` and CI. Notebook
+  local-variable annotations are a documented tooling gap: `fabric/**/notebook-content.py` is a
+  Fabric serialization, not an importable/type-checked module, so the checker validates its
+  function docstrings/signatures and defers local-variable annotations to a future notebook-aware
+  type-checking workflow.
 - **pytest** — tests: `uv run pytest` (install the forecast group first: `uv sync --frozen --group forecast`)
 - **gitleaks** — secret scanning: the `gitleaks` pre-commit hook scans staged changes; CI scans the
   full history with `gitleaks-action` (pinned by commit SHA). A finding fails the check.
@@ -958,9 +966,9 @@ rebuilds remains a documented follow-up.
   The Docker ecosystem ignores Python minor/major bumps (only 3.12 patch/digest updates), and `uv`
   ignores the pinned forecast-mirror packages (`hierarchicalforecast`, `mlforecast`, `numpy`,
   `pandas`, `scikit-learn`, `scipy`) until the Fabric Environment is deliberately updated.
-- **pre-commit** — runs ruff, gitleaks and hygiene hooks and blocks commits to `main`/`master`
+- **pre-commit** — runs ruff, check_conventions, gitleaks and hygiene hooks and blocks commits to `main`/`master`
 - **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
-  mypy, pytest and the dependency audit on every pull request and `main` push. An
+  check_conventions, mypy, pytest and the dependency audit on every pull request and `main` push. An
   `App dependency tests` job syncs `uv sync --frozen --group app` and runs the dashboard/Streamlit
   tests without the forecast group; a `Secret scan` job covers the full history. It needs no
   Azure/Fabric credentials.

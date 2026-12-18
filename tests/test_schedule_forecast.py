@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 import schedule_forecast
 
 
 def _proc(payload: dict[str, object], *, code: int = 0) -> subprocess.CompletedProcess[str]:
-    """Build a fake successful ``fab`` process."""
+    """Build a fake successful ``fab`` process.
+
+    Args:
+        payload: Payload value.
+        code: Process exit code.
+
+    Returns:
+        Result of ``_proc``.
+    """
     return subprocess.CompletedProcess(
         args=["fab"], returncode=code, stdout=json.dumps(payload), stderr=""
     )
@@ -58,7 +67,24 @@ def test_existing_schedule_id_returns_none_or_id() -> None:
     """Listing distinguishes no schedule, one schedule and duplicates."""
 
     def runner_for(rows: list[dict[str, object]]) -> schedule_forecast.fabric_cli.Runner:
+        """Test helper ``runner_for``.
+
+        Args:
+            rows: Input rows.
+
+        Returns:
+            Result of ``runner_for``.
+        """
+
         def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            """Test helper ``runner``.
+
+            Args:
+                cmd: Command arguments.
+
+            Returns:
+                Result of ``runner``.
+            """
             return _proc({"result": {"data": rows}})
 
         return runner
@@ -93,6 +119,14 @@ def test_main_creates_once_then_updates_existing_schedule() -> None:
     state: dict[str, list[dict[str, object]]] = {"schedules": []}
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         seen.append(cmd)
         if cmd[1:4] == ["job", "run-list", cmd[3]] or "run-list" in cmd:
             return _proc({"result": {"data": state["schedules"]}})
@@ -117,6 +151,14 @@ def test_main_reports_missing_fab() -> None:
     """A missing fab binary returns a clear nonzero result instead of a traceback."""
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Test helper ``runner``.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Result of ``runner``.
+        """
         raise FileNotFoundError("fab")
 
     result: int = schedule_forecast.main(
@@ -135,10 +177,10 @@ def test_main_reports_missing_fab() -> None:
 
 def test_schedule_payload_uses_new_york_timezone() -> None:
     """The schedule asks Fabric for Eastern Standard Time, not a fixed offset."""
-    payload = schedule_forecast.schedule_payload(
+    payload: Any = schedule_forecast.schedule_payload(
         "2026-12-07T00:00:00", schedule_forecast.DEFAULT_END, 60, "Eastern Standard Time"
     )
-    configuration = payload["configuration"]
+    configuration: Any = payload["configuration"]
     assert payload["enabled"] is True
     assert configuration["localTimeZoneId"] == "Eastern Standard Time"
     assert configuration["type"] == "Cron"
@@ -147,10 +189,10 @@ def test_schedule_payload_uses_new_york_timezone() -> None:
 
 def test_schedule_command_targets_the_serving_notebook() -> None:
     """The command targets the analytics serving notebook."""
-    payload = schedule_forecast.schedule_payload(
+    payload: Any = schedule_forecast.schedule_payload(
         "2026-12-07T00:00:00", schedule_forecast.DEFAULT_END, 60, "Eastern Standard Time"
     )
-    command = schedule_forecast.command("ws_analytics_dev", payload)
+    command: Any = schedule_forecast.command("ws_analytics_dev", payload)
     assert command[:3] == ["fab", "job", "run-sch"]
     assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Serve_Forecast.Notebook"
     assert command[4] == "--input"
@@ -158,10 +200,10 @@ def test_schedule_command_targets_the_serving_notebook() -> None:
 
 def test_schedule_command_can_target_the_monitor_notebook() -> None:
     """The monitor is scheduled with the same payload and a different item."""
-    payload = schedule_forecast.schedule_payload(
+    payload: Any = schedule_forecast.schedule_payload(
         "2026-12-07T00:00:00", schedule_forecast.DEFAULT_END, 60, "Eastern Standard Time"
     )
-    command = schedule_forecast.command(
+    command: Any = schedule_forecast.command(
         "ws_analytics_dev", payload, schedule_forecast.ITEM_PATHS["monitor"]
     )
     assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Monitor_Forecast.Notebook"
@@ -169,10 +211,10 @@ def test_schedule_command_can_target_the_monitor_notebook() -> None:
 
 def test_schedule_command_can_target_the_replay_notebook() -> None:
     """The dataplatform replay can be scheduled with the same payload."""
-    payload = schedule_forecast.schedule_payload(
+    payload: Any = schedule_forecast.schedule_payload(
         "2026-12-09T00:00:00", "2026-12-13T00:00:00", 30, "Eastern Standard Time"
     )
-    command = schedule_forecast.command(
+    command: Any = schedule_forecast.command(
         "ws_dataplatform_dev", payload, schedule_forecast.ITEM_PATHS["replay"]
     )
     assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook"

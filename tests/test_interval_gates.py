@@ -11,7 +11,11 @@ from fabric_forecast.train import evaluate_interval_gates, promotion_with_interv
 
 
 def _passing_report() -> pd.DataFrame:
-    """Build a report that passes every documented gate."""
+    """Build a report that passes every documented gate.
+
+    Returns:
+        Result of ``_passing_report``.
+    """
     rows: list[dict[str, Any]] = []
     for series in ("yellow", "green"):
         for index in range(10):
@@ -49,25 +53,25 @@ def test_interval_gates_pass_for_a_balanced_report() -> None:
 def test_interval_gates_each_failure_is_reported() -> None:
     """Every gate fails independently and names itself in ``failing``."""
     cases: list[tuple[str, pd.DataFrame]] = []
-    over_cover = _passing_report()
+    over_cover: pd.DataFrame = _passing_report()
     over_cover["coverage_85"] = 0.95
     cases.append(("overall_coverage_85", over_cover))
-    low_90 = _passing_report()
+    low_90: pd.DataFrame = _passing_report()
     low_90["coverage_90"] = 0.80
     cases.append(("overall_coverage_90", low_90))
-    pinball = _passing_report()
+    pinball: pd.DataFrame = _passing_report()
     pinball["pinball_85"] = 20.0
     cases.append(("pinball_85_le_legacy", pinball))
-    backoff = _passing_report()
+    backoff: pd.DataFrame = _passing_report()
     backoff.loc[0, "backoff"] = True
     cases.append(("no_backoff", backoff))
-    bucket = _passing_report()
+    bucket: pd.DataFrame = _passing_report()
     bucket.loc[0, "coverage_85"] = 0.70
     cases.append(("bucket_coverage_85_floor", bucket))
-    bucket_90 = _passing_report()
+    bucket_90: pd.DataFrame = _passing_report()
     bucket_90.loc[0, "coverage_90"] = 0.70
     cases.append(("bucket_coverage_90_floor", bucket_90))
-    flat = _passing_report()
+    flat: pd.DataFrame = _passing_report()
     flat["width_85"] = 5.0
     cases.append(("width_variation", flat))
     for gate_name, report in cases:
@@ -78,10 +82,10 @@ def test_interval_gates_each_failure_is_reported() -> None:
 
 def test_promotion_refuses_a_failing_interval_gate() -> None:
     """A failing gate blocks promotion while preserving existing retain reasons."""
-    report = _passing_report()
+    report: pd.DataFrame = _passing_report()
     report["coverage_85"] = 0.95
     gates: dict[str, Any] = evaluate_interval_gates(report)
-    promote = PromotionDecision("promote", "promoted")
+    promote: Any = PromotionDecision("promote", "promoted")
     blocked: PromotionDecision = promotion_with_interval_gates(promote, gates)
     assert blocked.action == "retain"
     assert blocked.reason == "interval-gates"
@@ -89,5 +93,5 @@ def test_promotion_refuses_a_failing_interval_gate() -> None:
         promote
     )
     assert promotion_with_interval_gates(promote, None) == promote
-    margin = PromotionDecision("retain", "margin")
+    margin: Any = PromotionDecision("retain", "margin")
     assert promotion_with_interval_gates(margin, gates) == margin

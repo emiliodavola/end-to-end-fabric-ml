@@ -26,6 +26,15 @@ repos:
         args: [--fix]
       - id: ruff-format
 
+  - repo: local
+    hooks:
+      - id: check-conventions
+        name: check docstrings and annotated declarations
+        entry: uv run python scripts/check_conventions.py
+        language: system
+        pass_filenames: false
+        files: '\.py$'
+
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:

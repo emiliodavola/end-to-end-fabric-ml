@@ -119,7 +119,12 @@ def test_load_access_config_disabled_partial_malformed_and_configured() -> None:
 def test_hash_cli_prints_a_verifiable_hash(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The hash helper prompts for a password and prints a verifiable hash."""
+    """The hash helper prompts for a password and prints a verifiable hash.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
     monkeypatch.setattr("getpass.getpass", lambda prompt: _PASSWORD)
     exit_code: int = access_control.main(["--hash", "--iterations", "1000"])
     captured: Any = capsys.readouterr()
@@ -133,7 +138,12 @@ def test_hash_cli_prints_a_verifiable_hash(
 def test_app_public_mode_logs_one_warning_and_keeps_current_behavior(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Unset auth env vars keep the public dashboard with one warning."""
+    """Unset auth env vars keep the public dashboard with one warning.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        caplog: Pytest log capture fixture.
+    """
     monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
     monkeypatch.delenv("DASHBOARD_PASSWORD_HASH", raising=False)
     caplog.set_level(logging.WARNING, logger="fabric_forecast.dashboard")
@@ -153,7 +163,11 @@ def test_app_public_mode_logs_one_warning_and_keeps_current_behavior(
 def test_app_blocks_sql_and_views_until_authenticated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Configured credentials gate the dashboard before any loader runs."""
+    """Configured credentials gate the dashboard before any loader runs.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setenv("DASHBOARD_USERNAME", _USERNAME)
     monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", _stored_hash())
     app_test: AppTest = _run_app()
@@ -187,7 +201,11 @@ def test_app_blocks_sql_and_views_until_authenticated(
 def test_app_fails_closed_on_partial_or_malformed_auth_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A partial or malformed access-control configuration blocks the app."""
+    """A partial or malformed access-control configuration blocks the app.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.setenv("DASHBOARD_USERNAME", _USERNAME)
     monkeypatch.delenv("DASHBOARD_PASSWORD_HASH", raising=False)
     partial: AppTest = _run_app()

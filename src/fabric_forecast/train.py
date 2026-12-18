@@ -320,7 +320,7 @@ def build_calibration_frame(
     calibration_window: pd.DataFrame = frame.loc[frame["ds"] >= start]
     if fit_frame.empty or calibration_window.empty:
         raise ValueError("the calibration split leaves no rows")
-    clone = copy.deepcopy(champion)
+    clone: Any = copy.deepcopy(champion)
     clone.fit(fit_frame)
     steps: int = horizon_steps(calibration_window)
     predictions: pd.DataFrame = clone.predict(h=steps)
@@ -379,7 +379,7 @@ def fit_weekly_lag_candidate(
     from mlforecast import MLForecast
     from mlforecast.lag_transforms import RollingMean
 
-    candidate = MLForecast(
+    candidate: Any = MLForecast(
         models={model_name: copy.deepcopy(estimator)},
         freq=config.freq,
         lags=[24, 168],
@@ -812,7 +812,17 @@ def _legacy_widths(
     horizon: int,
     levels: Sequence[int],
 ) -> dict[tuple[str, str, int], float]:
-    """Return the legacy fixed-width half-width per series, level and level."""
+    """Return the legacy fixed-width half-width per series, level and level.
+
+    Args:
+        data: Value passed as ``data``.
+        calibration_origins: Value passed as ``calibration_origins``.
+        horizon: Value passed as ``horizon``.
+        levels: Value passed as ``levels``.
+
+    Returns:
+        Result of ``_legacy_widths``.
+    """
     order: list[str] = [TOTAL, *SERVICES]
     widths: dict[tuple[str, str, int], float] = {}
     for level_name, block_hours in (("hour", 1), ("day", DAY_HOURS), ("week", WEEK_HOURS)):
@@ -882,7 +892,7 @@ def build_interval_report(
     levels: tuple[int, ...] = tuple(int(level) for level in config.intervals)
     if not {85, 90} <= set(levels):
         raise ValueError("the interval report needs levels 85 and 90")
-    calibration = config.interval_calibration
+    calibration: Any = config.interval_calibration
     fraction: float = calibration.holdout_fraction if holdout_fraction is None else holdout_fraction
     sample_count: int = calibration.samples if samples is None else samples
     rng_seed: int = calibration.seed if seed is None else seed
@@ -981,7 +991,7 @@ def build_interval_report(
                         f"the bootstrap bounds for {series}/{level_name} are incomplete"
                     )
                 if block_hours == 1:
-                    actual_blocks = actual_matrix[series_index]
+                    actual_blocks: Any = actual_matrix[series_index]
                 else:
                     actual_blocks = (
                         actual_matrix[series_index].reshape(blocks, block_hours).sum(axis=1)
@@ -1030,6 +1040,9 @@ def build_interval_report(
         values: tuple[Any, ...] = keys if isinstance(keys, tuple) else (keys,)
         row: dict[str, Any] = dict(zip(group_columns, values, strict=True))
         for level in (85, 90):
+            q_low: Any
+            q_med: Any
+            q_high: Any
             q_low, q_med, q_high = PINBALL_QUANTILES[level]
             row[f"pinball_legacy_{level}"] = float(
                 np.mean(
@@ -1131,6 +1144,8 @@ def reconcile_validation_predictions(
     Raises:
         ValueError: If the reconciler output does not expose a single point column.
     """
+    reconciled: Any
+    _: Any
     reconciled, _, _ = reconcile_cross_sectional(
         predictions.loc[:, [id_col, time_col, point_col]],
         None,

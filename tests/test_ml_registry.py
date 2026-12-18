@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import ml_registry
 import pytest
 
 
 def test_registry_settings_reads_the_block() -> None:
     """The folder, experiment and model come from the [ml] block."""
+    folder: Any
+    experiment: Any
+    model: Any
     folder, experiment, model = ml_registry.registry_settings(
         {"folder": "ml/registry", "experiment": "demand", "model": "demand"}
     )
@@ -24,7 +29,7 @@ def test_registry_settings_requires_all_values() -> None:
 
 def test_resolve_folder_id_walks_nested_folders() -> None:
     """The nested path resolves through parentFolderId."""
-    folders = [
+    folders: list[Any] = [
         {"id": "ml-id", "displayName": "ml"},
         {"id": "ops-id", "displayName": "ops"},
         {"id": "registry-id", "displayName": "registry", "parentFolderId": "ml-id"},

@@ -134,6 +134,11 @@ def _connection_creator(
     """
 
     def create_connection() -> Any:
+        """Open a database connection with a fresh access token.
+
+        Returns:
+            Result of ``create_connection``.
+        """
         token: str = str(credential.get_token(TOKEN_SCOPE).token)
         if timeout_seconds is None:
             return _open_connection(connection_string, token)
@@ -950,7 +955,7 @@ def build_forecast_chart(
         tooltip.append(alt.Tooltip("actual_label:N", title="Actual"))
     if has_compare:
         tooltip.append(alt.Tooltip("y_hat_compare_label:N", title="Comparison origin"))
-    band_90 = (
+    band_90: Any = (
         alt.Chart(display)
         .mark_area(opacity=0.18, color=BAND_90_COLOR, interpolate="monotone")
         .encode(
@@ -959,7 +964,7 @@ def build_forecast_chart(
             y2="hi_90:Q",
         )
     )
-    band_85 = (
+    band_85: Any = (
         alt.Chart(display)
         .mark_area(opacity=0.22, color=BAND_85_COLOR, interpolate="monotone")
         .encode(
@@ -1000,7 +1005,7 @@ def build_forecast_chart(
             .mark_point(filled=True, size=26, color=ACTUAL_COLOR)
             .encode(x=x, y=_y_channel("y:Q", title="Trips", axis=y_axis, y_domain=y_domain))
         )
-    hover = alt.selection_point(
+    hover: Any = alt.selection_point(
         fields=["target_start_local"], nearest=True, on="pointerover", empty=False
     )
     layers.append(
@@ -1119,7 +1124,7 @@ def render_forecast_table(
             if column in display.columns
         ]
         table: pd.DataFrame = display.loc[:, table_columns]
-        styled = table.style.format(
+        styled: Any = table.style.format(
             {column: format_number for column in numeric},
             na_rep="",
         )
@@ -1257,6 +1262,8 @@ def render_forecast_view(
         .sort_values("h")
         .reset_index(drop=True)
     )
+    actuals_frame: pd.DataFrame | None
+    _actuals_error: DashboardError | None
     actuals_frame, _actuals_error = _safe_actuals(
         selected_origin,
         series=None if show_all_series else active_series,
@@ -1268,7 +1275,7 @@ def render_forecast_view(
     else:
         rows_with_actual = rows.assign(y=float("nan"))
 
-    compare_expander = st.expander(
+    compare_expander: Any = st.expander(
         "Compare with another origin", expanded=state.get("origin2") is not None
     )
     with compare_expander:
@@ -1340,7 +1347,7 @@ def render_forecast_view(
             )
             series_domain: tuple[float, float] = series_y_domain(series_rows)
             with columns[index % 2]:
-                chart = build_forecast_chart(
+                chart: Any = build_forecast_chart(
                     series_rows,
                     series=series_name,
                     x_title=axis_timezone_title,
@@ -1430,6 +1437,8 @@ def render_accuracy_view(
         .sort_values("h")
         .reset_index(drop=True)
     )
+    actuals_frame: pd.DataFrame | None
+    actuals_error: DashboardError | None
     actuals_frame, actuals_error = _safe_actuals(selected_origin, level=selected_level)
     if actuals_frame is None:
         st.info(
@@ -1504,9 +1513,9 @@ def render_accuracy_view(
                 delta_rows: list[dict[str, str]] = []
                 for key, label, kind in labels:
                     if kind == "percent":
-                        current_text = format_percent(overall[key])
-                        other_text = format_percent(compare_metrics[key])
-                        delta_text = format_percent(compare_metrics[key] - overall[key])
+                        current_text: str = format_percent(overall[key])
+                        other_text: str = format_percent(compare_metrics[key])
+                        delta_text: str = format_percent(compare_metrics[key] - overall[key])
                     elif kind == "decimal":
                         current_text = format_decimal(overall[key])
                         other_text = format_decimal(compare_metrics[key])
@@ -1595,7 +1604,7 @@ def render_monitoring_view() -> None:
         if watermark_error is not None:
             st.caption(watermark_error.message)
     else:
-        latest = watermark.iloc[0]
+        latest: Any = watermark.iloc[0]
         latest_mapping: Mapping[str, Any] = {str(key): value for key, value in latest.items()}
         freshness: dict[str, Any] = dashboard.watermark_freshness(latest_mapping)
         lag: float = (
@@ -1699,6 +1708,8 @@ def main() -> None:
     state: dict[str, Any] = dashboard.parse_query_state(
         st.query_params, origins=origins, series=dashboard.SERIES_ORDER
     )
+    header_left: Any
+    header_right: Any
     header_left, header_right = st.columns([4, 2], vertical_alignment="bottom")
     with header_left:
         st.title("Demand forecast")
@@ -1712,6 +1723,11 @@ def main() -> None:
         )
     selected_view: str = view_choice if view_choice is not None else str(state["view"])
 
+    origin_column: Any
+    level_column: Any
+    series_column: Any
+    spacer_column: Any
+    refresh_column: Any
     origin_column, level_column, series_column, spacer_column, refresh_column = st.columns(
         [1.1, 0.95, 1.7, 2.6, 0.75], vertical_alignment="bottom"
     )

@@ -11,7 +11,7 @@ import subprocess
 from collections.abc import Callable
 from typing import Any
 
-Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+type Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 DEFAULT_TIMEOUT_SECONDS: float = 120.0
 
 

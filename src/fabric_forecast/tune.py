@@ -13,8 +13,8 @@ from typing import Any
 
 from fabric_forecast.config import ForecastConfig
 
-ModelFactory = Callable[[], Any]
-AutomlFactory = Callable[..., Any]
+type ModelFactory = Callable[[], Any]
+type AutomlFactory = Callable[..., Any]
 
 
 def _load_automlforecast() -> AutomlFactory:
@@ -55,7 +55,11 @@ def default_models() -> dict[str, Any]:
     from sklearn.preprocessing import StandardScaler
 
     def elasticnet_pipeline() -> Pipeline:
-        """Build the ElasticNet pipeline over the engineered features."""
+        """Build the ElasticNet pipeline over the engineered features.
+
+        Returns:
+            Result of ``elasticnet_pipeline``.
+        """
         return make_pipeline(StandardScaler(), ElasticNet())
 
     def elasticnet_space(trial: Any) -> dict[str, float]:

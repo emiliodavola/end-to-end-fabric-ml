@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from replay_split import (
@@ -46,6 +47,8 @@ def test_slot_label_round_trips() -> None:
 
 def test_slice_bounds_are_half_open() -> None:
     """The slot covers 15 minutes and excludes the next slot."""
+    start: Any
+    end: Any
     start, end = slice_bounds("2026-08-01T0015")
     assert start == datetime(2026, 8, 1, 0, 15)
     assert end == datetime(2026, 8, 1, 0, 30)
@@ -66,7 +69,7 @@ def test_chunk_path_is_partitioned_by_slot_label() -> None:
 def test_slot_to_aware_uses_new_york() -> None:
     """The slot is attached to America/New_York, not UTC."""
     value: datetime = slot_to_aware("2026-08-01T0015")
-    offset = value.utcoffset()
+    offset: Any = value.utcoffset()
     assert offset is not None
     assert offset.total_seconds() == -4 * 3600
 

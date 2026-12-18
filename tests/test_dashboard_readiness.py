@@ -30,7 +30,11 @@ def _failing_engine(message: str) -> Any:
     """
 
     def connect() -> Any:
-        """Raise the configured connection error."""
+        """Raise the configured connection error.
+
+        Returns:
+            Result of ``connect``.
+        """
         raise RuntimeError(message)
 
     return SimpleNamespace(connect=connect)
@@ -41,7 +45,7 @@ def test_readiness_probe_reports_ready_on_a_working_connection() -> None:
     from sqlalchemy import create_engine
 
     engine: Any = create_engine("sqlite://")
-    result = streamlit_app.readiness_probe(engine=engine, timeout_seconds=5)
+    result: Any = streamlit_app.readiness_probe(engine=engine, timeout_seconds=5)
     assert result.ready is True
     assert result.status == "ready"
     assert result.category == "ok"
@@ -54,10 +58,14 @@ def test_readiness_probe_reports_ready_on_a_working_connection() -> None:
 def test_readiness_probe_reports_missing_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing FABRIC_SQL_* variables are reported as configuration failures."""
+    """Missing FABRIC_SQL_* variables are reported as configuration failures.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     monkeypatch.delenv("FABRIC_SQL_SERVER", raising=False)
     monkeypatch.delenv("FABRIC_SQL_DATABASE", raising=False)
-    result = streamlit_app.readiness_probe(timeout_seconds=4)
+    result: Any = streamlit_app.readiness_probe(timeout_seconds=4)
     assert result.ready is False
     assert result.status == "not_ready"
     assert result.category == "configuration"
@@ -80,9 +88,16 @@ def test_readiness_probe_classifies_failures_without_leaking_details(
     message: str,
     expected_category: str,
 ) -> None:
-    """Failure categories are distinguishable and secrets stay out of logs."""
+    """Failure categories are distinguishable and secrets stay out of logs.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        caplog: Pytest log capture fixture.
+        message: Error message.
+        expected_category: Value passed as ``expected_category``.
+    """
     caplog.set_level(logging.ERROR, logger="fabric_forecast.dashboard")
-    result = streamlit_app.readiness_probe(engine=_failing_engine(message), timeout_seconds=6)
+    result: Any = streamlit_app.readiness_probe(engine=_failing_engine(message), timeout_seconds=6)
     assert result.ready is False
     assert result.status == "not_ready"
     assert result.category == expected_category
@@ -102,13 +117,26 @@ def test_readiness_probe_rejects_non_positive_timeout() -> None:
 
 
 def test_connection_creator_forwards_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The bounded probe timeout reaches the pyodbc connection opener."""
+    """The bounded probe timeout reaches the pyodbc connection opener.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
 
     def fake_open(
         connection_string: str, token: str, *, timeout_seconds: int | None = None
     ) -> object:
-        """Record the arguments passed to the connection opener."""
+        """Record the arguments passed to the connection opener.
+
+        Args:
+            connection_string: Value passed as ``connection_string``.
+            token: Value passed as ``token``.
+            timeout_seconds: Value passed as ``timeout_seconds``.
+
+        Returns:
+            Result of ``fake_open``.
+        """
         captured["connection_string"] = connection_string
         captured["token"] = token
         captured["timeout_seconds"] = timeout_seconds
@@ -128,7 +156,11 @@ def test_connection_creator_forwards_the_timeout(monkeypatch: pytest.MonkeyPatch
 def test_readiness_engine_uses_configured_endpoint_and_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The dedicated probe engine receives the env endpoint and timeout."""
+    """The dedicated probe engine receives the env endpoint and timeout.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
     captured: dict[str, Any] = {}
 
     def fake_build(
@@ -138,7 +170,17 @@ def test_readiness_engine_uses_configured_endpoint_and_timeout(
         credential: Any | None = None,
         timeout_seconds: int | None = None,
     ) -> Any:
-        """Record the engine build arguments and return a disposable stub."""
+        """Record the engine build arguments and return a disposable stub.
+
+        Args:
+            server: Value passed as ``server``.
+            database: Value passed as ``database``.
+            credential: Value passed as ``credential``.
+            timeout_seconds: Value passed as ``timeout_seconds``.
+
+        Returns:
+            Result of ``fake_build``.
+        """
         captured.update(
             {
                 "server": server,
@@ -165,7 +207,12 @@ def test_readiness_cli_emits_ready_line_and_exit_code(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The CLI prints the structured line and exits 0 when ready."""
+    """The CLI prints the structured line and exits 0 when ready.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
 
     def fake_probe(*, timeout_seconds: int = 10) -> streamlit_app.ReadinessResult:
         """Return a ready result with the requested timeout.
@@ -193,7 +240,12 @@ def test_readiness_cli_exits_non_zero_when_not_ready(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The CLI prints the failure line and exits 1 when readiness fails."""
+    """The CLI prints the failure line and exits 1 when readiness fails.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
 
     def fake_probe(*, timeout_seconds: int = 10) -> streamlit_app.ReadinessResult:
         """Return an authentication failure result.

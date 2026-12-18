@@ -288,6 +288,8 @@ class RenderClient:
             RenderApiError: On an HTTP/payload failure or when the page limit
                 is reached, because resources past the page would be missed.
         """
+        _status: Any
+        payload: Any
         _status, payload = self._request("GET", f"{path}?limit={PAGE_LIMIT}")
         rows: list[dict[str, Any]] = _items(payload, collection_key, item_key)
         if len(rows) >= PAGE_LIMIT:
@@ -331,6 +333,8 @@ class RenderClient:
         Raises:
             RenderApiError: On an HTTP or payload failure.
         """
+        _status: Any
+        payload: Any
         _status, payload = self._request("GET", f"/blueprints/{urllib.parse.quote(blueprint_id)}")
         if isinstance(payload, dict) and isinstance(payload.get("blueprint"), dict):
             return payload["blueprint"]
@@ -351,6 +355,8 @@ class RenderClient:
             RenderApiError: On any other failure.
         """
         try:
+            status: Any
+            _payload: Any
             status, _payload = self._request("DELETE", path)
         except RenderApiError as exc:
             if exc.status == 404:

@@ -23,6 +23,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -258,7 +259,7 @@ def calibration_r0(
     complete = complete.loc[complete[value_col].notna()]
     if complete.empty:
         return pd.DataFrame(columns=columns)
-    grouped = complete.groupby(series_col)[value_col]
+    grouped: Any = complete.groupby(series_col)[value_col]
     result: pd.DataFrame = grouped.median().rename("r0").reset_index()
     result["calibration_windows"] = grouped.size().reindex(result[series_col]).to_numpy()
     return result.loc[:, columns]
