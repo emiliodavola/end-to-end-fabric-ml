@@ -372,6 +372,15 @@ the challenger run stays CLI/schedule-owned and remains the open integration ste
 replay is complete (2026-12-13), the monitor is live, and the pure alert and trigger rules are
 covered by the D32 tests.
 
+**Implementation note (#119/#127)**: the hourly serving and monitoring reads push their
+version/series/time filters and column projections into Spark before `toPandas()`
+(`Serve_Forecast` filters `forecast_interval_residuals` by active `model_version` and
+`interval_method`; `Monitor_Forecast` applies the 35-day cutoff plus the lag-7 lookback and series
+predicates). Notebook orchestration phases (selection, guarded promotion, baseline/version
+handling, calibration/residual wiring and summary updates) live in `fabric_forecast.orchestration`
+and are covered by behavioral tests with fake Spark/MLflow adapters; persisted output schemas and
+interval/monitoring math are unchanged.
+
 ### D11 — Anti-clickops map `[decided]`
 
 | Component | Code path | Status |
@@ -1105,7 +1114,7 @@ scripts/capacity_utils.py  # deterministic Fabric capacity selection
 justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
+odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```

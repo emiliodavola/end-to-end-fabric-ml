@@ -26,12 +26,14 @@ def test_serve_notebook_wires_the_pipeline() -> None:
     assert "forecast_calibration" in text
     assert "common_last_finalized" in text
     assert "gold_predictions" in text
+    assert "select_serving_configuration" in text
 
 
 def test_serve_notebook_loads_the_interval_residuals() -> None:
-    """Serving selects the interval method and the residuals of the served version."""
+    """Serving delegates the filtered residual read and interval wiring to the library."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_interval_residuals" in text
+    assert "load_serving_calibration" in text
     assert "interval_residuals" in text
     assert "interval_method" in text
     assert "calibration_run_id" in text
@@ -61,11 +63,11 @@ def test_serve_notebook_uses_the_replay_clock() -> None:
 
 
 def test_serve_notebook_uses_the_persisted_reconciliation_winner() -> None:
-    """Serving reads the selected reconciliation method instead of hardcoding bottom_up."""
+    """Serving delegates the selection resolution instead of hardcoding bottom_up."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert 'DEFAULT_RECONCILIATION: str = "bottom_up"' in text
-    assert 'champion.get("reconciliation")' in text
-    assert "DEFAULT_RECONCILIATION" in text
+    assert "select_serving_configuration" in text
+    assert "default_reconciliation=DEFAULT_RECONCILIATION" in text
     assert "reconciliation=reconciliation_method" in text
     assert (
         "write_predictions(result.predictions, origin.issuance_hour, reconciliation_method)" in text
@@ -73,10 +75,9 @@ def test_serve_notebook_uses_the_persisted_reconciliation_winner() -> None:
 
 
 def test_serve_notebook_skips_calibration_for_origin_bootstrap() -> None:
-    """The bootstrap path does not read forecast_calibration or fit conformal."""
+    """The bootstrap path is delegated to the library and never fits conformal."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert 'if interval_method == "origin_bootstrap_v1":' in text
-    assert 'calibration = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])' in text
+    assert "load_serving_calibration" in text
     assert "reconcile_cross_temporal" not in text
 
 

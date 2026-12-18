@@ -19,11 +19,13 @@ def test_train_notebook_platform() -> None:
 
 
 def test_train_notebook_uses_the_library_and_the_gold_table() -> None:
-    """The notebook imports the package and reads gold_demand_hourly."""
+    """The notebook calls the orchestration library for selection and promotion."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "from fabric_forecast" in text
     assert "gold_demand_hourly" in text
-    assert "set_registered_model_alias" in text
+    assert "run_selection" in text
+    assert "register_champion" in text
+    assert "apply_promotion_guard" in text
     assert '"champion"' in text
 
 
@@ -34,49 +36,47 @@ def test_train_notebook_declares_the_environment_block() -> None:
     assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text
 
 
-def test_train_notebook_overwrites_the_calibration_schema() -> None:
-    """The calibration write forces a schema overwrite for a stable table."""
+def test_train_notebook_delegates_calibration_persistence() -> None:
+    """The notebook delegates the schema-overwriting calibration write to the library."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert '"forecast_calibration"' in text
-    assert "overwriteSchema" in text
+    assert "forecast_calibration" in text
+    assert "CALIBRATION_TABLE" in text
+    assert "persist_interval_artifacts" in text
 
 
 def test_train_notebook_writes_interval_residuals_and_report() -> None:
-    """The backtest persists the residuals, report and enforced gate results."""
+    """The notebook delegates the interval backtest, report and gate wiring."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_interval_residuals" in text
-    assert "build_interval_residuals" in text
-    assert "build_interval_report" in text
-    assert "evaluate_interval_gates" in text
-    assert "promotion_with_interval_gates" in text
-    assert "interval_gates_passed" in text
-    assert "interval_report.json" in text
-    assert "interval_method" in text
+    assert "build_interval_calibration" in text
+    assert "persist_interval_artifacts" in text
+    assert "interval.gates" in text
+    assert "apply_promotion_guard" in text
 
 
 def test_train_notebook_records_selection_winner_and_refit_source() -> None:
-    """The training summary persists the selected configuration and refit source."""
+    """The training candidate block persists the selected configuration and refit source."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "selection_ranking" in text
-    assert "evaluate_reconciliation_levels" in text
+    assert "run_selection" in text
+    assert "fit_champion" in text
     assert '"reconciliation": best_reconciliation' in text
     assert '"selected_configuration": best_selected' in text
     assert '"final_refit_source": "selected_configuration"' in text
 
 
 def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
-    """The run stores the val baseline and applies the D22 guards."""
+    """The notebook stores the val baseline and delegates the D22 guards."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_monitoring_baseline" in text
-    assert "calibration_r0" in text
-    assert "promotion_decision" in text
-    assert "champion_prev" in text
-    assert '"Staging"' in text
-    assert "calibration_written" in text
+    assert "build_baseline_rows" in text
+    assert "write_baseline_table" in text
+    assert "apply_promotion_guard" in text
+    assert "champion_prev=promotion.champion_prev" in text
+    assert "calibration_written=artifacts.calibration_written" in text
 
 
 def test_train_notebook_load_check_uses_the_configured_horizon() -> None:
-    """The load check predicts config.raw_steps, not a stale hardcoded horizon."""
+    """The load check is delegated to the library with the configured horizon."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "loaded.predict(config.raw_steps)" in text
+    assert "register_champion" in text
     assert "loaded.predict(171)" not in text

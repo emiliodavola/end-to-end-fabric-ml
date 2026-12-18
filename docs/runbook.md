@@ -208,10 +208,10 @@ Dockerfile          # Render Docker image (Python 3.12, ODBC 18, app dependency 
 render.yaml         # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy of the exact main commit
 odd/
-  tasks/            # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
-                    # dashboard-refresh, dataplatform-profile, dataplatform-reliability,
-                    # full-teardown, gold-layer, hourly-forecast, interval-calibration,
-                    # monitoring, render-deployment, shared-tooling
+  tasks/            # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
+                    # august-replay, bug-sweep, dashboard-refresh, dataplatform-profile,
+                    # dataplatform-reliability, full-teardown, gold-layer, hourly-forecast,
+                    # interval-calibration, monitoring, render-deployment, shared-tooling
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -403,6 +403,7 @@ uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_anal
 | `schema.py` | `gold_predictions` columns, target windows and validator |
 | `job.py` | deterministic hourly pipeline (`forecast_path → reconcile → schema`) |
 | `watermark.py` | `H = f + (D_max + 1)`, lag and lease |
+| `orchestration.py` | notebook orchestration phases (selection, promotion, baseline/version handling, calibration/residual wiring, summaries) with narrow Spark/MLflow adapters and Spark pushdown reads |
 
 The local test environment installs the same versions through the `forecast` dependency group:
 
@@ -701,6 +702,14 @@ The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the deci
 triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
 on 2026-12-15.
+
+The hourly reads push their filters and column projections into Spark before `toPandas()` (#119):
+`Serve_Forecast` filters `forecast_interval_residuals` by active `model_version`/`interval_method`
+and selects only the bootstrap columns plus `run_id`; `Monitor_Forecast` applies the 35-day cutoff,
+the 7-day lag-7 lookback, the channel series list, the level/variant predicates and column pruning
+(logical version/interval handling stays in `fabric_forecast.orchestration`). The orchestration
+phases for training, serving and monitoring live in `fabric_forecast.orchestration` with fake
+Spark/MLflow adapter tests (#127); persisted schemas and interval/monitoring math are unchanged.
 
 Schedule the monitor hourly (it is idempotent per window and cheap for a 35-day lookback):
 
