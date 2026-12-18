@@ -198,7 +198,8 @@ mirror is only a CI fixture.
 The **ingestion** window runs from 2019-02 (the first month with the complete four-channel
 hierarchy) to 2026-07, plus the August replay. The canonical values live once in
 `conf/window.json`; manifest, ingest, silver, and gold consume that window (the same file is
-uploaded to each lakehouse `_config`). The dataset's 2011-01 → 2019-01 total-only history
+uploaded to each lakehouse `_config` before running those notebooks; missing `window.json` fails
+fast). The dataset's 2011-01 → 2019-01 total-only history
 is available but **descoped** (D39). See D28 for the staged ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`

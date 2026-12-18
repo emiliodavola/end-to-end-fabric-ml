@@ -109,6 +109,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 | 2026-12-18 | Shared tooling consolidation (#182) | `fabric_cli` is the single `fab` wrapper with timeout/retry for idempotent reads; month, capacity and interval helpers are shared; profile schedule/status paths come from `conf/<profile>.toml`; Environment publish logs elapsed time and rejects missing Environment folders. |
+| 2026-12-18 | Canonical window + batched ingest live (#180/#110/#104) | Uploaded `conf/window.json` and current `ingest.json`/`silver.json`/`gold.json` to the three lakehouse `_config` folders; republished all 9 dataplatform notebooks from `feat/dataplatform-reliability` (PR #185); each `_config` lists `window.json`. |
 
 ## Environment layout (current)
 
@@ -273,7 +274,17 @@ canonical `window.json`; a fresh workspace has none until step 10 runs. The silv
 `window.json` and `silver.json` from `lh_silver` after step 11. The gold notebooks read
 `window.json` and `gold.json` from `lh_gold` and the reference CSVs from
 `lh_gold/Files/reference/` after step 12. `conf/window.json` is the single source of truth for
-`start_month`/`end_month`; upload the same file to every lakehouse `_config`. `bootstrap.py` creates the `Files/_config` directories, the
+`start_month`/`end_month`; upload the same file to every lakehouse `_config`.
+
+**Required before deploy/run (verified 2026-12-18):** `window.json` must exist in each lakehouse
+`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, or
+`Build_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `deploy.py`
+publishes definitions only and does not upload runtime config files, so upload `conf/window.json`
+and the current `ingest.json`/`silver.json`/`gold.json` first. On 2026-12-18 the three `_config`
+folders were updated and all 9 dataplatform notebooks were republished from branch
+`feat/dataplatform-reliability` (PR #185).
+
+`bootstrap.py` creates the `Files/_config` directories, the
 `Files/reference` directory in `lh_gold`, and the generated `fabric/dataplatform/parameter.yml`
 (gitignored) with the current workspace and lakehouse ids; `deploy.py` requires that generated file.
 Both scripts default to `--profile dataplatform`; the analytics consumer uses `--profile analytics`,
@@ -898,7 +909,8 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    defaults to `--profile dataplatform` (reads `conf/dataplatform.toml`).
 2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks from
    `fabric/dataplatform/`. `deploy.py` requires `fabric/dataplatform/parameter.yml`; a fresh clone
-   must run bootstrap first.
+   must run bootstrap first. Deploying definitions does not upload runtime files; step 3 uploads
+   `window.json` before any job runs.
 3. **Upload the configs and reference data** (bootstrap created the directories; the copies are
    idempotent):
    ```powershell

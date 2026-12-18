@@ -278,7 +278,10 @@ get subtly wrong. Let Fabric produce the first copy.
   `Files/_config/`; the silver notebooks read `silver.json` and `window.json`; gold reads
   `gold.json` and `window.json`. Upload the files with `fab cp` (see the runbook setup steps).
   `conf/window.json` is the single source for `start_month`/`end_month`; upload the same copy to
-  each `_config`. A deployed item is a definition, not its runtime files.
+  each `_config`. Missing `window.json` makes `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`
+  and `Build_Gold` fail fast with `FileNotFoundError`, so upload it before running the notebooks
+  (verified 2026-12-18: uploaded to all three lakehouses and republished the 9 dataplatform
+  notebooks). A deployed item is a definition, not its runtime files.
 - The same applies to `Files/reference/`: the committed TLC code and zone lookups under
   `conf/reference/` are uploaded with `fab cp` to `lh_gold/Files/reference/`; bootstrap creates the
   directory. The gold notebooks read them with the **relative** Spark path `Files/reference/...`.
