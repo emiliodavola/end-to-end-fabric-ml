@@ -349,3 +349,26 @@ def test_render_docs_describe_the_readiness_probe() -> None:
     assert "/_stcore/health" in guide
     assert "status=ready category=ok" in guide
     assert "SELECT 1" in guide
+
+
+def test_deploy_workflow_resolves_render_workspace_before_reading_logs() -> None:
+    """The workflow resolves the workspace ID so non-interactive log calls work."""
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = workflow["jobs"]["deploy"]["steps"]
+    names: list[str] = [str(step.get("name", "")) for step in steps]
+    resolve_index: int = names.index("Resolve Render workspace")
+    readiness_index: int = next(
+        index for index, name in enumerate(names) if "readiness" in name.lower()
+    )
+    failure_logs_index: int = next(
+        index for index, name in enumerate(names) if "Dump recent logs" in name
+    )
+    assert resolve_index < readiness_index < failure_logs_index
+    resolve: dict[str, Any] = steps[resolve_index]
+    run: str = str(resolve["run"])
+    assert "https://api.render.com/v1/services/$SRV" in run
+    assert "ownerId" in run
+    assert "RENDER_WORKSPACE" in run
+    assert "GITHUB_ENV" in run
+    assert resolve["env"]["RENDER_API_KEY"] == "${{ secrets.RENDER_API_KEY }}"
+    assert resolve["env"]["SRV"] == "${{ secrets.RENDER_SERVICE_ID }}"
