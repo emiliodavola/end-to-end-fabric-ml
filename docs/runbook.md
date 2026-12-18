@@ -113,6 +113,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-18 | Quality gates + config-derived sample live (#180/#105) | Uploaded updated `conf/ingest.json` (cast-null threshold) and `conf/silver.json` (validation sample/thresholds) to `lh_bronze`/`lh_silver` `_config`; republished all 9 dataplatform notebooks from `feat/dataplatform-quality-gates` (PR #186), including `Ingest_Bronze`, `Build_Silver` and `Validate_Silver`. |
 | 2026-12-18 | Silver build ledger config + notebook live (#180/#100) | Uploaded `conf/silver.json` with ledger/reset settings to `lh_silver/Files/_config/silver.json`; republished all 9 dataplatform notebooks from `feat/dataplatform-silver-ledger` (PR #187). `silver_build_ledger` is created/updated by the next `Build_Silver` run. |
 | 2026-12-18 | Dataplatform status + config upload live (#180/#108) | Ran `scripts/upload_configs.py` for both profiles (9 dataplatform files incl. reference, 1 analytics `forecast.json`; all verified via `fab ls`) and republished the 9 dataplatform + 5 analytics notebooks from `feat/dataplatform-status-upload` (PR #188). `status.py --profile dataplatform --json` now reports manifest, ingest, validations, replay ledger/watermark/clock state and counts live. |
+| 2026-12-18 | Small-file control + Maintenance live (#180/#103) | Regenerated `fabric/dataplatform/parameter.yml` via `bootstrap.py` (includes Maintenance); uploaded all mapped configs/reference for both profiles; republished all 10 dataplatform notebooks (incl. `Maintenance`) and 5 analytics notebooks; republished `Forecast_Environment` (Full mode, 530.3s, elapsed logging verified); status live returns `NotFound`-absent optional maintenance summary as unknown. |
 
 ## Environment layout (current)
 
@@ -127,7 +128,7 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
-justfile            # implemented: bootstrap | deploy | status | status-all | upload-configs | destroy | destroy-all | versions | test | lint
+justfile            # implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
 conf/
   dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling, dataplatform_status, uploads
   analytics.toml    # capacity, workspace, lakehouse, scheduling, status, uploads
@@ -188,6 +189,8 @@ scripts/
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
   fabric_config.py  # profile paths and config-driven scheduling/status sections
   upload_configs.py # idempotent profile config/reference upload via fab cp -f
+  maintenance.py    # start the Maintenance notebook (OPTIMIZE/VACUUM)
+  maintenance_helpers.py # pure maintenance SQL/retention and replay day-batch helpers
   month_utils.py    # strict YYYY-MM parser/range/previous-month helpers
   capacity_utils.py # deterministic Fabric capacity selection shared by scripts
   status.py         # read-only workspace/items/runs/serving summary (paths from conf)
@@ -747,6 +750,19 @@ failure or malformed payload exits nonzero with the error instead of printing ze
 unknown summary. `scripts/upload_configs.py` (or `just upload-configs`) uploads every file mapped
 in the profile's `[uploads]` table with `fab cp ... -f`, so rerunning is idempotent.
 
+## Delta maintenance and small-file control
+
+`fabric/dataplatform/ops/Maintenance.Notebook/` runs `OPTIMIZE` then `VACUUM ... RETAIN 168 HOURS`
+on `silver_trips`, `gold_demand_hourly` and the replay ledger/watermark/clock tables (override
+`TABLES`, `RETENTION_HOURS >= 168`, `RUN_VACUUM`, or `DRY_RUN`). It records per-table `numFiles` and
+`sizeInBytes` before/after in `lh_gold/Files/_maintenance_log/summary.json`; status dataplatform
+surfaces that summary. Run it with `just maintenance` or
+`uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Maintenance.Notebook" --json`.
+`Prepare_Replay` now batches replay chunks into daily `slice_day` partitions (one file per service/
+day instead of one per slot), while `Replay_Month` reads both old slot-partitioned and new day-
+batched layouts and coalesces each silver/gold append; run Maintenance after a long replay to
+compact the Delta files.
+
 Teardown is separate from deploy and never runs implicitly. It requires the exact workspace name and
 `--yes`; without `--yes` it prints the plan and exits 2. An absent workspace is a no-op. Destroy the
 analytics consumer before the dataplatform workspace because it reads `lh_gold`:
@@ -786,6 +802,7 @@ cleanly rather than let services expire. It is never scheduled or run automatica
 just --list
 just status analytics
 just upload-configs dataplatform
+just maintenance
 just destroy dataplatform ws_dataplatform_dev -- --yes
 just destroy-all -- --yes
 ```

@@ -250,6 +250,7 @@ get subtly wrong. Let Fabric produce the first copy.
   - `fabric/dataplatform/ops/Prepare_Replay.Notebook/`
   - `fabric/dataplatform/ops/Replay_Month.Notebook/`
   - `fabric/dataplatform/ops/Validate_Replay.Notebook/`
+  - `fabric/dataplatform/ops/Maintenance.Notebook/`
 - `fabric/analytics/` is the consumer profile root, deployed with
   `scripts/deploy.py --profile analytics`:
   - `fabric/analytics/ml/Analytics_Smoke.Notebook/`

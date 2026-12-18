@@ -272,6 +272,9 @@ def test_collect_reports_dataplatform_sections() -> None:
         "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/progress.json": json.dumps(
             {"processed": 11952}
         ),
+        "gold.Folder/lh_gold.Lakehouse/Files/_maintenance_log/summary.json": json.dumps(
+            {"finished_at": "2026-12-18T00:00:00+00:00", "retention_hours": 168, "tables": []}
+        ),
     }
     listings: dict[str, list[str]] = {
         "ws_dataplatform_dev.Workspace": [
@@ -329,13 +332,40 @@ def test_collect_reports_dataplatform_sections() -> None:
     assert report["replay"]["ledger"]["complete"] is True
     assert report["replay"]["watermark"]["table_present"] is True
     assert report["replay"]["clock"]["table_present"] is True
+    assert report["maintenance"]["retention_hours"] == 168
     assert report["file_counts"]["silver"]["table_count"] == 1
     assert report["file_counts"]["gold"]["table_count"] == 4
     rendered: str = status.render(report)
     assert "manifest: complete=True" in rendered
     assert "replay: ledger table=True" in rendered
     assert "silver validation: passed" in rendered
+    assert "maintenance: finished_at=" in rendered
     assert "files: silver tables=1" in rendered
+
+
+def test_download_optional_json_treats_not_found_as_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing optional file (NotFound) is unknown, not a query failure.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+
+    def missing(path: str, *, runner: object = None) -> bool:
+        """Raise a Fabric NotFound error.
+
+        Args:
+            path: Workspace path being checked.
+            runner: Ignored subprocess runner.
+
+        Returns:
+            Never returns; raises FabricError.
+        """
+        raise status.fabric_cli.FabricError(f"fab exists {path}: NotFound could not be found")
+
+    monkeypatch.setattr(status.fabric_cli, "exists", missing)
+    assert status.download_optional_json("ws_dataplatform_dev", "missing/file.json") is None
 
 
 def test_download_optional_json_surfaces_copy_failure() -> None:

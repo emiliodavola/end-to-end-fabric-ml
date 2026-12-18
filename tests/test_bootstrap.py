@@ -216,7 +216,7 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
             "replace_value": {"DEV": "gold-id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Build_Gold", "Validate_Gold"],
+            "item_name": ["Build_Gold", "Validate_Gold", "Maintenance"],
         },
         {
             "find_value": bootstrap.DEFAULT_LAKEHOUSE_WORKSPACE_PATTERN,
@@ -235,6 +235,7 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
                 "Validate_Gold",
                 "Replay_Month",
                 "Validate_Replay",
+                "Maintenance",
             ],
         },
     ]

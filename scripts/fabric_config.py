@@ -273,6 +273,7 @@ def dataplatform_status_settings(
         "gold_validation_path",
         "replay_summary_path",
         "replay_progress_path",
+        "maintenance_summary_path",
         "silver_lakehouse_path",
         "gold_lakehouse_path",
     )

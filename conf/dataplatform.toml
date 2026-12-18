@@ -25,12 +25,12 @@ lh_gold = "gold"
 # workspace-name literal in notebooks that reference the workspace by name.
 [parameterization]
 workspace_name_source = "ws_dataplatform_dev"
-workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold", "Replay_Month", "Validate_Replay"]
+workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold", "Replay_Month", "Validate_Replay", "Maintenance"]
 
 [parameterization.lakehouse_items]
 lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_Month", "Validate_Replay"]
 lh_silver = ["Build_Silver", "Validate_Silver"]
-lh_gold = ["Build_Gold", "Validate_Gold"]
+lh_gold = ["Build_Gold", "Validate_Gold", "Maintenance"]
 
 [scheduling]
 default_item = "replay"
@@ -46,6 +46,7 @@ silver_validation_path = "silver.Folder/lh_silver.Lakehouse/Files/_validation/si
 gold_validation_path = "gold.Folder/lh_gold.Lakehouse/Files/_validation/gold_validation.json"
 replay_summary_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/summary.json"
 replay_progress_path = "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/progress.json"
+maintenance_summary_path = "gold.Folder/lh_gold.Lakehouse/Files/_maintenance_log/summary.json"
 silver_lakehouse_path = "silver.Folder/lh_silver.Lakehouse"
 gold_lakehouse_path = "gold.Folder/lh_gold.Lakehouse"
 

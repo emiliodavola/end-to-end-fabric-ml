@@ -99,7 +99,13 @@ def _download_text(
         fabric_cli.FabricError: If the copy fails or the downloaded file cannot be read.
     """
     source: str = f"{workspace}.Workspace/{relative_path}"
-    if not fabric_cli.exists(source, runner=runner):
+    try:
+        present: bool = fabric_cli.exists(source, runner=runner)
+    except fabric_cli.FabricError as exc:
+        if "NotFound" in str(exc) or "could not be found" in str(exc):
+            return None
+        raise
+    if not present:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         destination: Path = Path(tmp) / Path(relative_path).name
@@ -384,6 +390,7 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
         "ingest": None,
         "validations": None,
         "replay": None,
+        "maintenance": None,
         "file_counts": None,
     }
     if not fabric_cli.exists(workspace_path, runner=runner):
@@ -418,6 +425,9 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
             ),
         }
         report["replay"] = replay_status(workspace, dataplatform_config, runner=runner)
+        report["maintenance"] = download_optional_json(
+            workspace, dataplatform_config["maintenance_summary_path"], runner=runner
+        )
         report["file_counts"] = {
             "silver": lakehouse_counts(
                 workspace, dataplatform_config["silver_lakehouse_path"], runner=runner
@@ -495,6 +505,13 @@ def render(report: dict[str, Any]) -> str:
             f"{ledger.get('table_present')} counts={ledger.get('counts')} "
             f"complete={ledger.get('complete')}; watermark table="
             f"{watermark.get('table_present')}; clock table={clock.get('table_present')}"
+        )
+    maintenance: Any = report.get("maintenance")
+    if isinstance(maintenance, dict):
+        lines.append(
+            f"maintenance: finished_at={maintenance.get('finished_at')} "
+            f"retention_hours={maintenance.get('retention_hours')} "
+            f"tables={len(maintenance.get('tables', []))}"
         )
     counts: Any = report.get("file_counts")
     if isinstance(counts, dict):

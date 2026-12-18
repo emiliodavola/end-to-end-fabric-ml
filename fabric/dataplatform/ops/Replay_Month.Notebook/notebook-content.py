@@ -966,10 +966,19 @@ def read_slice(service: str, label: str) -> DataFrame | None:
     """
     service = validate_service(service)
     label = validate_slice_label(label)
-    mount: str = f"/lakehouse/default/{REPLAY_ROOT}/{service}/slice_label={label}"
+    root: str = f"{REPLAY_ROOT}/{service}"
+    mount: str = f"/lakehouse/default/{root}"
     if not os.path.exists(mount):
         return None
-    return spark.read.parquet(f"{REPLAY_ROOT}/{service}/slice_label={label}")
+    frame: DataFrame = spark.read.parquet(root)
+    # Old slot-partitioned layouts still read through the slice_label column;
+    # new day-batched writes also prune by slice_day.
+    if "slice_day" in frame.columns:
+        frame = frame.where(F.col("slice_day") == label[:10])
+    frame = frame.where(F.col("slice_label") == label)
+    if frame.limit(1).count() == 0:
+        return None
+    return frame
 
 
 def write_silver(service: str, label: str, frame: DataFrame) -> int:
@@ -983,7 +992,7 @@ def write_silver(service: str, label: str, frame: DataFrame) -> int:
     Returns:
         The number of canonical rows written.
     """
-    canonical: DataFrame = canonical_frame(frame, service)
+    canonical: DataFrame = canonical_frame(frame, service).coalesce(1)
     count: int = canonical.count()
     if not spark.catalog.tableExists(SILVER_TABLE):
         canonical.write.partitionBy("service", "year_month").format("delta").saveAsTable(
@@ -1050,6 +1059,7 @@ def write_gold(service: str, hours: list[datetime]) -> int:
         .withColumn("iso_week", F.weekofyear("pickup_hour").cast("int"))
         .withColumn("is_dst_fold", fold_column)
         .select(*GOLD_COLUMNS)
+        .coalesce(1)
     )
     if not spark.catalog.tableExists(GOLD_TABLE):
         gold.write.format("delta").saveAsTable(GOLD_TABLE)
