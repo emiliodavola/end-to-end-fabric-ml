@@ -15,6 +15,8 @@ Configuration comes from the environment, never from Git:
   (defaults to ``FABRIC_SQL_SERVER``).
 * ``FABRIC_GOLD_SQL_DATABASE``: database for actuals, default ``lh_gold``
   when ``FABRIC_GOLD_SQL_SERVER`` is set.
+* ``DASHBOARD_USERNAME`` / ``DASHBOARD_PASSWORD_HASH``: optional access gate
+  (PBKDF2 hash from ``app/access_control.py --hash``); unset keeps the app public.
 
 The app authenticates with ``DefaultAzureCredential`` and a
 ``https://database.windows.net/.default`` token.
@@ -43,6 +45,7 @@ SCRIPTS: Path = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import access_control  # noqa: E402
 import dashboard  # noqa: E402
 
 if TYPE_CHECKING:
@@ -55,6 +58,8 @@ READINESS_TIMEOUT_SECONDS: int = 10
 LOCAL_TIMEZONE_LABEL: str = dashboard.NEW_YORK_TIMEZONE
 UTC_LABEL: str = "UTC"
 LOGGER: logging.Logger = logging.getLogger("fabric_forecast.dashboard")
+AUTH_STATE_KEY: str = "dashboard_authenticated"
+AUTH_WARNING_STATE_KEY: str = "_dashboard_access_warning_logged"
 LEVELS: tuple[str, ...] = dashboard.LEVELS
 VIEWS: tuple[str, ...] = dashboard.VIEWS
 NUMERIC_COLUMNS: tuple[str, ...] = (
@@ -276,6 +281,45 @@ def gold_engine() -> Engine:
         The engine.
     """
     return gold_fabric_engine()
+
+
+def require_authentication() -> None:
+    """Require configured dashboard credentials before rendering or querying.
+
+    When ``DASHBOARD_USERNAME`` and ``DASHBOARD_PASSWORD_HASH`` are unset, the
+    dashboard remains public and logs one clear warning per session. When they
+    are set, a visitor must sign in before any loader or view runs; partial or
+    malformed configuration fails closed with a sanitized error.
+    """
+    config: access_control.AccessConfig = access_control.load_access_config()
+    if not config.auth_required:
+        if not st.session_state.get(AUTH_WARNING_STATE_KEY, False):
+            LOGGER.warning(
+                "Dashboard access control disabled: DASHBOARD_USERNAME and "
+                "DASHBOARD_PASSWORD_HASH are not set; the dashboard is public."
+            )
+            st.session_state[AUTH_WARNING_STATE_KEY] = True
+        return
+    if config.error is not None:
+        LOGGER.error("Dashboard access control misconfigured: %s", config.error)
+        st.error(config.error)
+        st.stop()
+        return
+    if st.session_state.get(AUTH_STATE_KEY) is True:
+        return
+    st.title("Demand forecast")
+    st.subheader("Sign in")
+    with st.form("dashboard_login"):
+        username: str = st.text_input("Username", key="login_username")
+        password: str = st.text_input("Password", type="password", key="login_password")
+        submitted: bool = st.form_submit_button("Sign in")
+    if submitted:
+        if access_control.verify_credentials(username, password, config):
+            st.session_state[AUTH_STATE_KEY] = True
+            st.rerun()
+        else:
+            st.error("Invalid username or password.")
+    st.stop()
 
 
 @st.cache_data(ttl=300)
@@ -1641,6 +1685,7 @@ def render_monitoring_view() -> None:
 def main() -> None:
     """Render the dashboard."""
     st.set_page_config(page_title="Fabric demand forecast", layout="wide")
+    require_authentication()
     try:
         origins: list[object] = load_origins()
     except Exception as exc:

@@ -26,3 +26,7 @@ services:
         sync: false
       - key: FABRIC_GOLD_SQL_SERVER
         sync: false
+      - key: DASHBOARD_USERNAME
+        sync: false
+      - key: DASHBOARD_PASSWORD_HASH
+        sync: false
