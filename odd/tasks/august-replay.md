@@ -8,7 +8,7 @@ S1. `gold_replay_ledger` exists with the D20 columns and a lease.
 S2. Missing slices are processed in order; a retried tick resolves to the same slice.
 S3. The 2026-07 equivalence test passes exactly for all four services, including TLC cross-month strays: `Prepare_Replay` includes rows whose pickup falls in the replay month even when they live in the previous month's file, and `Replay_Month.write_silver` scopes the silver `DELETE` by `year_month` so a foreign-month stray is neither deleted nor lost (supersedes the 2026-12-14 within-file amendment; see L23, #72).
 S4. August 2026 is produced by the replay and the serving watermark advances.
-S5. The 15-minute schedule is created and documented.
+S5. The replay schedule is created and documented (the accelerated fallback used a 30-minute scheduler; the D9 live cadence is 15-minute slots).
 S6. Accelerated fallback: the remaining August slots run in one pass and produce the same gold as the real-time mode for the same slots.
 S7. The ledger key is `(slice_id, service)`; statuses are `pending|running|done|failed|missing|quarantined`; failed rows are retried up to 3 attempts and then skipped, never blocking later slices forever.
 S8. A partial-month gold write does not zero-fill future hours; the finalized hour is `max(ds) - 3h` (D25).
@@ -24,11 +24,11 @@ S12. The cycle is idempotent and skips when the previous one is still running (D
 | T1 | S1, S2, S7, S12 | inline | done | `31cb58c`; `scripts/replay.py`, `tests/test_replay.py`; RED `ModuleNotFoundError`, GREEN 13 passed |
 | T2 | S8, S10 | inline | done | `91df9af`, `c873523` |
 | T2b | S8, S10, D9 pre-split | inline | done | `c873523` |
-| T3 | S5, S11 | inline | pending | scheduler + Phase 0 |
+| T3 | S5, S11 | inline | done | schedule `7845ecad` created every 30 min in the accelerated fallback (L16), disabled after completion (L19); replay ledger lease 15 min (`scripts/replay.py`); the D9 15-minute live cadence was not exercised |
 | T4 | S3 | inline | done: full month; yellow/fhv/fhvhv exact, green -1 June-file stray (amended S3) | `f4fedef`, `0a95311`, `0919ce7`; jobs `a71d727c`, `c97b8de1`, `57df802e`, `cc16a861` |
 | T5 | S6 | inline | done (code + slot live); accelerated live = full August (T7) | `f1d4f98` |
 | T6 | S9 | inline | done (live: clock_source=replay, lag 30 min, no alert) | `f1d4f98`, `48edaed` |
-| T7 | S4, S1, S2, S11, S12 | inline | partial: live first slot OK for 4 services (gold + watermarks); full August and serving watermark pending | `4de45fc` |
+| T7 | S4, S1, S2, S11, S12 | inline | done: accelerated pass completed 11,952/11,952 (2026-12-13), serving watermark origin `2026-09-01 02:00` / data_through `2026-08-31 23:00`, August gold reconciled 0 mismatches (L19, L25) | `4de45fc` |
 | T8 | docs | inline | done | D20 / runbook / L20-L21 |
 | T9 | S3 | inline | done: code + tests + live restore (43) + targeted green T4 exact; deploy + cleanup done | #72; `scripts/replay_silver.py`, `Prepare_Replay`, `Replay_Month`, tests; ruff/mypy (68) and pytest 318 green; L24 |
 
@@ -282,3 +282,13 @@ intact: `silver_trips` + the 9 production gold tables), and the test Files `_rep
 `_repair_log` were deleted. The full-month T4 across all four services remains an optional long run
 (~10-30 h at trial capacity; the first attempt was cancelled by `fab --wait --timeout`, which cancels
 the job, so drive it async or with a schedule).
+
+L26 (2026-12-18, #156): documentation alignment with live state. T3 and T7 are marked complete: the
+accelerated pass finished 11,952/11,952 on 2026-12-13, the serving watermark reached origin
+`2026-09-01 02:00` / `data_through 2026-08-31 23:00`, and the 30-minute accelerated schedule
+`7845ecad` was disabled after completion (the D9 15-minute live cadence was not run). The replay
+ledger lease is 15 minutes (`scripts/replay.py`) and the separate serving watermark lease is 120
+minutes (`src/fabric_forecast/watermark.py`, mirrored by `Serve_Forecast.LEASE_MINUTES`);
+`scripts/schedule_forecast.py` now defaults to 15 minutes for replay and 60 minutes for hourly
+serve/monitor. The full-month T4 after #72 remains an optional long run; no replay re-run was
+performed by this documentation change.

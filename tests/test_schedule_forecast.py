@@ -219,3 +219,36 @@ def test_schedule_command_can_target_the_replay_notebook() -> None:
     )
     assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook"
     assert '"interval": 30' in command[5]
+
+
+def test_default_interval_matches_each_schedule_kind(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Hourly jobs default to 60 minutes; the replay schedule defaults to 15.
+
+    Args:
+        capsys: Pytest capture fixture.
+    """
+    assert schedule_forecast.DEFAULT_INTERVALS == {
+        "serve": 60,
+        "monitor": 60,
+        "replay": 15,
+    }
+    assert schedule_forecast.parse_args(["--item", "replay"]).interval is None
+    common: list[str] = [
+        "--start",
+        "2026-12-09T00:00:00",
+        "--end",
+        "2026-12-13T00:00:00",
+        "--dry-run",
+    ]
+    replay_code: int = schedule_forecast.main(
+        ["--profile", "dataplatform", "--item", "replay", *common]
+    )
+    replay_out: str = capsys.readouterr().out
+    assert replay_code == 0
+    assert '"interval": 15' in replay_out
+    serve_code: int = schedule_forecast.main(common)
+    serve_out: str = capsys.readouterr().out
+    assert serve_code == 0
+    assert '"interval": 60' in serve_out

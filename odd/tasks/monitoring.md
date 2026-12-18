@@ -28,7 +28,8 @@ Branch: `feat/37-monitoring`. Delivery: one PR for the issue (`ask-on-risk`). Te
   the model that serves and records the `candidate` and `promotion` context.
 - **S7 (#37)** — The retraining trigger is persisted with its decision context (`retrain_requested`
   plus the triggering series/windows); dispatching the challenger run is CLI/schedule-owned and
-  waits for the challenger pipeline in #36, which is blocked by the August replay (#35).
+  remains the open integration step (the August replay completed and the challenger pipeline is not
+  wired to auto-dispatch yet).
 - **S8 (#37)** — Docs (`runbook`, `architecture-decisions`, `AGENTS.md`) describe the monitor, the
   table, the trigger and the promotion guards; `ruff`, `mypy` and `pytest` stay green.
 
@@ -41,8 +42,10 @@ Branch: `feat/37-monitoring`. Delivery: one PR for the issue (`ask-on-risk`). Te
 | T3 | S1, S4, S7 | inline | done | f98bd9c |
 | T4 | S8 | inline | done | 71ef872 |
 
-Delivery: PR #65 (`feat/37-monitoring`), refs #37 without closing it; live deployment, the August
-holdout and the challenger dispatch stay pending #35/#36.
+Delivery: PR #65 (`feat/37-monitoring`), refs #37 without closing it. Live deployment, the August
+holdout (2026-12-15; candidate v4 retained, 2026-12-16 rerun retained v5), the August baseline and
+the hourly `Monitor_Forecast` schedule (`ae2f96e6`) are complete; the challenger dispatch remains
+open. See L6.
 
 ## Log
 
@@ -74,3 +77,11 @@ L5 (2026-12-08): found and fixed a consistency defect introduced by the promotio
 `forecast_calibration` was written unconditionally inside the final run, so a **staged** candidate
 would have replaced the conformal calibration used by the serving model. The table is now written
 only when the candidate is promoted (or on bootstrap) and the summary records `calibration_written`.
+
+L6 (2026-12-18, #156): documentation alignment with live state. The August replay completed
+(2026-12-13), `Train_Forecast` backfilled `forecast_monitoring_baseline`, and `Monitor_Forecast` is
+live on the hourly schedule `ae2f96e6`; `gold_monitoring` has 32 windows for serving version 3,
+status ok, one `fhvhv` alert on 2026-08-31 with `retrain_requested`. The August holdout validation
+completed on 2026-12-15 (candidate v4 retained; Production stays `demand` v3) and the 2026-12-16
+rerun retained v5. The retraining trigger is persisted; dispatching the challenger pipeline remains
+the open integration step.

@@ -5,8 +5,8 @@
 > the configuration under `conf/`. Where the prose docs and the code disagree, the code
 > wins; this diagram was read from the code, not from the other `.md` files.
 >
-> Branch scope: current `main` after #76 (origin-bootstrap intervals live).
-> Snapshot: 2026-12-16.
+> Branch scope: current `main` after #178 (docs aligned, scikit-learn 1.10.0).
+> Snapshot: 2026-12-18.
 
 ## Legend
 
@@ -143,7 +143,7 @@ flowchart LR
 
   SC["OneLake shortcut<br/>lh_gold.dbo.gold_predictions"]:::done
   SCH["schedule_forecast.py<br/>hourly · Eastern Standard Time"]:::done
-  DASH["Streamlit dashboard<br/>Render config ready; deploy pending (#87)"]:::partial
+  DASH["Streamlit dashboard<br/>live on Render (#87)"]:::done
   EVAL["evaluate_intervals.py<br/>coverage / pinball"]:::partial
 
   PRED --> SC
@@ -217,25 +217,23 @@ flowchart LR
   `gold_monitoring` (32 windows for serving v3, hourly schedule `ae2f96e6`); `retrain_requested`
   is persisted but the challenger dispatch is not wired.
 - The `gold_predictions` table is exposed in `lh_gold` through a OneLake shortcut; the Streamlit
-  dashboard (Render config ready, deploy pending #87) and `scripts/evaluate_intervals.py` read it
-  over the SQL endpoint.
+  dashboard (live at <https://fabric-forecast-dashboard.onrender.com>; #87) and
+  `scripts/evaluate_intervals.py` read it over the SQL endpoint.
 
 ## 4. What remains to finish it
 
-The replay, August evaluation, monitoring and origin-bootstrap intervals are live. What remains
-is integration, hosting and the trial close.
+The replay, August evaluation, monitoring, origin-bootstrap intervals and Render dashboard
+hosting are live. What remains is integration and the trial close.
 
 ```mermaid
 flowchart LR
   D["Retraining dispatch → challenger pipeline"]:::pending
-  DASH["Dashboard hosting<br/>Render Blueprint + GitHub Actions (#87; deploy pending)"]:::pending
   T4["Optional full-month T4<br/>across all four services (D20)"]:::partial
   TUNE["Interval calibration tuning follow-up<br/>(yellow day/week over-cover)"]:::partial
   CLOSE["Close: scheduled export + reproducibility drill<br/>+ OneLake footprint measurement"]:::pending
   FREEZE["Freeze 2027-01-20 · trial expiry ~2027-01-25"]:::manual
 
   D --> CLOSE
-  DASH --> CLOSE
   T4 -.-> CLOSE
   TUNE -.-> CLOSE
   CLOSE --> FREEZE
@@ -249,17 +247,17 @@ flowchart LR
 | # | Remaining item | Evidence in code | Blocked by |
 |---|---|---|---|
 | 1 | Retraining dispatch to challenger pipeline | `retrain_requested` persisted in `Monitor_Forecast` | open decision |
-| 2 | Dashboard hosting on Render (#87) | `render.yaml`, `Dockerfile`, `.github/workflows/deploy-render.yml` | Render account/API key + secrets |
-| 3 | Close: scheduled export + reproducibility drill + OneLake measurement | `scripts/destroy.py` + `bootstrap.py` + `deploy.py` | decision/time |
-| 4 | Optional full-month T4 across all four services | `Validate_Replay` | optional long run |
-| 5 | Interval calibration tuning follow-up | `docs/interval-calibration.md` | optional (yellow day/week over-cover) |
-| 6 | Scheduler overlap / Phase-0 verification | `scripts/replay.py` lease, `conf` cadence | open decision |
-| 7 | GitHub UI security toggles (secret scanning, Dependabot, ruleset) | manual | manual |
+| 2 | Close: scheduled export + reproducibility drill + OneLake measurement | `scripts/destroy.py` + `bootstrap.py` + `deploy.py` | decision/time |
+| 3 | Optional full-month T4 across all four services | `Validate_Replay` | optional long run |
+| 4 | Interval calibration tuning follow-up | `docs/interval-calibration.md` | optional (yellow day/week over-cover) |
+| 5 | Scheduler overlap / Phase-0 verification | `scripts/replay.py` lease, `conf` cadence | open decision |
+| 6 | GitHub UI security toggles (secret scanning, Dependabot, ruleset) | manual | manual |
 
 Already done and not on this list: the three-lakehouse medallion, the analytics consumer, the
 August replay (11,952/11,952), the 672-hour retrain and live serving (`demand` v3), the August
 evaluation and guarded promotion, the hourly `Monitor_Forecast` schedule, the origin-bootstrap
-intervals (`origin_bootstrap_v1`, 2026-12-16), and the status/destroy/versions tooling.
+intervals (`origin_bootstrap_v1`, 2026-12-16), the live Render dashboard
+(<https://fabric-forecast-dashboard.onrender.com>), and the status/destroy/versions tooling.
 
 ## 5. How this diagram was derived (code references)
 

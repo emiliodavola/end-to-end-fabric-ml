@@ -247,11 +247,16 @@ get subtly wrong. Let Fabric produce the first copy.
   - `fabric/dataplatform/ops/Enable_Bronze_CDF.Notebook/`
   - `fabric/dataplatform/ops/Validate_Silver.Notebook/`
   - `fabric/dataplatform/ops/Validate_Gold.Notebook/`
+  - `fabric/dataplatform/ops/Prepare_Replay.Notebook/`
+  - `fabric/dataplatform/ops/Replay_Month.Notebook/`
+  - `fabric/dataplatform/ops/Validate_Replay.Notebook/`
 - `fabric/analytics/` is the consumer profile root, deployed with
   `scripts/deploy.py --profile analytics`:
   - `fabric/analytics/ml/Analytics_Smoke.Notebook/`
   - `fabric/analytics/ml/Train_Forecast.Notebook/`
   - `fabric/analytics/ml/Serve_Forecast.Notebook/`
+  - `fabric/analytics/ml/Monitor_Forecast.Notebook/`
+  - `fabric/analytics/ml/Forecast_Environment.Environment/`
   - `fabric/analytics/ops/Validate_Analytics.Notebook/`
   The generated `fabric/analytics/parameter.yml` scopes the notebooks to the `lh_analytics` id,
   the analytics workspace id, the `source_workspace` name, and the `Forecast_Environment` ids.
@@ -278,9 +283,11 @@ get subtly wrong. Let Fabric produce the first copy.
 - The generated `parameter.yml` has a gold rule mapping `Build_Gold` / `Validate_Gold` to the
   `lh_gold` id, and the workspace-name rule includes both gold notebooks (their code references
   `ws_dataplatform_dev.lh_silver.dbo.silver_trips`).
-- Next: the analytics consumer, the forecast training/registry (smoke and full-budget champion
-  `B_postcovid`/`lgb` v6, 2026-12-07) and the hourly serving are in place. Monitoring (D10) and the
-  August replay (D9) follow. Fabric platform versions are snapshotted in `docs/fabric-versions.md`.
+- In place: the analytics consumer, forecast training/registry (smoke and full-budget champion;
+  `demand` v3 serving with August holdout v4 retained), hourly serving, hourly monitoring
+  (`Monitor_Forecast`, `gold_monitoring`) and the completed August replay
+  (`Prepare_Replay` / `Replay_Month`, ledger/watermark/clock, accelerated pass complete 2026-12-13).
+  Fabric platform versions are snapshotted in `docs/fabric-versions.md`.
 
 ## 9. Troubleshooting: `PyToIPynbFailure` on deploy
 
@@ -386,7 +393,8 @@ two scoped rules:
 The Environment must exist before the notebook is published, because `$items` resolves repository
 items at publish time. Publish with `--types Environment` first, then `--types Notebook`. The rule
 is scoped to `environment_items`, so it never rewrites the lakehouse workspace id.
-`conf/analytics.toml` scopes the rules to `Train_Forecast` and `Serve_Forecast`.
+`conf/analytics.toml` scopes the environment rule to `Train_Forecast`, `Serve_Forecast` and
+`Monitor_Forecast` (and the workspace/lakehouse rules to all five analytics notebooks).
 
 `lh_gold` exposes `gold_predictions` through a one-time OneLake shortcut
 (`Tables/dbo/gold_predictions.Shortcut`), so the consumer workspace reads
