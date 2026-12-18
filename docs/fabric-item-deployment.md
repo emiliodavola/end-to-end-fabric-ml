@@ -364,7 +364,10 @@ dependencies:
 
 Publishing is a two-phase operation handled by `fabric-cicd`: it uploads the definition to the
 Environment staging area and then calls `POST .../environments/{id}/staging/publish` (Full mode).
-The deploy waits for `publishDetails.state` to reach `success`; this can take 20+ minutes. Each
+The deploy waits for `publishDetails.state` to reach `success`; this can take 20+ minutes.
+`scripts/deploy.py` logs the start and completion/failure of an Environment publish with elapsed
+seconds, and refuses `--types Environment` when no `*.Environment` item folder is staged. Keep the
+terminal or CI job timeout at 30+ minutes and do not interrupt the publish. Each
 custom wheel must stay under the 200 MB upload limit and the 150 MB Git commit limit; do not commit
 it.
 

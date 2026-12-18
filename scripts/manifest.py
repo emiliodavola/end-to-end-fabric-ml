@@ -32,6 +32,7 @@ from typing import Any
 from urllib import error, request
 
 from atomic_io import atomic_write_text
+from month_utils import month_range
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT: Path = ROOT / "conf" / "manifest.csv"
@@ -66,58 +67,6 @@ class ManifestRow:
     etag: str
     last_modified: str
     status: str
-
-
-def month_range(start: str, end: str) -> list[str]:
-    """Return every ``YYYY-MM`` month from ``start`` to ``end``, inclusive.
-
-    Args:
-        start: First month, as ``YYYY-MM``.
-        end: Last month, as ``YYYY-MM``.
-
-    Returns:
-        The ordered list of months.
-
-    Raises:
-        ValueError: If a month is malformed or ``start`` is after ``end``.
-    """
-    start_year: int
-    start_month: int
-    start_year, start_month = _parse_month(start)
-    end_year: int
-    end_month: int
-    end_year, end_month = _parse_month(end)
-    if (start_year, start_month) > (end_year, end_month):
-        raise ValueError(f"start {start!r} is after end {end!r}")
-    months: list[str] = []
-    year: int
-    month: int
-    year, month = start_year, start_month
-    while (year, month) <= (end_year, end_month):
-        months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            year, month = year + 1, 1
-    return months
-
-
-def _parse_month(value: str) -> tuple[int, int]:
-    """Split a ``YYYY-MM`` string into ``(year, month)`` integers.
-
-    Args:
-        value: Input value.
-
-    Returns:
-        Result of ``_parse_month``.
-    """
-    parts: list[str] = value.split("-")
-    if len(parts) != 2 or len(parts[0]) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
-        raise ValueError(f"invalid month {value!r}, expected YYYY-MM")
-    year: int = int(parts[0])
-    month: int = int(parts[1])
-    if not 1 <= month <= 12:
-        raise ValueError(f"invalid month {value!r}, expected YYYY-MM")
-    return year, month
 
 
 def manifest_url(service: str, year_month: str) -> str:

@@ -106,6 +106,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-13 | August replay complete (#35) | `Prepare_Replay`/`Replay_Month` deployed with `gold_replay_ledger`/`watermark`/`clock`; accelerated pass **complete** 11,952/11,952 (2026-12-13); final serving watermark origin `2026-09-01 02:00` / `data_through 2026-08-31 23:00`; the schedule was disabled after completion. |
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
+| 2026-12-18 | Shared tooling consolidation (#182) | `fabric_cli` is the single `fab` wrapper with timeout/retry for idempotent reads; month, capacity and interval helpers are shared; profile schedule/status paths come from `conf/<profile>.toml`; Environment publish logs elapsed time and rejects missing Environment folders. |
 
 ## Environment layout (current)
 
@@ -122,8 +123,8 @@ uv.lock             # committed lockfile
 .venv/              # local env (gitignored)
 justfile            # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
 conf/
-  dataplatform.toml # capacity (deterministic), workspace, folders, medallion lakehouses
-  analytics.toml    # capacity, workspace, folders, source_workspace, analytics lakehouse
+  dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling replay item
+  analytics.toml    # capacity, workspace, lakehouse, scheduling serve/monitor, status serving/summary
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
   ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
   silver.json       # silver builder config (services, month range, target table, reset flag)
@@ -173,8 +174,11 @@ scripts/
   manifest.py       # regenerate conf/manifest.csv with one HEAD per file
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
-  fabric_cli.py     # shared fab wrapper (JSON envelope, existence, listing)
-  status.py         # read-only workspace/items/runs/serving summary
+  fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
+  fabric_config.py  # profile paths and config-driven scheduling/status sections
+  month_utils.py    # strict YYYY-MM parser/range/previous-month helpers
+  capacity_utils.py # deterministic Fabric capacity selection shared by scripts
+  status.py         # read-only workspace/items/runs/serving summary (paths from conf)
   check_conventions.py  # AGENTS.md rules 8-9 docstring/annotation checker
   destroy.py        # guarded workspace teardown (exact name + --yes)
   dashboard.py      # dashboard data contract over the SQL endpoint
@@ -191,7 +195,8 @@ render.yaml         # Render free Docker web service Blueprint (#87)
 odd/
   tasks/            # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
                     # dashboard-refresh, dataplatform-profile, full-teardown, gold-layer,
-                    # hourly-forecast, interval-calibration, monitoring, render-deployment
+                    # hourly-forecast, interval-calibration, monitoring, render-deployment,
+                    # shared-tooling
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -334,8 +339,12 @@ Publish the Environment (Full mode through the staging/publish API; can take 20+
 uv run python scripts/deploy.py --profile analytics --types Environment
 ```
 
-The deploy waits for the Environment publish state before returning. Keep this out of the fast
-notebook loop. Verify the custom library from a notebook attached to the Environment:
+The deploy waits for the Environment publish state before returning and logs when the publish
+starts and finishes (with elapsed seconds). Keep this out of the fast notebook loop. A full
+Environment publish can take 20+ minutes, so run it in a terminal or CI job whose timeout leaves
+at least 30+ minutes of headroom and do not interrupt it; `deploy.py` refuses `--types Environment`
+when no `*.Environment` item folder is staged. Verify the custom library from a notebook attached
+to the Environment:
 ```python
 import fabric_forecast
 
@@ -597,7 +606,9 @@ As the replay advances, the latest row moves; the final target is origin `2026-0
 gold hour written) and `gold_replay_clock` is the simulated slot used by serving for lag.
 
 **Schedule**: `scripts/schedule_forecast.py` defaults to 60 minutes for the hourly `serve`/`monitor`
-schedules and 15 minutes for `replay` (the D9 live cadence). The actual accelerated fallback pass ran
+schedules and 15 minutes for `replay` (the D9 live cadence); the scheduled item paths and supported
+items come from each profile's `[scheduling]` section in `conf/<profile>.toml`. The actual
+accelerated fallback pass ran
 `uv run python scripts/schedule_forecast.py --profile dataplatform --item replay --interval 30
 --start ... --end ...`, which created `7845ecad-ae35-4667-a29f-266c87dcef44` (enabled, every 30
 min, end `2026-12-14`, up to 500 slices per fire); it was disabled after completion. While a batch
@@ -699,7 +710,8 @@ uv run python scripts/status.py --profile analytics --json
 ```
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
-(`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a genuinely missing
+(paths read from the profile's `[status]` section; the analytics profile points at
+`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a genuinely missing
 summary is reported as unknown, while a Fabric/auth query failure or malformed payload exits
 nonzero with the error instead of printing zero runs or an unknown summary.
 

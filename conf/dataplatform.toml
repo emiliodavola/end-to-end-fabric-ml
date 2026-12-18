@@ -31,3 +31,9 @@ workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Valida
 lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_Month", "Validate_Replay"]
 lh_silver = ["Build_Silver", "Validate_Silver"]
 lh_gold = ["Build_Gold", "Validate_Gold"]
+
+[scheduling]
+default_item = "replay"
+
+[scheduling.items]
+replay = "ops.Folder/Replay_Month.Notebook"

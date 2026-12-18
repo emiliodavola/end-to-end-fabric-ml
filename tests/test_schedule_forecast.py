@@ -221,6 +221,32 @@ def test_schedule_command_can_target_the_replay_notebook() -> None:
     assert '"interval": 30' in command[5]
 
 
+def test_schedule_paths_are_derived_from_profile_config(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scheduling items and defaults come from ``conf/<profile>.toml``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        'workspace = "ws_custom"\n[scheduling]\ndefault_item = "nightly"\n'
+        '[scheduling.items]\nnightly = "custom.Folder/Nightly.Notebook"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    assert schedule_forecast.default_item_path("analytics") == "custom.Folder/Nightly.Notebook"
+    schedule_forecast.validate_args(
+        "analytics", "nightly", "2026-12-07T00:00:00", "2026-12-08T00:00:00", 60
+    )
+    payload: Any = schedule_forecast.schedule_payload(
+        "2026-12-07T00:00:00", "2026-12-08T00:00:00", 60, "Eastern Standard Time"
+    )
+    command: list[str] = schedule_forecast.command("ws_custom", payload)
+    assert command[3] == "ws_custom.Workspace/custom.Folder/Nightly.Notebook"
+
+
 def test_default_interval_matches_each_schedule_kind(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

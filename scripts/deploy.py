@@ -25,11 +25,13 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import fabric_config
 import yaml
 from azure.identity import DefaultAzureCredential
 from fabric_cicd import FabricWorkspace, publish_all_items
@@ -56,7 +58,7 @@ def profile_root(profile: str) -> Path:
     Returns:
         The ``fabric/<profile>`` directory.
     """
-    return FABRIC_ROOT / profile
+    return fabric_config.profile_root(profile, FABRIC_ROOT)
 
 
 FABRIC_DIR: Path = profile_root(DEFAULT_PROFILE)
@@ -206,6 +208,20 @@ def build_project_wheel(out_dir: Path = DIST_DIR) -> Path:
     return wheels[-1]
 
 
+def environment_dirs(profile_dir: Path) -> list[Path]:
+    """Return the Environment item folders under a profile root.
+
+    Args:
+        profile_dir: Profile item root (``fabric/<profile>``).
+
+    Returns:
+        Sorted Environment item directories.
+    """
+    if not profile_dir.is_dir():
+        return []
+    return sorted(path for path in profile_dir.rglob(f"*{ENVIRONMENT_SUFFIX}") if path.is_dir())
+
+
 def stage_environment_wheels(profile_dir: Path, wheel: Path) -> list[Path]:
     """Copy the wheel into every Environment item's custom libraries.
 
@@ -222,9 +238,7 @@ def stage_environment_wheels(profile_dir: Path, wheel: Path) -> list[Path]:
     """
     distribution: str = wheel_distribution_name(wheel)
     staged: list[Path] = []
-    for environment in sorted(profile_dir.rglob(f"*{ENVIRONMENT_SUFFIX}")):
-        if not environment.is_dir():
-            continue
+    for environment in environment_dirs(profile_dir):
         libraries: Path = environment.joinpath(*CUSTOM_LIBRARIES_PARTS)
         libraries.mkdir(parents=True, exist_ok=True)
         for old in libraries.glob("*.whl"):
@@ -398,7 +412,13 @@ def main(argv: list[str] | None = None) -> int:
     removed: int = clean_generated_caches(fabric_dir)
     if removed:
         print(f"Removed {removed} generated cache entries from {fabric_dir}.")
-    if ENVIRONMENT_ITEM_TYPE in item_types:
+    publishing_environment: bool = ENVIRONMENT_ITEM_TYPE in item_types
+    if publishing_environment:
+        if not environment_dirs(fabric_dir):
+            raise SystemExit(
+                f"no *{ENVIRONMENT_SUFFIX} item folder found under {fabric_dir}; "
+                f"refusing --types {ENVIRONMENT_ITEM_TYPE} publish"
+            )
         wheel: Path = build_project_wheel()
         staged: list[Path] = stage_environment_wheels(fabric_dir, wheel)
         print(f"Built {wheel.name} and staged it in {len(staged)} Environment item(s).")
@@ -408,7 +428,21 @@ def main(argv: list[str] | None = None) -> int:
         f"Publishing {options['item_type_in_scope']} to "
         f"{options['workspace_name']} ({options['environment']})..."
     )
-    publish_all_items(workspace)
+    started: float | None = None
+    if publishing_environment:
+        started = time.monotonic()
+        print(
+            "Environment publish started (Full mode; expected 20+ minutes; "
+            "keep the runner alive and do not interrupt)."
+        )
+    try:
+        publish_all_items(workspace)
+    except Exception:
+        if started is not None:
+            print(f"Environment publish failed after {time.monotonic() - started:.1f}s.")
+        raise
+    if started is not None:
+        print(f"Environment publish completed in {time.monotonic() - started:.1f}s.")
     print("Deploy complete (create-or-update).")
     return 0
 

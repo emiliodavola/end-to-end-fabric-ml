@@ -39,19 +39,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import fabric_cli
+import fabric_config
 from atomic_io import atomic_write_text
+from capacity_utils import fabric_capacity_names, select_capacity
 from ml_registry import ensure_registry
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 FABRIC_ROOT: Path = ROOT / "fabric"
 DEFAULT_PROFILE: str = "dataplatform"
+__all__: list[str] = ["fabric_capacity_names", "select_capacity"]
 
 
 def profile_root(profile: str) -> Path:
@@ -63,7 +66,7 @@ def profile_root(profile: str) -> Path:
     Returns:
         The ``fabric/<profile>`` directory.
     """
-    return FABRIC_ROOT / profile
+    return fabric_config.profile_root(profile, FABRIC_ROOT)
 
 
 def parameter_file(profile: str = DEFAULT_PROFILE) -> Path:
@@ -75,7 +78,7 @@ def parameter_file(profile: str = DEFAULT_PROFILE) -> Path:
     Returns:
         The ``fabric/<profile>/parameter.yml`` path.
     """
-    return profile_root(profile) / "parameter.yml"
+    return fabric_config.parameter_file(profile, FABRIC_ROOT)
 
 
 DEFAULT_FOLDERS: tuple[str, ...] = ("bronze", "silver", "gold", "ops")
@@ -87,182 +90,51 @@ DEFAULT_LAKEHOUSES: dict[str, str] = {
 
 
 def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
+    """Delegate a ``fab ... --json`` call to the shared CLI wrapper.
 
     Args:
-        *args: Arguments forwarded to the helper.
+        *args: CLI arguments after ``fab``.
 
     Returns:
-        Result of ``fab``.
+        The parsed JSON envelope.
     """
-    cmd: list[str] = ["fab", *args, "--json"]
-    try:
-        proc: subprocess.CompletedProcess[str] = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8"
-        )
-    except FileNotFoundError as exc:
-        raise SystemExit("`fab` not found. Run with `uv run python scripts/bootstrap.py`.") from exc
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stdout + proc.stderr)
-        raise SystemExit(f"fab failed: {' '.join(cmd)}")
-    try:
-        envelope: Any = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"fab returned non-JSON output: {proc.stdout!r}") from exc
-    if not isinstance(envelope, dict):
-        raise SystemExit(f"fab returned a non-object JSON payload: {proc.stdout!r}")
-    return envelope
-
-
-def _result(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Return the envelope's ``result`` object or fail on a malformed shape.
-
-    Args:
-        envelope: Parsed ``fab --json`` envelope.
-
-    Returns:
-        The ``result`` mapping.
-
-    Raises:
-        SystemExit: If ``result`` is missing or not an object.
-    """
-    result: Any = envelope.get("result")
-    if not isinstance(result, dict):
-        raise SystemExit(f"fab returned a malformed envelope: missing result object: {envelope!r}")
-    return result
+    return fabric_cli.run_fab(list(args))
 
 
 def api_values(*args: str) -> list[dict[str, Any]]:
-    """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
+    """Delegate a ``fab api`` read to the shared CLI wrapper.
 
     Args:
         *args: Arguments passed to ``fab api``.
 
     Returns:
         The concatenated object entries.
-
-    Raises:
-        SystemExit: If the envelope or any chunk is malformed.
     """
-    envelope: dict[str, Any] = fab("api", *args)
-    data: Any = _result(envelope).get("data", [])
-    if not isinstance(data, list):
-        raise SystemExit(f"fab api returned a malformed data payload: {data!r}")
-    values: list[dict[str, Any]] = []
-    for chunk in data:
-        if not isinstance(chunk, dict):
-            raise SystemExit(f"fab api returned a non-object chunk: {chunk!r}")
-        text: Any = chunk.get("text")
-        if not isinstance(text, dict) or not isinstance(text.get("value"), list):
-            raise SystemExit(f"fab api returned a malformed text chunk: {chunk!r}")
-        for entry in text["value"]:
-            if not isinstance(entry, dict):
-                raise SystemExit(f"fab api returned a non-object value entry: {entry!r}")
-            values.append(entry)
-    return values
+    return fabric_cli.api_values(*args)
 
 
 def ls_names(path: str | None = None) -> set[str]:
-    """Return the names visible at the root or inside a workspace path.
+    """Delegate listing a workspace path to the shared CLI wrapper.
 
     Args:
         path: Optional workspace path; ``None`` lists the root.
 
     Returns:
         The entry names.
-
-    Raises:
-        SystemExit: If the listing payload is malformed.
     """
-    args: list[str] = ["ls"] if path is None else ["ls", path]
-    envelope: dict[str, Any] = fab(*args)
-    data: Any = _result(envelope).get("data", [])
-    if not isinstance(data, list):
-        raise SystemExit(f"fab ls returned a malformed data payload: {data!r}")
-    names: set[str] = set()
-    for entry in data:
-        if not isinstance(entry, dict):
-            raise SystemExit(f"fab ls returned a non-object entry: {entry!r}")
-        name: Any = entry.get("name")
-        if not isinstance(name, str) or not name:
-            raise SystemExit(f"fab ls returned an entry without a valid name: {entry!r}")
-        names.add(name)
-    return names
+    return fabric_cli.ls_names(path)
 
 
 def exists(path: str) -> bool:
-    """Return whether a workspace path (item or folder) exists.
+    """Delegate a workspace existence probe to the shared CLI wrapper.
 
     Args:
         path: Workspace path to probe.
 
     Returns:
-        ``True`` for a literal ``true`` response, ``False`` for a literal
-        ``false`` response.
-
-    Raises:
-        SystemExit: If the response is malformed or reports anything else.
+        ``True`` for a literal ``true`` response, ``False`` for ``false``.
     """
-    envelope: dict[str, Any] = fab("exists", path)
-    message: str = str(_result(envelope).get("message", "")).strip().lower()
-    if message == "true":
-        return True
-    if message == "false":
-        return False
-    raise SystemExit(
-        f"fab exists returned an unexpected response for {path!r}: {message!r} "
-        "(expected 'true' or 'false')"
-    )
-
-
-def fabric_capacity_names(capacities: list[dict[str, Any]]) -> list[str]:
-    """Return the sorted display names of the Fabric (``FTL*``/``F*``) capacities.
-
-    Args:
-        capacities: Value passed as ``capacities``.
-
-    Returns:
-        Result of ``fabric_capacity_names``.
-    """
-    names: list[str] = []
-    for capacity in capacities:
-        name: Any = capacity.get("displayName")
-        sku: str = str(capacity.get("sku", ""))
-        if name and sku.startswith(("FTL", "F")):
-            names.append(str(name))
-    return sorted(set(names))
-
-
-def select_capacity(capacities: list[dict[str, Any]], configured: str, override: str | None) -> str:
-    """Resolve the capacity display name deterministically.
-
-    Args:
-        capacities: The raw capacity payloads from ``fab api -X get capacities``.
-        configured: The ``capacity`` value from the profile TOML.
-        override: The ``FABRIC_CAPACITY`` environment value, if any.
-
-    Returns:
-        The capacity display name to use.
-
-    Raises:
-        SystemExit: If the requested capacity is unknown, none exists, or the
-            automatic resolution is ambiguous.
-    """
-    candidates: list[str] = fabric_capacity_names(capacities)
-    target: str = (override or configured or "").strip()
-    if target and target.lower() != "auto":
-        if target in candidates:
-            return target
-        available: str = ", ".join(candidates) or "none"
-        raise SystemExit(f"Capacity {target!r} not found among Fabric capacities: {available}")
-    if len(candidates) == 1:
-        return candidates[0]
-    if not candidates:
-        raise SystemExit("No Fabric capacity (FTL* or F*) found")
-    raise SystemExit(
-        "Multiple Fabric capacities found; pin one explicitly with FABRIC_CAPACITY "
-        "or the `capacity` key in the profile TOML (conf/<profile>.toml): " + ", ".join(candidates)
-    )
+    return fabric_cli.exists(path)
 
 
 def configured_folders(config: dict[str, Any]) -> list[str]:
@@ -669,17 +541,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Load the profile configuration and idempotently provision its resources.
+def _bootstrap_profile(profile: str) -> int:
+    """Provision one validated profile and return a success code.
 
     Args:
-        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+        profile: Workspace profile name.
 
     Returns:
         ``0`` when provisioning succeeds.
     """
-    args: argparse.Namespace = parse_args(argv)
-    profile: str = str(args.profile)
     config: dict[str, Any] = load_config(profile)
 
     capacities: list[dict[str, Any]] = api_values("-X", "get", "capacities")
@@ -718,6 +588,24 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Bootstrap complete (idempotent).")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Load the profile configuration and idempotently provision its resources.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
+
+    Returns:
+        ``0`` when provisioning succeeds, ``1`` on a Fabric CLI failure.
+    """
+    args: argparse.Namespace = parse_args(argv)
+    profile: str = str(args.profile)
+    try:
+        return _bootstrap_profile(profile)
+    except fabric_cli.FabricError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
 
 
 if __name__ == "__main__":
