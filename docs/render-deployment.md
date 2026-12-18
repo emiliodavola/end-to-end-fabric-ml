@@ -16,12 +16,21 @@ GitHub main push / workflow_dispatch
   -> .github/workflows/deploy-render.yml (GitHub Actions, pinned Render CLI v2.44.0 + SHA256SUMS)
   -> Render CLI `render deploys create <srv-id> --wait --confirm --commit <GITHUB_SHA>`
   -> Render free Docker web service `fabric-forecast-dashboard` (render.yaml)
-       builds root Dockerfile (Python 3.12-slim, ODBC Driver 18, uv app group)
+       builds root Dockerfile (Python 3.12-slim pinned by digest, ODBC Driver 18 pinned by package version, checksum-verified uv, locked app group)
        runs Streamlit on 0.0.0.0:${PORT:-8501}, health check /_stcore/health
   -> Fabric SQL endpoints (TDS 1433) using Azure service principal env vars
        lh_analytics (ws_analytics_dev): gold_predictions, gold_monitoring, forecast_watermark
        lh_gold (ws_dataplatform_dev): gold_demand_hourly, gold_predictions shortcut
 ```
+
+The Docker build inputs are pinned for reproducibility: the `python:3.12-slim-bookworm` base image
+by digest (Dependabot's `docker` ecosystem updates it), `msodbcsql18` by the
+`MSODBCSQL18_VERSION` build argument against the Microsoft Debian 12 repository, and `uv` by
+`UV_SHA256` over the `linux/amd64` release archive used by Render. `hatchling` is pinned in
+`pyproject.toml`, and the `app` dependency group uses lower bounds equal to the tested versions in
+`uv.lock`. If Microsoft removes the pinned ODBC package version from its repository, update
+`MSODBCSQL18_VERSION` from the repository `Packages` index; Debian packages come from the
+digest-pinned base image plus `apt-get update`.
 
 There are **two separate credential sets**; do not mix them:
 

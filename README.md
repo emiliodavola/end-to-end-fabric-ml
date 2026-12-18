@@ -34,7 +34,7 @@ prints the plan by default; add `--yes` to execute it (it is separate from deplo
 `analytics` then `dataplatform`); dry-run by default; it never touches the capacity or GitHub
 repo. See the runbook.
 
-Dashboard: `uv sync --group app` and `uv run streamlit run app/streamlit_app.py` (it reads the
+Dashboard: `uv sync --frozen --group app` and `uv run streamlit run app/streamlit_app.py` (it reads the
 lakehouse SQL endpoint and needs `FABRIC_SQL_SERVER` / `FABRIC_SQL_DATABASE`, with
 `FABRIC_SQL_SCHEMA` defaulting to `dbo`; set `FABRIC_GOLD_SQL_SERVER` / `FABRIC_GOLD_SQL_DATABASE`
 to enable the actuals overlay and Accuracy view). The refreshed app has a compact filter toolbar,
@@ -108,7 +108,7 @@ tuned with `raw_steps=675`.
 
 Report a vulnerability privately as described in [`SECURITY.md`](SECURITY.md). The repository runs
 gitleaks secret scanning (pre-commit and CI), `pip-audit` dependency auditing in CI, and Dependabot
-updates for `uv` and GitHub Actions; see [`docs/runbook.md`](docs/runbook.md#quality-tooling).
+updates for `uv`, GitHub Actions and Docker; see [`docs/runbook.md`](docs/runbook.md#quality-tooling).
 
 ## License
 

@@ -2,7 +2,7 @@
 
 Run with::
 
-    uv sync --group app
+    uv sync --frozen --group app
     uv run streamlit run app/streamlit_app.py
 
 Configuration comes from the environment, never from Git:

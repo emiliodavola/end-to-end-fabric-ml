@@ -175,7 +175,7 @@ uv run python scripts/schedule_forecast.py --item monitor   # hourly Monitor_For
 uv run python scripts/status.py --profile analytics    # read-only: workspace/items/runs/summary
 uv run python scripts/destroy.py --profile analytics --workspace ws_analytics_dev   # plan; add --yes
 uv run python scripts/destroy_all.py            # full Render + Fabric teardown plan; add --yes
-uv sync --group app
+uv sync --frozen --group app
 uv run streamlit run app/streamlit_app.py               # dashboard (needs FABRIC_SQL_* env)
 uv run python scripts/evaluate_intervals.py             # coverage/pinball (needs FABRIC_GOLD_SQL_* env)
 uv run fab job start "ws_analytics_dev.Workspace/ml.Folder/Train_Forecast.Notebook" --json
