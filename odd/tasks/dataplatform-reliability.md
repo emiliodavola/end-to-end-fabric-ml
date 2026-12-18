@@ -22,7 +22,7 @@ Branch: `feat/dataplatform-reliability`. Delivery: work-unit commits on this bra
 | T1 | S1-S2 | inline | done | `conf/window.json` canonical; manifest/ingest/silver/gold/Validate silver consume it; manifest missing gate; tests |
 | T2 | S3 | inline | done | bounded Ingest_Bronze checks; one batched audit-log write; failed rows with reason; helper tests |
 | T3 | S4 | inline | done | `quality_helpers.py` config/thresholds; cast-null drift gate in Ingest; Build_Silver validity/zone gates; Validate_Silver validity/zone/duplicate gates + config sample; tests |
-| T4 | S5 | inline | pending | #100 |
+| T4 | S5 | inline | done | `silver_build_ledger` fingerprints/status; unchanged-month skip; changed/failed rebuild; selective `reset_months`; helper/tests |
 | T5 | S6 | inline | pending | #108 |
 | T6 | S7 | inline | pending | #103 |
 | T7 | S8 | inline | pending | docs/tests/full gates |
@@ -40,3 +40,5 @@ L4 (2026-12-18): live Fabric synchronization for T1/T2 on `ws_dataplatform_dev`:
 L5: T3 (#105) delivered: `conf/ingest.json` `quality.max_cast_null_drift=0.01`; Ingest_Bronze checks per-column cast-null drift against source non-null values. `conf/silver.json` validation block supplies sample month/service and thresholds (validity 0.95, unknown-zone 0.10, duplicate 0.001); `Build_Silver` gates validity/unknown-zone before writing and `Validate_Silver` gates validity/unknown-zone/duplicates with config-derived sample values. Pure helper and structural tests added; docs updated.
 
 L6 (2026-12-18): live Fabric synchronization for T3 (#105) on `ws_dataplatform_dev`: uploaded updated `conf/ingest.json` to `lh_bronze/Files/_config/ingest.json` and `conf/silver.json` to `lh_silver/Files/_config/silver.json`; both `fab ls` confirm the files; republished all 9 dataplatform notebooks with `scripts/deploy.py --profile dataplatform --types Notebook` (Published successfully); PR #186 updated with the live-state docs.
+
+L7: T4 (#100) delivered: added `conf/silver.json` ledger config (`silver_build_ledger`, `skip_unchanged`) and `reset_months`; `scripts/silver_ledger.py` pure fingerprint/skip helpers; Build_Silver reads ledger, skips unchanged `done` months with existing silver rows, records `done`/`failed` rows per `(service, year_month)` with bronze `row_count:etag` fingerprints, rebuilds changed/failed/reset months and persists the ledger once per run. Tests and runbook/ADR/AGENTS updated.

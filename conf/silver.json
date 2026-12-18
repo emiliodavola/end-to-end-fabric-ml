@@ -2,6 +2,11 @@
   "services": [],
   "target_table": "silver_trips",
   "reset_table": false,
+  "ledger": {
+    "table": "silver_build_ledger",
+    "skip_unchanged": true
+  },
+  "reset_months": [],
   "validation": {
     "sample_month": "2026-07",
     "duplicate_service": "green",
