@@ -2,16 +2,53 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import dashboard
 import pandas as pd
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from fabric_forecast.intervals import interval_metrics
+
+
+def _capture_sql(engine: Engine) -> list[str]:
+    """Capture raw SQL statements executed against an engine.
+
+    Args:
+        engine: Engine to observe.
+
+    Returns:
+        A list that is appended with each executed statement.
+    """
+    statements: list[str] = []
+
+    def _listener(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        """Record one executed statement.
+
+        Args:
+            conn: DBAPI connection wrapper.
+            cursor: DBAPI cursor.
+            statement: Executed SQL text.
+            parameters: Bind parameters.
+            context: SQLAlchemy execution context.
+            executemany: Whether the call used executemany.
+        """
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _listener)
+    return statements
+
 
 PREDICTIONS_DDL: str = """
 CREATE TABLE gold_predictions (
@@ -674,3 +711,39 @@ def test_load_monitoring_scopes_to_the_lookback_window(tmp_path: Path) -> None:
     latest: pd.DataFrame = dashboard.latest_monitoring(monitoring)
     assert set(latest["series"]) == {"yellow"}
     assert bool(latest["alert"].iloc[0]) is True
+
+
+def test_load_watermark_fetches_only_the_latest_row_in_sql(tmp_path: Path) -> None:
+    """The watermark loader returns one bounded row instead of all history."""
+    engine: Engine = _analytics_engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    watermark: pd.DataFrame = dashboard.load_watermark(engine, schema="")
+    assert len(watermark) == 1
+    assert watermark["origin"].iloc[0] == "2026-09-01 06:00:00"
+    assert "LIMIT" in statements[-1].upper()
+
+
+def test_load_actuals_pushes_series_level_and_service_filters_into_sql(tmp_path: Path) -> None:
+    """Actuals windows and rows are filtered in SQL before collection."""
+    engine: Engine = _analytics_engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    frame: pd.DataFrame = dashboard.load_actuals(
+        engine, origin=ORIGIN, series="yellow", level="hour", schema=""
+    )
+    assert len(frame) == 2
+    assert set(frame["series"]) == {"yellow"}
+    windows_sql: str = statements[-2]
+    actuals_sql: str = statements[-1]
+    assert re.search(r"\bseries\s*=", windows_sql, re.IGNORECASE)
+    assert re.search(r"\blevel\s*=", windows_sql, re.IGNORECASE)
+    assert re.search(r"\bservice\s*=", actuals_sql, re.IGNORECASE)
+
+
+def test_load_monitoring_recent_pushes_the_row_limit_into_sql(tmp_path: Path) -> None:
+    """The monitoring table display query is capped in SQL, newest first."""
+    engine: Engine = _analytics_engine(tmp_path)
+    statements: list[str] = _capture_sql(engine)
+    recent: pd.DataFrame = dashboard.load_monitoring_recent(engine, limit=1, schema="")
+    assert len(recent) == 1
+    assert str(recent["window_end"].iloc[0]).startswith("2026-08-03")
+    assert "LIMIT" in statements[-1].upper()

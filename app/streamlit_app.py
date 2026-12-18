@@ -247,29 +247,47 @@ def load_origins() -> list[object]:
 
 
 @st.cache_data(ttl=300)
-def load(origin: object | None = None) -> pd.DataFrame:
+def load(
+    origin: object | None = None,
+    *,
+    series: str | None = None,
+    level: str | None = None,
+) -> pd.DataFrame:
     """Load one origin through the shared data contract.
 
     Args:
         origin: Origin to load; the newest when omitted.
+        series: Optional series filter pushed into SQL.
+        level: Optional level filter pushed into SQL.
 
     Returns:
         The predictions.
     """
-    return dashboard.load_predictions(engine(), origin=origin, schema=SCHEMA)
+    return dashboard.load_predictions(
+        engine(), origin=origin, series=series, level=level, schema=SCHEMA
+    )
 
 
 @st.cache_data(ttl=300)
-def load_actuals(origin: object | None = None) -> pd.DataFrame:
+def load_actuals(
+    origin: object | None = None,
+    *,
+    series: str | None = None,
+    level: str | None = None,
+) -> pd.DataFrame:
     """Load observed demand for one origin when the gold endpoint is available.
 
     Args:
         origin: Origin to load.
+        series: Optional series filter pushed into SQL.
+        level: Optional level filter pushed into SQL.
 
     Returns:
         The actuals rows.
     """
-    return dashboard.load_actuals(gold_engine(), origin=origin, schema=SCHEMA)
+    return dashboard.load_actuals(
+        gold_engine(), origin=origin, series=series, level=level, schema=SCHEMA
+    )
 
 
 @st.cache_data(ttl=300)
@@ -283,11 +301,21 @@ def load_monitoring() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
-def load_watermark() -> pd.DataFrame:
-    """Load the serving watermark rows from the analytics endpoint.
+def load_recent_monitoring() -> pd.DataFrame:
+    """Load the newest monitoring windows for the display table.
 
     Returns:
-        The watermark rows, newest origin first.
+        Up to the dashboard display cap of rows, newest first.
+    """
+    return dashboard.load_monitoring_recent(engine(), schema=SCHEMA)
+
+
+@st.cache_data(ttl=300)
+def load_watermark() -> pd.DataFrame:
+    """Load the latest serving watermark row from the analytics endpoint.
+
+    Returns:
+        The newest watermark row.
     """
     return dashboard.load_watermark(engine(), schema=SCHEMA)
 
@@ -917,18 +945,25 @@ def render_forecast_table(
         )
 
 
-def _safe_actuals(origin: object) -> tuple[pd.DataFrame | None, DashboardError | None]:
+def _safe_actuals(
+    origin: object,
+    *,
+    series: str | None = None,
+    level: str | None = None,
+) -> tuple[pd.DataFrame | None, DashboardError | None]:
     """Load actuals for one origin without breaking the page.
 
     Args:
         origin: Selected origin.
+        series: Optional series filter pushed into SQL.
+        level: Optional level filter pushed into SQL.
 
     Returns:
         ``(frame, error)``; ``frame`` is ``None`` when the query failed and
         ``error`` carries the sanitized failure classification.
     """
     try:
-        return load_actuals(origin), None
+        return load_actuals(origin, series=series, level=level), None
     except Exception as exc:
         return None, safe_error(exc, context="load actuals")
 
@@ -1033,7 +1068,11 @@ def render_forecast_view(
         .sort_values("h")
         .reset_index(drop=True)
     )
-    actuals_frame, _actuals_error = _safe_actuals(selected_origin)
+    actuals_frame, _actuals_error = _safe_actuals(
+        selected_origin,
+        series=None if show_all_series else active_series,
+        level=selected_level,
+    )
     rows_with_actual: pd.DataFrame
     if actuals_frame is not None:
         rows_with_actual = dashboard.attach_actuals(rows, actuals_frame)
@@ -1061,7 +1100,9 @@ def render_forecast_view(
     secondary_frame: pd.DataFrame | None = None
     if compare_origin is not None:
         try:
-            secondary_data: pd.DataFrame = load(compare_origin)
+            secondary_data: pd.DataFrame = load(
+                compare_origin, series=active_series, level=selected_level
+            )
         except Exception as exc:
             st.warning(safe_error(exc, context="load comparison origin").message)
         else:
@@ -1200,7 +1241,7 @@ def render_accuracy_view(
         .sort_values("h")
         .reset_index(drop=True)
     )
-    actuals_frame, actuals_error = _safe_actuals(selected_origin)
+    actuals_frame, actuals_error = _safe_actuals(selected_origin, level=selected_level)
     if actuals_frame is None:
         st.info(
             actuals_error.message if actuals_error is not None else _CATEGORY_MESSAGES["unknown"]
@@ -1240,8 +1281,12 @@ def render_accuracy_view(
     if compare_origin is not None:
         st.markdown(f"**Delta vs origin {format_timestamp(compare_origin)}**")
         try:
-            compare_frame: pd.DataFrame = load(compare_origin)
-            compare_actuals: pd.DataFrame = load_actuals(compare_origin)
+            compare_frame: pd.DataFrame = load(
+                compare_origin, series=active_series, level=selected_level
+            )
+            compare_actuals: pd.DataFrame = load_actuals(
+                compare_origin, series=active_series, level=selected_level
+            )
             compare_rows: pd.DataFrame = (
                 compare_frame.loc[
                     (compare_frame["level"] == selected_level)
@@ -1423,12 +1468,16 @@ def render_monitoring_view() -> None:
         st.warning("At least one series has an active monitoring alert; retraining is requested.")
     st.markdown("**Latest state by series**")
     st.dataframe(monitoring_latest_display(monitoring), width="stretch", height=240)
-    display: pd.DataFrame = (
-        monitoring.sort_values("window_end", ascending=False)
-        .drop(columns=["model_uri", "run_id"], errors="ignore")
-        .head(100)
-        .copy()
-    )
+    try:
+        recent_monitoring: pd.DataFrame = load_recent_monitoring()
+    except Exception as exc:
+        safe_error(exc, context="load recent monitoring")
+        recent_monitoring = monitoring.sort_values("window_end", ascending=False).head(100)
+    if recent_monitoring.empty:
+        recent_monitoring = monitoring.sort_values("window_end", ascending=False).head(100)
+    display: pd.DataFrame = recent_monitoring.drop(
+        columns=["model_uri", "run_id"], errors="ignore"
+    ).copy()
     for column in ("window_start", "window_end", "created_at"):
         if column in display.columns:
             display[column] = pd.to_datetime(display[column], utc=True).dt.strftime(
@@ -1520,14 +1569,20 @@ def main() -> None:
             dispose_engines()
             st.rerun()
 
+    frame: pd.DataFrame
     try:
-        frame: pd.DataFrame = load(selected_origin)
+        if selected_view == "Forecast" and not show_all_series:
+            frame = load(selected_origin, series=selected_series, level=selected_level)
+            if frame.empty:
+                frame = load(selected_origin, level=selected_level)
+        else:
+            frame = load(selected_origin, level=selected_level)
     except Exception as exc:
         st.error(safe_error(exc, context="load predictions from the SQL endpoint").message)
         st.stop()
         return
     if frame.empty:
-        st.warning("No reconciled rows in gold_predictions for this origin.")
+        st.warning(f"No {selected_level} rows for this origin.")
         st.stop()
         return
     updated_at: Any = pd.to_datetime(frame["created_at"], errors="coerce", utc=True).max()

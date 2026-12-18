@@ -107,24 +107,27 @@ _PREDICTIONS_TEMPLATE = """
            y_hat, lo_85, hi_85, lo_90, hi_90,
            variant, model_uri, run_id, created_at
     FROM {table}
-    WHERE origin = :origin AND variant = 'reconciled'
+    WHERE {where}
     ORDER BY series, level, h
 """
 _PREDICTION_WINDOWS_TEMPLATE = """
     SELECT origin, series, level, h, target_start_utc, target_end_utc
     FROM {table}
-    WHERE origin = :origin AND variant = 'reconciled'
+    WHERE {where}
     ORDER BY series, level, h
 """
 _ACTUAL_ROWS_TEMPLATE = """
     SELECT service, pickup_hour, trips
     FROM {table}
-    WHERE pickup_hour >= :start_local AND pickup_hour < :end_local
+    WHERE pickup_hour >= :start_local AND pickup_hour < :end_local{service_filter}
     ORDER BY pickup_hour, service
 """
 _MONITORING_LATEST_TEMPLATE = "SELECT MAX(window_end) FROM {table}"
 _MONITORING_WINDOWED_TEMPLATE = (
     "SELECT {columns} FROM {table} WHERE window_end >= :cutoff ORDER BY window_end"
+)
+_MONITORING_RECENT_TEMPLATE = (
+    "SELECT {columns} FROM {table} WHERE window_end >= :cutoff ORDER BY window_end DESC"
 )
 _WATERMARK_TEMPLATE = "SELECT * FROM {table} ORDER BY origin DESC"
 
@@ -180,8 +183,65 @@ def latest_origin(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> Any | None
     return None if row is None else row[0]
 
 
+def _with_row_limit(query: str, limit: int, *, dialect_name: str) -> str:
+    """Apply a validated row limit to a SELECT for the engine's SQL dialect.
+
+    T-SQL (the Fabric SQL analytics endpoint) uses ``TOP`` while SQLite and
+    other dialects use ``LIMIT``. The limit is an integer validated here, so
+    interpolating it cannot inject SQL.
+
+    Args:
+        query: SELECT statement without an existing row limit.
+        limit: Maximum number of rows; must be at least 1.
+        dialect_name: SQLAlchemy dialect name of the target engine.
+
+    Returns:
+        The statement with the dialect-appropriate row limit.
+
+    Raises:
+        ValueError: If ``limit`` is below one.
+    """
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    if dialect_name in {"mssql", "sqlserver"}:
+        if query.startswith("SELECT DISTINCT "):
+            return query.replace("SELECT DISTINCT ", f"SELECT DISTINCT TOP ({limit}) ", 1)
+        return query.replace("SELECT ", f"SELECT TOP ({limit}) ", 1)
+    return f"{query} LIMIT {limit}"
+
+
+def _origin_where(
+    origin: Any,
+    *,
+    series: str | None = None,
+    level: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build the parameterized WHERE predicate for reconciled rows of one origin.
+
+    Args:
+        origin: Target origin value.
+        series: Optional series filter.
+        level: Optional level filter.
+
+    Returns:
+        The predicate SQL and its bound parameters.
+    """
+    clauses: list[str] = ["origin = :origin", "variant = 'reconciled'"]
+    params: dict[str, Any] = {"origin": origin}
+    if series is not None:
+        clauses.append("series = :series")
+        params["series"] = series
+    if level is not None:
+        clauses.append("level = :level")
+        params["level"] = level
+    return " AND ".join(clauses), params
+
+
 def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCHEMA) -> list[Any]:
     """Return the newest reconciled origins, newest first.
+
+    The limit is applied by SQL instead of slicing the full origin list in
+    Python.
 
     Args:
         engine: SQLAlchemy engine for the SQL analytics endpoint.
@@ -196,10 +256,11 @@ def recent_origins(engine: Engine, limit: int = 12, *, schema: str = DEFAULT_SCH
     """
     if limit < 1:
         raise ValueError("limit must be at least 1")
-    query = text(_RECENT_ORIGINS_TEMPLATE.format(table=table_name(schema)))
+    query_sql: str = _RECENT_ORIGINS_TEMPLATE.format(table=table_name(schema))
+    query = text(_with_row_limit(query_sql, limit, dialect_name=engine.dialect.name))
     with engine.connect() as connection:
         rows: list[Any] = list(connection.execute(query).fetchall())
-    return [row[0] for row in rows[:limit]]
+    return [row[0] for row in rows]
 
 
 def to_new_york_naive(values: pd.Series) -> pd.Series:
@@ -268,13 +329,14 @@ def load_predictions(
 
     Local timestamp columns are re-derived from ``target_start_utc`` and
     ``target_end_utc`` because the SQL endpoint stores the timezone-aware local
-    columns as UTC instants.
+    columns as UTC instants. Optional series and level predicates are pushed
+    into SQL before collection.
 
     Args:
         engine: SQLAlchemy engine for the SQL analytics endpoint.
         origin: Origin to load; the newest when omitted.
-        series: Optional series filter.
-        level: Optional level filter.
+        series: Optional series filter applied in SQL.
+        level: Optional level filter applied in SQL.
         schema: Schema that holds ``gold_predictions``.
 
     Returns:
@@ -283,16 +345,13 @@ def load_predictions(
     target: Any = origin if origin is not None else latest_origin(engine, schema=schema)
     if target is None:
         return pd.DataFrame(columns=list(DASHBOARD_COLUMNS))
-    query = text(_PREDICTIONS_TEMPLATE.format(table=table_name(schema)))
+    where, params = _origin_where(target, series=series, level=level)
+    query = text(_PREDICTIONS_TEMPLATE.format(table=table_name(schema), where=where))
     with engine.connect() as connection:
-        frame: pd.DataFrame = pd.read_sql(query, connection, params={"origin": target})
+        frame: pd.DataFrame = pd.read_sql(query, connection, params=params)
     if frame.empty:
         return pd.DataFrame(columns=list(DASHBOARD_COLUMNS))
     frame = _localize_prediction_times(frame)
-    if series is not None:
-        frame = frame.loc[frame["series"] == series]
-    if level is not None:
-        frame = frame.loc[frame["level"] == level]
     return frame.loc[:, list(DASHBOARD_COLUMNS)].reset_index(drop=True)
 
 
@@ -310,13 +369,15 @@ def load_actuals(
     window, while ``gold_demand_hourly.pickup_hour`` is naive New York local
     wall time. Each window is converted from UTC to naive New York time and the
     observed local hours are summed for the matching channel (``total`` sums all
-    services). Windows without full observed-hour coverage are omitted.
+    services). Windows without full observed-hour coverage are omitted. Optional
+    series and level predicates are pushed into SQL, and a non-total series also
+    restricts the observed service rows in SQL.
 
     Args:
         engine: SQLAlchemy engine for the endpoint that exposes both tables.
         origin: Origin to load; the newest reconciled origin when omitted.
-        series: Optional series filter.
-        level: Optional level filter.
+        series: Optional series filter applied in SQL.
+        level: Optional level filter applied in SQL.
         schema: Schema that holds both tables.
 
     Returns:
@@ -330,15 +391,10 @@ def load_actuals(
     empty: pd.DataFrame = pd.DataFrame(columns=list(ACTUAL_COLUMNS))
     if target is None:
         return empty
-    windows_query = text(_PREDICTION_WINDOWS_TEMPLATE.format(table=table_name(schema)))
+    where, params = _origin_where(target, series=series, level=level)
+    windows_query = text(_PREDICTION_WINDOWS_TEMPLATE.format(table=table_name(schema), where=where))
     with engine.connect() as connection:
-        windows: pd.DataFrame = pd.read_sql(windows_query, connection, params={"origin": target})
-    if windows.empty:
-        return empty
-    if series is not None:
-        windows = windows.loc[windows["series"] == series]
-    if level is not None:
-        windows = windows.loc[windows["level"] == level]
+        windows: pd.DataFrame = pd.read_sql(windows_query, connection, params=params)
     if windows.empty:
         return empty
     starts: pd.Series = pd.to_datetime(windows["target_start_utc"], utc=True, errors="coerce")
@@ -351,14 +407,22 @@ def load_actuals(
     )
     start_text: str = windows["start_local"].min().strftime("%Y-%m-%d %H:%M:%S")
     end_text: str = windows["end_local"].max().strftime("%Y-%m-%d %H:%M:%S")
+    service_filter: str = ""
+    actual_params: dict[str, Any] = {"start_local": start_text, "end_local": end_text}
+    if series is not None and series != "total":
+        service_filter = " AND service = :service"
+        actual_params["service"] = series
     actuals_query = text(
-        _ACTUAL_ROWS_TEMPLATE.format(table=qualified_table(GOLD_DEMAND_TABLE, schema))
+        _ACTUAL_ROWS_TEMPLATE.format(
+            table=qualified_table(GOLD_DEMAND_TABLE, schema),
+            service_filter=service_filter,
+        )
     )
     with engine.connect() as connection:
         actuals: pd.DataFrame = pd.read_sql(
             actuals_query,
             connection,
-            params={"start_local": start_text, "end_local": end_text},
+            params=actual_params,
         )
     if actuals.empty:
         return empty
@@ -477,26 +541,83 @@ def load_monitoring(
     return frame.loc[:, list(MONITORING_COLUMNS)].reset_index(drop=True)
 
 
-def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
-    """Load the serving watermark rows, newest origin first.
+def load_monitoring_recent(
+    engine: Engine,
+    *,
+    schema: str = DEFAULT_SCHEMA,
+    lookback_days: int = MONITORING_LOOKBACK_DAYS,
+    limit: int = 100,
+) -> pd.DataFrame:
+    """Load the newest monitoring windows inside the lookback from SQL.
 
-    Older rows or tables created before the wall-clock metadata columns existed
-    are returned with ``clock_source`` and ``issued_wall_at`` as ``None`` so the
-    UI can degrade gracefully.
+    The lookback cutoff and the row limit both run in SQL, newest ``window_end``
+    first, so the UI table does not page through the full lookback frame.
+
+    Args:
+        engine: SQLAlchemy engine that exposes ``gold_monitoring``.
+        schema: Schema that holds the table.
+        lookback_days: Days before the latest window to include.
+        limit: Maximum number of newest rows; must be at least 1.
+
+    Returns:
+        Up to ``limit`` monitoring rows ordered newest first; empty when none.
+
+    Raises:
+        ValueError: If the schema, lookback or limit is invalid or a required
+            column is missing.
+    """
+    if lookback_days < 1:
+        raise ValueError("lookback_days must be at least 1")
+    table: str = qualified_table(MONITORING_TABLE, schema)
+    columns: str = ", ".join(MONITORING_COLUMNS)
+    query_sql: str = _with_row_limit(
+        _MONITORING_RECENT_TEMPLATE.format(columns=columns, table=table),
+        limit,
+        dialect_name=engine.dialect.name,
+    )
+    with engine.connect() as connection:
+        latest: Any = connection.execute(
+            text(_MONITORING_LATEST_TEMPLATE.format(table=table))
+        ).scalar()
+        if latest is None:
+            return pd.DataFrame(columns=list(MONITORING_COLUMNS))
+        cutoff: pd.Timestamp = pd.to_datetime(latest) - pd.Timedelta(lookback_days, unit="D")
+        frame: pd.DataFrame = pd.read_sql(
+            text(query_sql),
+            connection,
+            params={"cutoff": cutoff.strftime("%Y-%m-%d %H:%M:%S")},
+        )
+    if frame.empty:
+        return pd.DataFrame(columns=list(MONITORING_COLUMNS))
+    missing: set[str] = set(MONITORING_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"missing monitoring columns: {sorted(missing)}")
+    return frame.loc[:, list(MONITORING_COLUMNS)].reset_index(drop=True)
+
+
+def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFrame:
+    """Load the latest serving watermark row, newest origin first.
+
+    Only the newest origin row is transferred. Legacy tables without the
+    wall-clock metadata columns are returned with ``clock_source`` and
+    ``issued_wall_at`` as ``None`` so the UI can degrade gracefully.
 
     Args:
         engine: SQLAlchemy engine that exposes ``forecast_watermark``.
         schema: Schema that holds the table.
 
     Returns:
-        The watermark rows in stable column order; empty when there are none.
+        The newest watermark row in stable column order; empty when there is none.
 
     Raises:
         ValueError: If the schema is invalid or a required base column is missing.
     """
     table: str = qualified_table(WATERMARK_TABLE, schema)
+    query_sql: str = _with_row_limit(
+        _WATERMARK_TEMPLATE.format(table=table), 1, dialect_name=engine.dialect.name
+    )
     with engine.connect() as connection:
-        frame: pd.DataFrame = pd.read_sql(text(_WATERMARK_TEMPLATE.format(table=table)), connection)
+        frame: pd.DataFrame = pd.read_sql(text(query_sql), connection)
     if frame.empty:
         return pd.DataFrame(columns=list(WATERMARK_COLUMNS))
     missing: set[str] = set(WATERMARK_REQUIRED_COLUMNS) - set(frame.columns)
