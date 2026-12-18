@@ -110,6 +110,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 | 2026-12-18 | Shared tooling consolidation (#182) | `fabric_cli` is the single `fab` wrapper with timeout/retry for idempotent reads; month, capacity and interval helpers are shared; profile schedule/status paths come from `conf/<profile>.toml`; Environment publish logs elapsed time and rejects missing Environment folders. |
 | 2026-12-18 | Canonical window + batched ingest live (#180/#110/#104) | Uploaded `conf/window.json` and current `ingest.json`/`silver.json`/`gold.json` to the three lakehouse `_config` folders; republished all 9 dataplatform notebooks from `feat/dataplatform-reliability` (PR #185); each `_config` lists `window.json`. |
+| 2026-12-18 | Quality gates + config-derived sample live (#180/#105) | Uploaded updated `conf/ingest.json` (cast-null threshold) and `conf/silver.json` (validation sample/thresholds) to `lh_bronze`/`lh_silver` `_config`; republished all 9 dataplatform notebooks from `feat/dataplatform-quality-gates` (PR #186), including `Ingest_Bronze`, `Build_Silver` and `Validate_Silver`. |
 
 ## Environment layout (current)
 
