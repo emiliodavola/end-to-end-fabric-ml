@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,65 @@ def test_dockerfile_contract() -> None:
     assert "--server.address=0.0.0.0" in text
     assert "--server.headless=true" in text
     assert "USER root" not in text
+
+
+def test_dockerfile_pins_base_image_odbc_and_verified_uv() -> None:
+    """The build inputs are pinned: base digest, ODBC version, uv checksum."""
+    text: str = DOCKERFILE.read_text(encoding="utf-8")
+    assert re.search(r"^FROM python:3\.12-slim-bookworm@sha256:[0-9a-f]{64}$", text, re.MULTILINE)
+    assert "ARG UV_VERSION=0.13.14" in text
+    assert "ARG UV_SHA256=7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595" in text
+    assert "uv-x86_64-unknown-linux-gnu.tar.gz" in text
+    assert "sha256sum -c -" in text
+    assert "ARG MSODBCSQL18_VERSION=18.7.2.1-1" in text
+    assert "msodbcsql18=${MSODBCSQL18_VERSION}" in text
+    assert "pip install" not in text
+
+
+def test_pyproject_pins_build_backend_and_app_bounds_match_lock() -> None:
+    """Hatchling is pinned and app lower bounds equal the locked versions."""
+    project: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["build-system"]["requires"] == ["hatchling==1.33.0"]
+    app_dependencies: list[str] = list(project["dependency-groups"]["app"])
+    lock: dict[str, Any] = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    locked_versions: dict[str, str] = {
+        str(package["name"]): str(package["version"]) for package in lock["package"]
+    }
+    declared: dict[str, str] = {}
+    for requirement in app_dependencies:
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)>=([0-9][A-Za-z0-9_.-]*)", requirement)
+        assert match is not None, requirement
+        declared[match.group(1)] = match.group(2)
+    assert declared == {
+        "altair": locked_versions["altair"],
+        "azure-identity": locked_versions["azure-identity"],
+        "pandas": locked_versions["pandas"],
+        "pyodbc": locked_versions["pyodbc"],
+        "sqlalchemy": locked_versions["sqlalchemy"],
+        "streamlit": locked_versions["streamlit"],
+    }
+
+
+def test_dependabot_tracks_the_docker_ecosystem() -> None:
+    """Dependabot monitors the Dockerfile alongside uv and GitHub Actions."""
+    config: dict[str, Any] = yaml.safe_load(
+        (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    )
+    updates: dict[str, dict[str, Any]] = {
+        str(update["package-ecosystem"]): update for update in config["updates"]
+    }
+    assert {"uv", "github-actions", "docker"} <= set(updates)
+    docker: dict[str, Any] = updates["docker"]
+    assert docker["directory"] == "/"
+    assert docker["schedule"]["interval"] == "monthly"
+
+
+def test_docs_use_frozen_app_sync() -> None:
+    """Dashboard docs sync the locked app dependency group."""
+    for relative in ("README.md", "AGENTS.md", "docs/runbook.md"):
+        text: str = (ROOT / relative).read_text(encoding="utf-8")
+        assert "uv sync --frozen --group app" in text
+        assert "uv sync --group app" not in text
 
 
 def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:

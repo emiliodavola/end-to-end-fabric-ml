@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -31,12 +31,12 @@ forecast = [
 ]
 # Optional external dashboard (D13: outside Fabric, SQL analytics endpoint only).
 app = [
-    "altair>=5.0.0",
-    "azure-identity>=1.17.0",
-    "pandas>=2.2.0",
-    "pyodbc>=5.1.0",
-    "sqlalchemy>=2.0.0",
-    "streamlit>=1.40.0",
+    "altair>=6.4.0",
+    "azure-identity>=1.27.0",
+    "pandas>=2.3.3",
+    "pyodbc>=5.5.0",
+    "sqlalchemy>=2.1.10",
+    "streamlit>=1.68.0",
 ]
 
 [tool.ruff]

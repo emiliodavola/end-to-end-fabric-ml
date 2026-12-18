@@ -1,4 +1,4 @@
-# Dependabot keeps the Python (uv) and GitHub Actions dependencies current.
+# Dependabot keeps the Python (uv), GitHub Actions and Docker dependencies current.
 # See docs/architecture-decisions.md (D38) and docs/runbook.md#quality-tooling.
 version: 2
 updates:
@@ -16,3 +16,10 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(ci)"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(docker)"

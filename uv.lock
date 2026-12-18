@@ -791,12 +791,12 @@ requires-dist = [{ name = "fabric-cicd", specifier = ">=1.5.0" }]
 
 [package.metadata.requires-dev]
 app = [
-    { name = "altair", specifier = ">=5.0.0" },
-    { name = "azure-identity", specifier = ">=1.17.0" },
-    { name = "pandas", specifier = ">=2.2.0" },
-    { name = "pyodbc", specifier = ">=5.1.0" },
-    { name = "sqlalchemy", specifier = ">=2.0.0" },
-    { name = "streamlit", specifier = ">=1.40.0" },
+    { name = "altair", specifier = ">=6.4.0" },
+    { name = "azure-identity", specifier = ">=1.27.0" },
+    { name = "pandas", specifier = ">=2.3.3" },
+    { name = "pyodbc", specifier = ">=5.5.0" },
+    { name = "sqlalchemy", specifier = ">=2.1.10" },
+    { name = "streamlit", specifier = ">=1.68.0" },
 ]
 dev = [
     { name = "ms-fabric-cli", specifier = ">=1.9.0" },

@@ -738,7 +738,7 @@ The reconciled path is read from the Fabric SQL analytics endpoint by a Streamli
 outside Fabric (D13). It is not part of the ML critical path and is not hosted in Fabric.
 
 ```powershell
-uv sync --group app
+uv sync --frozen --group app
 $env:FABRIC_SQL_SERVER = "<workspace>.datawarehouse.fabric.microsoft.com"
 $env:FABRIC_SQL_DATABASE = "lh_analytics"
 $env:FABRIC_SQL_SCHEMA = "dbo"
@@ -803,7 +803,10 @@ crashing. UI labels are English; numbers use the existing `1.234,5` format.
 
 The dashboard is a free Render Docker web service declared in `render.yaml` (`plan: free`,
 `region: virginia`, `runtime: docker`, `healthCheckPath: /_stcore/health`,
-`autoDeployTrigger: off`). The image is built from the root `Dockerfile`; GitHub Actions
+`autoDeployTrigger: off`). The image is built from the root `Dockerfile`, whose build inputs are
+pinned: the Python base image by digest (tracked by Dependabot's `docker` ecosystem),
+`msodbcsql18` by exact Microsoft package version, and `uv` by release SHA-256; `hatchling` is pinned
+and the app dependency lower bounds match `uv.lock`. GitHub Actions
 (`.github/workflows/deploy-render.yml`) deploys the exact `main` commit through pinned Render
 CLI v2.44.0 using GitHub secrets `RENDER_API_KEY` (Deploys: Run) and `RENDER_SERVICE_ID`.
 The current live service is the canonical URL `https://fabric-forecast-dashboard.onrender.com`
@@ -826,7 +829,7 @@ intervals. It joins `gold_predictions` with `gold_demand_hourly` in the `lh_gold
 by horizon `h`, by `hour_of_day` and by `weekday_iso`.
 
 ```powershell
-uv sync --group app
+uv sync --frozen --group app
 $env:FABRIC_GOLD_SQL_SERVER = "<dataplatform-host>.datawarehouse.fabric.microsoft.com"
 $env:FABRIC_GOLD_SQL_DATABASE = "lh_gold"
 uv run python scripts/evaluate_intervals.py
@@ -945,7 +948,7 @@ rebuilds remains a documented follow-up.
 - **pip-audit** — dependency vulnerability audit: `uv run pip-audit` (project environment) and
   `uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps` (Fabric runtime
   lock). Both run in CI.
-- **Dependabot** — monthly `uv` and `github-actions` updates in `.github/dependabot.yml`.
+- **Dependabot** — monthly `uv`, `github-actions` and `docker` updates in `.github/dependabot.yml`.
 - **pre-commit** — runs ruff, gitleaks and hygiene hooks and blocks commits to `main`/`master`
 - **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
   mypy, pytest and the dependency audit on every pull request and `main` push. An
