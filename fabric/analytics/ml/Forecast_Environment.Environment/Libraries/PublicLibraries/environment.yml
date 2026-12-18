@@ -34,7 +34,7 @@ dependencies:
       - pytz==2026.6
       - pyyaml==6.0.4
       - qpsolvers==4.13.0
-      - scikit-learn==1.9.1
+      - scikit-learn==1.10.0
       - scipy==1.18.1
       - six==1.17.0
       - sqlalchemy==2.1.10
