@@ -79,16 +79,39 @@ jobs:
           echo "deploy_id=${deploy_id}" >> "$GITHUB_OUTPUT"
           echo "::notice::Render deploy ${deploy_id} reached status: ${status}"
 
+      - name: Resolve Render workspace
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SRV: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          set -euo pipefail
+          owner="$(curl -fsS \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$SRV" \
+            | jq -r '.ownerId // .service.ownerId // empty')"
+          if [ -z "$owner" ] || [ "$owner" = "null" ]; then
+            echo "::error::Could not resolve the Render workspace for service $SRV"
+            exit 1
+          fi
+          echo "RENDER_WORKSPACE=$owner" >> "$GITHUB_ENV"
+
       - name: Verify dashboard SQL readiness
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SRV: ${{ secrets.RENDER_SERVICE_ID }}
         run: |
           set -euo pipefail
-          logs="$(render logs -r "$SRV" --start 10m --limit 500 || true)"
-          printf '%s\n' "$logs"
-          line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | tail -n 1 || true)"
+          line=""
+          for attempt in 1 2 3 4 5 6; do
+            logs="$(render logs -r "$SRV" --start 10m --limit 500 || true)"
+            line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | tail -n 1 || true)"
+            if [ -n "$line" ]; then
+              break
+            fi
+            sleep 5
+          done
           if [ -z "$line" ]; then
+            printf '%s\n' "$logs"
             echo "::error::Dashboard readiness probe log line was not found"
             exit 1
           fi
