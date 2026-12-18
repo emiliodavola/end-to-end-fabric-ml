@@ -99,7 +99,13 @@ def _download_text(
         fabric_cli.FabricError: If the copy fails or the downloaded file cannot be read.
     """
     source: str = f"{workspace}.Workspace/{relative_path}"
-    if not fabric_cli.exists(source, runner=runner):
+    try:
+        present: bool = fabric_cli.exists(source, runner=runner)
+    except fabric_cli.FabricError as exc:
+        if "NotFound" in str(exc) or "could not be found" in str(exc):
+            return None
+        raise
+    if not present:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         destination: Path = Path(tmp) / Path(relative_path).name

@@ -343,6 +343,31 @@ def test_collect_reports_dataplatform_sections() -> None:
     assert "files: silver tables=1" in rendered
 
 
+def test_download_optional_json_treats_not_found_as_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing optional file (NotFound) is unknown, not a query failure.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+
+    def missing(path: str, *, runner: object = None) -> bool:
+        """Raise a Fabric NotFound error.
+
+        Args:
+            path: Workspace path being checked.
+            runner: Ignored subprocess runner.
+
+        Returns:
+            Never returns; raises FabricError.
+        """
+        raise status.fabric_cli.FabricError(f"fab exists {path}: NotFound could not be found")
+
+    monkeypatch.setattr(status.fabric_cli, "exists", missing)
+    assert status.download_optional_json("ws_dataplatform_dev", "missing/file.json") is None
+
+
 def test_download_optional_json_surfaces_copy_failure() -> None:
     """A failed dataplatform file copy raises FabricError, not unknown data."""
 
