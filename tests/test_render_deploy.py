@@ -140,6 +140,33 @@ def test_dependabot_tracks_the_docker_ecosystem() -> None:
     assert docker["schedule"]["interval"] == "monthly"
 
 
+def test_dependabot_ignores_pinned_python_and_forecast_mirror() -> None:
+    """Dependabot keeps Python on 3.12 and leaves the forecast mirror to Fabric."""
+    config: dict[str, Any] = yaml.safe_load(
+        (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    )
+    updates: dict[str, dict[str, Any]] = {
+        str(update["package-ecosystem"]): update for update in config["updates"]
+    }
+    docker_ignores: list[dict[str, Any]] = updates["docker"]["ignore"]
+    assert {
+        "dependency-name": "python",
+        "update-types": [
+            "version-update:semver-major",
+            "version-update:semver-minor",
+        ],
+    } in docker_ignores
+    uv_ignored: set[str] = {str(entry["dependency-name"]) for entry in updates["uv"]["ignore"]}
+    assert {
+        "hierarchicalforecast",
+        "mlforecast",
+        "numpy",
+        "pandas",
+        "scikit-learn",
+        "scipy",
+    } <= uv_ignored
+
+
 def test_docs_use_frozen_app_sync() -> None:
     """Dashboard docs sync the locked app dependency group."""
     for relative in ("README.md", "AGENTS.md", "docs/runbook.md"):

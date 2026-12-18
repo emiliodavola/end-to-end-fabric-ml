@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -88,3 +89,14 @@ def test_environment_pins_the_committed_lock_closure() -> None:
     assert missing == {}
     extra: set[str] = set(environment_pins) - set(lock_pins)
     assert extra == set()
+
+
+def test_local_forecast_group_mirrors_environment_direct_pins() -> None:
+    """The local ``forecast`` dependency group pins the Fabric Environment versions."""
+    project: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    forecast_group: list[str] = list(project["dependency-groups"]["forecast"])
+    environment_pins: dict[str, str] = _environment_pins()
+    assert forecast_group
+    for requirement in forecast_group:
+        name, version = requirement.split("==", 1)
+        assert environment_pins.get(name) == version, requirement
