@@ -29,6 +29,7 @@ import struct
 import sys
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 SCHEMA: str = os.environ.get("FABRIC_SQL_SCHEMA", "dbo")
 TOKEN_SCOPE: str = "https://database.windows.net/.default"
 POOL_RECYCLE_SECONDS: int = 1500
+READINESS_TIMEOUT_SECONDS: int = 10
 LOCAL_TIMEZONE_LABEL: str = dashboard.NEW_YORK_TIMEZONE
 UTC_LABEL: str = "UTC"
 LOGGER: logging.Logger = logging.getLogger("fabric_forecast.dashboard")
@@ -109,12 +111,18 @@ def _token_attrs(token: str) -> dict[int, bytes]:
     return {1256: struct.pack(f"<I{len(encoded)}s", len(encoded), encoded)}
 
 
-def _connection_creator(connection_string: str, credential: Any) -> Any:
+def _connection_creator(
+    connection_string: str,
+    credential: Any,
+    *,
+    timeout_seconds: int | None = None,
+) -> Any:
     """Return a SQLAlchemy creator that refreshes the access token per connection.
 
     Args:
         connection_string: ODBC connection string without credentials.
         credential: Cached Azure credential object.
+        timeout_seconds: Optional connection and query timeout in seconds.
 
     Returns:
         A zero-argument callable opening a DBAPI connection.
@@ -122,24 +130,35 @@ def _connection_creator(connection_string: str, credential: Any) -> Any:
 
     def create_connection() -> Any:
         token: str = str(credential.get_token(TOKEN_SCOPE).token)
-        return _open_connection(connection_string, token)
+        if timeout_seconds is None:
+            return _open_connection(connection_string, token)
+        return _open_connection(connection_string, token, timeout_seconds=timeout_seconds)
 
     return create_connection
 
 
-def _open_connection(connection_string: str, token: str) -> Any:
+def _open_connection(
+    connection_string: str,
+    token: str,
+    *,
+    timeout_seconds: int | None = None,
+) -> Any:
     """Open a pyodbc connection with a fresh access token.
 
     Args:
         connection_string: ODBC connection string.
         token: Fresh access token.
+        timeout_seconds: Optional login and query timeout in seconds.
 
     Returns:
         The pyodbc connection.
     """
     import pyodbc
 
-    return pyodbc.connect(connection_string, attrs_before=_token_attrs(token))
+    kwargs: dict[str, Any] = {"attrs_before": _token_attrs(token)}
+    if timeout_seconds is not None:
+        kwargs["timeout"] = timeout_seconds
+    return pyodbc.connect(connection_string, **kwargs)
 
 
 def _build_engine(
@@ -147,6 +166,7 @@ def _build_engine(
     database: str,
     *,
     credential: Any | None = None,
+    timeout_seconds: int | None = None,
 ) -> Engine:
     """Build a SQLAlchemy engine for a Fabric SQL endpoint.
 
@@ -158,6 +178,7 @@ def _build_engine(
         server: Endpoint host.
         database: Lakehouse database name.
         credential: Optional credential object; defaults to the cached one.
+        timeout_seconds: Optional connection and query timeout in seconds.
 
     Returns:
         The engine.
@@ -172,7 +193,11 @@ def _build_engine(
     credential_object: Any = credential if credential is not None else _credential()
     return create_engine(
         "mssql+pyodbc://",
-        creator=_connection_creator(connection_string, credential_object),
+        creator=_connection_creator(
+            connection_string,
+            credential_object,
+            timeout_seconds=timeout_seconds,
+        ),
         pool_pre_ping=True,
         pool_recycle=POOL_RECYCLE_SECONDS,
     )
@@ -214,6 +239,23 @@ def gold_fabric_engine() -> Engine:
         os.environ["FABRIC_SQL_SERVER"],
         os.environ.get("FABRIC_GOLD_SQL_DATABASE", os.environ["FABRIC_SQL_DATABASE"]),
     )
+
+
+def _readiness_engine(timeout_seconds: int) -> Engine:
+    """Build a dedicated short-timeout engine for the readiness probe.
+
+    Args:
+        timeout_seconds: Connection and query timeout in seconds.
+
+    Returns:
+        A new engine for the primary SQL endpoint.
+
+    Raises:
+        KeyError: If ``FABRIC_SQL_SERVER`` or ``FABRIC_SQL_DATABASE`` is missing.
+    """
+    server: str = os.environ["FABRIC_SQL_SERVER"]
+    database: str = os.environ["FABRIC_SQL_DATABASE"]
+    return _build_engine(server, database, timeout_seconds=timeout_seconds)
 
 
 @st.cache_resource
@@ -423,6 +465,46 @@ class DashboardError:
     reference: str
 
 
+@dataclass(frozen=True)
+class ReadinessResult:
+    """Structured outcome of the dashboard SQL readiness probe.
+
+    Attributes:
+        status: ``ready`` or ``not_ready``.
+        category: ``ok`` when ready, otherwise the sanitized dashboard failure
+            category (``configuration``, ``authentication``, ``endpoint``,
+            ``missing_table`` or ``unknown``).
+        timeout_seconds: Connection and query timeout applied to the probe.
+        reference: Server-log correlation reference on failure; ``None`` when ready.
+    """
+
+    status: str
+    category: str
+    timeout_seconds: int
+    reference: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Return whether the probe succeeded.
+
+        Returns:
+            ``True`` when the status is ``ready``.
+        """
+        return self.status == "ready"
+
+    def log_line(self) -> str:
+        """Return one structured readiness log line without secrets or raw errors.
+
+        Returns:
+            A key-value line with status, category, timeout and reference.
+        """
+        reference: str = self.reference if self.reference is not None else "-"
+        return (
+            f"dashboard readiness status={self.status} category={self.category} "
+            f"timeout_seconds={self.timeout_seconds} reference={reference}"
+        )
+
+
 _CATEGORY_MESSAGES: dict[str, str] = {
     "configuration": (
         "The SQL endpoint is not configured. Set FABRIC_SQL_SERVER and "
@@ -526,6 +608,69 @@ def safe_error(exc: BaseException, *, context: str) -> DashboardError:
     )
     message: str = f"{_CATEGORY_MESSAGES[category]} Reference: {reference}."
     return DashboardError(category=category, message=message, reference=reference)
+
+
+def readiness_probe(
+    *,
+    timeout_seconds: int = READINESS_TIMEOUT_SECONDS,
+    engine: Engine | None = None,
+) -> ReadinessResult:
+    """Run a bounded SQL readiness probe against the primary endpoint.
+
+    The probe executes ``SELECT 1`` with a connection and query timeout. It
+    distinguishes missing configuration, authentication and endpoint failures
+    without returning or logging raw exception text. A supplied engine is used
+    as-is (tests/custom probes); otherwise a dedicated timeout engine is built
+    and disposed.
+
+    Args:
+        timeout_seconds: Positive connection and query timeout in seconds.
+        engine: Optional prebuilt engine.
+
+    Returns:
+        Structured readiness result.
+
+    Raises:
+        ValueError: If ``timeout_seconds`` is below one.
+    """
+    if timeout_seconds < 1:
+        raise ValueError("timeout_seconds must be at least 1")
+    created: bool = engine is None
+    probe_engine: Engine | None = None
+    try:
+        probe_engine = _readiness_engine(timeout_seconds) if engine is None else engine
+        target_engine: Engine = probe_engine
+        from sqlalchemy import text
+
+        with target_engine.connect() as connection:
+            value: Any = connection.execute(text("SELECT 1")).scalar()
+        if value != 1:
+            raise RuntimeError("readiness probe returned an unexpected result")
+    except Exception as exc:
+        category: str = classify_exception(exc)
+        reference: str = uuid.uuid4().hex[:12]
+        LOGGER.error(
+            "dashboard readiness reference=%s category=%s timeout_seconds=%s",
+            reference,
+            category,
+            timeout_seconds,
+        )
+        return ReadinessResult(
+            status="not_ready",
+            category=category,
+            timeout_seconds=timeout_seconds,
+            reference=reference,
+        )
+    finally:
+        if created and probe_engine is not None:
+            with suppress(Exception):
+                probe_engine.dispose()
+    return ReadinessResult(
+        status="ready",
+        category="ok",
+        timeout_seconds=timeout_seconds,
+        reference=None,
+    )
 
 
 def _no_overlap_message(origin: Any) -> str:

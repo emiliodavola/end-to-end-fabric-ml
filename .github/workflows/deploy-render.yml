@@ -79,6 +79,25 @@ jobs:
           echo "deploy_id=${deploy_id}" >> "$GITHUB_OUTPUT"
           echo "::notice::Render deploy ${deploy_id} reached status: ${status}"
 
+      - name: Verify dashboard SQL readiness
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SRV: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          set -euo pipefail
+          logs="$(render logs -r "$SRV" --start 10m --limit 500 || true)"
+          printf '%s\n' "$logs"
+          line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | tail -n 1 || true)"
+          if [ -z "$line" ]; then
+            echo "::error::Dashboard readiness probe log line was not found"
+            exit 1
+          fi
+          echo "::notice::${line}"
+          if ! printf '%s\n' "$line" | grep -q 'status=ready category=ok'; then
+            echo "::error::Dashboard SQL readiness probe failed: ${line}"
+            exit 1
+          fi
+
       - name: Dump recent logs on failure
         if: failure()
         env:
