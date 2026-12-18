@@ -10,7 +10,12 @@ from typing import Any
 import pandas as pd
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
-from fabric_forecast.train import fit_final, fit_selection, scheme_window
+from fabric_forecast.train import (
+    fit_final,
+    fit_selection,
+    reconcile_validation_predictions,
+    scheme_window,
+)
 from fabric_forecast.tune import build_automlforecast, selected_configuration
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -122,6 +127,21 @@ def test_final_fit_refits_selected_configuration_without_tuning() -> None:
     assert "num_samples" not in final.fit_kwargs
     assert final.fit_kwargs["fitted"] is True
     assert final.fit_rows is frame
+
+
+def test_reconcile_validation_predictions_returns_one_y_hat_column() -> None:
+    """Point-only reconciliation does not duplicate the y_hat column."""
+    times = pd.date_range("2026-06-01", periods=6, freq="h", tz="UTC")
+    rows: list[dict[str, object]] = [
+        {"unique_id": service, "ds": timestamp, "y_hat": float(index + step)}
+        for index, service in enumerate(("yellow", "green", "fhv", "fhvhv"))
+        for step, timestamp in enumerate(times)
+    ]
+    frame: pd.DataFrame = pd.DataFrame(rows)
+    reconciled: pd.DataFrame = reconcile_validation_predictions(frame, method="bottom_up")
+    assert list(reconciled.columns) == ["unique_id", "ds", "y_hat"]
+    assert len(reconciled) == 5 * len(times)
+    assert set(reconciled["unique_id"]) == {"total", "yellow", "green", "fhv", "fhvhv"}
 
 
 def test_selected_configuration_extracts_the_best_trial() -> None:

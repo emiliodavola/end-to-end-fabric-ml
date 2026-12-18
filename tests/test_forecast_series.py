@@ -10,6 +10,7 @@ from fabric_forecast.series import (
     build_model_series,
     common_last_finalized,
     filter_for_metrics,
+    impute_missing_hours,
     missing_hour_counts,
 )
 
@@ -70,6 +71,31 @@ def test_missing_hour_counts_and_threshold_are_explicit() -> None:
     with pytest.raises(ValueError):
         assert_missing_hours(series, max_missing_hours=1)
     assert len(filter_for_metrics(series)) == 2
+
+
+def test_impute_missing_hours_interpolates_instead_of_zero_filling() -> None:
+    """Model inputs stay gap-free with interpolated neighbours and preserved flags."""
+    frame: pd.DataFrame = frame_from_local_hours(["2026-01-01 00:00", "2026-01-01 02:00"])
+    series: pd.DataFrame = build_model_series(frame)
+    observed_index = series.index[~series["is_dst_missing"]]
+    series.loc[observed_index[0], "y"] = 1.0
+    series.loc[observed_index[1], "y"] = 3.0
+    imputed: pd.DataFrame = impute_missing_hours(series)
+    missing_row: pd.Series = imputed.loc[imputed["is_dst_missing"]].iloc[0]
+    assert float(missing_row["y"]) == 2.0
+    assert bool(missing_row["is_dst_missing"]) is True
+    assert len(filter_for_metrics(imputed)) == 2
+
+
+def test_impute_missing_hours_interpolates_the_fold_hour() -> None:
+    """The synthetic fall-back hour gets an interpolated value, not zero demand."""
+    local: list[str] = [f"2026-11-01 {hour:02d}:00" for hour in range(24)]
+    series: pd.DataFrame = build_model_series(frame_from_local_hours(local))
+    imputed: pd.DataFrame = impute_missing_hours(series)
+    fold_row: pd.Series = imputed.loc[imputed["is_dst_fold"]].iloc[0]
+    assert float(fold_row["y"]) == 1.0
+    assert bool(fold_row["is_dst_fold"]) is True
+    assert len(filter_for_metrics(imputed)) == 24
 
 
 def test_fold_hour_is_excluded_without_counting_as_missing() -> None:
