@@ -47,6 +47,33 @@ Never commit any credential, client secret value, `.env`, or `.streamlit/secrets
 | `AZURE_CLIENT_SECRET` | Render env secret (`sync: false`) | `$sp.password` — the client secret **Value**, never the Secret ID |
 | `RENDER_API_KEY` | GitHub repository secret | Render Dashboard → Account Settings → API Keys, workspace = service workspace, permission **Deploys: Run** |
 | `RENDER_SERVICE_ID` | GitHub repository secret | `srv-...` from `render services --output json` after Blueprint approval |
+| `DASHBOARD_USERNAME` | Render env secret (`sync: false`, optional) | Login name for the optional dashboard access gate |
+| `DASHBOARD_PASSWORD_HASH` | Render env secret (`sync: false`, optional) | `pbkdf2_sha256$...` hash generated with `uv run python app/access_control.py --hash` (never the plaintext password) |
+
+### Optional dashboard access control
+
+The dashboard is **public by default** when `DASHBOARD_USERNAME` and
+`DASHBOARD_PASSWORD_HASH` are both unset: any visitor with the URL can trigger the app's read-only
+SQL queries, consuming Fabric capacity and Render traffic. This is the accepted risk posture of the
+PoC; the app logs a clear startup warning (`Dashboard access control disabled`) rather than
+silently assuming private access. Render's free plan provides no in-app rate limiting or WAF, so
+for a deliberately public deployment apply external rate limiting (for example a proxy or CDN in
+front of Render), monitor Render and Fabric usage, and keep the trial expiry in mind.
+
+To require sign-in, set both variables as Render environment secrets (`sync: false`; never commit
+them). Generate only the hash locally; the plaintext password is prompted and not stored:
+
+```powershell
+uv run python app/access_control.py --hash
+# paste the printed pbkdf2_sha256$... value into DASHBOARD_PASSWORD_HASH
+```
+
+When both are set, visitors must authenticate through the Streamlit sign-in gate before any SQL
+loader or view renders; wrong credentials show `Invalid username or password.` and no query runs.
+Setting only one variable or a malformed hash fails closed with a sanitized configuration error and
+no SQL access. Sessions stay authenticated in Streamlit server state until the container restarts
+or redeploys; rotate by updating both Render environment values and redeploying. The field table
+above lists both variables; `render.yaml` declares them with `sync: false`.
 
 ### Current non-secret resource identifiers
 
