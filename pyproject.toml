@@ -17,7 +17,7 @@ dev = [
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 # Local mirror of the Fabric Environment stack (#29). The notebook runtime is
 # declared in fabric/analytics/ml/Forecast_Environment.Environment/, not here.
