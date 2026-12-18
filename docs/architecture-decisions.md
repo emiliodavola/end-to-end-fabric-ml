@@ -1097,6 +1097,7 @@ scripts/dashboard.py    # dashboard data contract over the SQL endpoint
 scripts/evaluate_intervals.py  # coverage/pinball report over the predictions and actuals
 scripts/fabric_cli.py   # single fab wrapper (timeout, bounded read retries, JSON envelope)
 scripts/fabric_config.py  # profile paths and config-driven scheduling/status sections
+scripts/upload_configs.py  # idempotent profile config/reference upload
 scripts/month_utils.py  # strict YYYY-MM parser/range/previous-month helpers
 scripts/capacity_utils.py  # deterministic Fabric capacity selection
 justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint

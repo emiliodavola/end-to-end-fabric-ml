@@ -126,10 +126,10 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
-justfile            # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
+justfile            # implemented: bootstrap | deploy | status | status-all | upload-configs | destroy | destroy-all | versions | test | lint
 conf/
-  dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling replay item
-  analytics.toml    # capacity, workspace, lakehouse, scheduling serve/monitor, status serving/summary
+  dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling, dataplatform_status, uploads
+  analytics.toml    # capacity, workspace, lakehouse, scheduling, status, uploads
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
   window.json       # canonical ingestion window (start_month, end_month); uploaded to each _config
   ingest.json       # bronze ingester config (services, keep_landing, reset_tables, quality)
@@ -186,6 +186,7 @@ scripts/
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
   fabric_config.py  # profile paths and config-driven scheduling/status sections
+  upload_configs.py # idempotent profile config/reference upload via fab cp -f
   month_utils.py    # strict YYYY-MM parser/range/previous-month helpers
   capacity_utils.py # deterministic Fabric capacity selection shared by scripts
   status.py         # read-only workspace/items/runs/serving summary (paths from conf)
@@ -736,9 +737,14 @@ uv run python scripts/status.py --profile analytics --json
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
 (paths read from the profile's `[status]` section; the analytics profile points at
-`lh_analytics/Files/_serve_log/summary.json`). It never writes to Fabric; a genuinely missing
-summary is reported as unknown, while a Fabric/auth query failure or malformed payload exits
-nonzero with the error instead of printing zero runs or an unknown summary.
+`lh_analytics/Files/_serve_log/summary.json`). For `--profile dataplatform` it additionally reports
+manifest coverage of the canonical window, ingest summary/progress, latest silver/gold validation
+results, replay ledger/watermark/clock table presence plus replay summary/progress, and silver/gold
+lakehouse table/file-entry counts (all paths from `[dataplatform_status]`). It never writes to
+Fabric; a genuinely missing summary/validation is reported as unknown, while a Fabric/auth query
+failure or malformed payload exits nonzero with the error instead of printing zero runs or an
+unknown summary. `scripts/upload_configs.py` (or `just upload-configs`) uploads every file mapped
+in the profile's `[uploads]` table with `fab cp ... -f`, so rerunning is idempotent.
 
 Teardown is separate from deploy and never runs implicitly. It requires the exact workspace name and
 `--yes`; without `--yes` it prints the plan and exits 2. An absent workspace is a no-op. Destroy the
@@ -778,8 +784,17 @@ cleanly rather than let services expire. It is never scheduled or run automatica
 ```powershell
 just --list
 just status analytics
+just upload-configs dataplatform
 just destroy dataplatform ws_dataplatform_dev -- --yes
 just destroy-all -- --yes
+```
+
+Idempotent config/reference uploads can also be invoked directly:
+
+```powershell
+uv run python scripts/upload_configs.py --dry-run
+uv run python scripts/upload_configs.py
+uv run python scripts/upload_configs.py --profile analytics
 ```
 
 ## Forecast dashboard (external app)

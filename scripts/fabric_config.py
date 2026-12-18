@@ -240,6 +240,51 @@ def destruction_order(config_dir: Path | None = None) -> list[str]:
     return ordered
 
 
+def dataplatform_status_settings(
+    profile: str, config_dir: Path | None = None
+) -> dict[str, str] | None:
+    """Return the read-only dataplatform status paths for a profile.
+
+    Args:
+        profile: Workspace profile name.
+        config_dir: Optional configuration directory.
+
+    Returns:
+        Mapping of configured dataplatform status paths, or ``None`` when
+        the profile has no ``[dataplatform_status]`` section.
+
+    Raises:
+        ValueError: If the section is incomplete or malformed.
+    """
+    try:
+        config: dict[str, Any] = load_config(profile, config_dir)
+    except OSError as exc:
+        raise ValueError(f"unsupported profile {profile!r}: {exc}") from exc
+    raw: Any = config.get("dataplatform_status")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"profile {profile!r} dataplatform_status must be a table")
+    required: tuple[str, ...] = (
+        "manifest_path",
+        "ingest_summary_path",
+        "ingest_progress_path",
+        "silver_validation_path",
+        "gold_validation_path",
+        "replay_summary_path",
+        "replay_progress_path",
+        "silver_lakehouse_path",
+        "gold_lakehouse_path",
+    )
+    settings: dict[str, str] = {}
+    for key in required:
+        value: str = str(raw.get(key, "")).strip()
+        if not value:
+            raise ValueError(f"profile {profile!r} dataplatform_status requires {key}")
+        settings[key] = value
+    return settings
+
+
 def status_settings(profile: str, config_dir: Path | None = None) -> dict[str, str] | None:
     """Return the validated ``[status]`` settings for a profile, if present.
 

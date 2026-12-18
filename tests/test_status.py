@@ -7,8 +7,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import month_utils
 import pytest
 import status
+import window_config
 
 
 def _proc(
@@ -239,6 +241,121 @@ def test_collect_uses_profile_configuration_for_serving_paths(
         and cmd[2] == "ws_custom.Workspace/custom.Folder/lh.Lakehouse/Files/_serve_log/custom.json"
         for cmd in seen
     )
+
+
+def test_collect_reports_dataplatform_sections() -> None:
+    """The dataplatform report includes manifest, ingest, validation, replay and counts."""
+    months: list[str] = month_utils.month_range(
+        window_config.load_window().start_month, window_config.load_window().end_month
+    )
+    manifest_text: str = "service,year_month,url,size,etag,last_modified,status\n" + "".join(
+        f"yellow,{month},u,1,e,m,present\n" for month in months
+    )
+    prefix: str = "ws_dataplatform_dev.Workspace/"
+    files: dict[str, str] = {
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv": manifest_text,
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_ingest_log/bulk_summary.json": json.dumps(
+            {"status": "ok", "processed": len(months), "skipped": 0, "failed": 0}
+        ),
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_ingest_log/progress.json": json.dumps(
+            {"processed": len(months)}
+        ),
+        "silver.Folder/lh_silver.Lakehouse/Files/_validation/silver_validation.json": json.dumps(
+            {"status": "passed"}
+        ),
+        "gold.Folder/lh_gold.Lakehouse/Files/_validation/gold_validation.json": json.dumps(
+            {"status": "passed"}
+        ),
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/summary.json": json.dumps(
+            {"status": "ok", "ledger": {"done": 11952}, "complete": True}
+        ),
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/progress.json": json.dumps(
+            {"processed": 11952}
+        ),
+    }
+    listings: dict[str, list[str]] = {
+        "ws_dataplatform_dev.Workspace": [
+            "bronze.Folder",
+            "silver.Folder",
+            "gold.Folder",
+            "ops.Folder",
+        ],
+        "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Tables/dbo": [
+            "silver_trips"
+        ],
+        "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo": [
+            "gold_demand_hourly",
+            "gold_replay_ledger",
+            "gold_replay_watermark",
+            "gold_replay_clock",
+        ],
+    }
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve fake dataplatform files, listings and copies.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            path: str = cmd[2]
+            present: bool = path.removeprefix(prefix) in files or path in listings
+            return _proc({"result": {"message": "true" if present else "false"}})
+        if cmd[1] == "ls":
+            path = cmd[2]
+            if path.endswith("/Files"):
+                entries: list[str] = ["_config"]
+            else:
+                entries = listings.get(path, [])
+            return _proc({"result": {"data": [{"name": name} for name in entries]}})
+        if cmd[1] == "cp":
+            relative: str = cmd[2].removeprefix(prefix)
+            Path(cmd[3]).write_text(files[relative], encoding="utf-8")
+            return _proc({})
+        return _proc(code=1, stderr="unexpected command")
+
+    report: Any = status.collect("dataplatform", runner=run)
+    assert report["manifest"]["complete"] is True
+    assert report["manifest"]["statuses"] == {"present": len(months)}
+    assert report["manifest"]["services"]["yellow"]["complete"] is True
+    assert report["ingest"]["summary"]["processed"] == len(months)
+    assert report["validations"]["silver"] == {"status": "passed"}
+    assert report["validations"]["gold"] == {"status": "passed"}
+    assert report["replay"]["ledger"]["table_present"] is True
+    assert report["replay"]["ledger"]["counts"] == {"done": 11952}
+    assert report["replay"]["ledger"]["complete"] is True
+    assert report["replay"]["watermark"]["table_present"] is True
+    assert report["replay"]["clock"]["table_present"] is True
+    assert report["file_counts"]["silver"]["table_count"] == 1
+    assert report["file_counts"]["gold"]["table_count"] == 4
+    rendered: str = status.render(report)
+    assert "manifest: complete=True" in rendered
+    assert "replay: ledger table=True" in rendered
+    assert "silver validation: passed" in rendered
+    assert "files: silver tables=1" in rendered
+
+
+def test_download_optional_json_surfaces_copy_failure() -> None:
+    """A failed dataplatform file copy raises FabricError, not unknown data."""
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Return exists=true and a failed copy.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        return _proc(code=1, stderr="permission denied")
+
+    with pytest.raises(status.fabric_cli.FabricError, match="permission denied"):
+        status.download_optional_json("ws_dataplatform_dev", "some.json", runner=run)
 
 
 def test_render_includes_the_serving_lag() -> None:

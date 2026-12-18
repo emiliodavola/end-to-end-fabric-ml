@@ -54,6 +54,11 @@ monitor = "ml.Folder/Monitor_Forecast.Notebook"
 serving_item = "ml.Folder/Serve_Forecast.Notebook"
 summary_path = "ml.Folder/lh_analytics.Lakehouse/Files/_serve_log/summary.json"
 
+[uploads]
+lh_analytics = [
+  { source = "conf/forecast.json", target = "Files/_config/forecast.json" },
+]
+
 [ml]
 folder = "ml/registry"
 experiment = "demand"
