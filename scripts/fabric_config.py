@@ -228,9 +228,9 @@ def destruction_order(config_dir: Path | None = None) -> list[str]:
     available: list[str] = sorted(profile for profile in profiles if indegree[profile] == 0)
     ordered: list[str] = []
     while available:
-        profile: str = available.pop(0)
-        ordered.append(profile)
-        for dependency in sorted(edges[profile]):
+        current: str = available.pop(0)
+        ordered.append(current)
+        for dependency in sorted(edges[current]):
             indegree[dependency] -= 1
             if indegree[dependency] == 0:
                 available.append(dependency)
