@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
 import pandas as pd
-from pyspark.sql import DataFrame
+from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
 MANIFEST_PATH: str = "/lakehouse/default/Files/_config/manifest.csv"
@@ -103,6 +103,16 @@ if not os.path.exists(WINDOW_PATH):
     )
 with open(WINDOW_PATH, encoding="utf-8") as window_handle:
     window: dict[str, object] = json.load(window_handle)
+
+quality_raw: object = config.get("quality", {})
+if not isinstance(quality_raw, dict):
+    raise ValueError("ingest.json quality must be an object")
+quality_settings: dict[str, object] = dict(quality_raw)
+if "max_cast_null_drift" not in quality_settings:
+    raise ValueError("ingest.json quality requires max_cast_null_drift")
+max_cast_null_drift: float = float(str(quality_settings["max_cast_null_drift"]))
+if not 0.0 <= max_cast_null_drift <= 1.0:
+    raise ValueError("max_cast_null_drift must be between 0 and 1")
 
 services: list[str] = [str(s).strip() for s in config.get("services", []) if str(s).strip()]
 if not services:
@@ -342,6 +352,16 @@ for _, row in manifest.iterrows():
             target_fields: dict[str, object] = {
                 field.name: field.dataType for field in spark.table(table).schema.fields
             }
+            cast_targets: dict[str, object] = {}
+            for field_name, data_type in target_fields.items():
+                if data_type.typeName() != "void" and field_name in enriched.columns:
+                    cast_targets[field_name] = data_type
+            cast_null_expressions: list[Column] = [
+                F.sum(F.col(name).isNull().cast("long")).alias(name) for name in cast_targets
+            ]
+            source_null_row: dict[str, object] = (
+                enriched.agg(*cast_null_expressions).first().asDict() if cast_targets else {}
+            )
             for field_name, data_type in target_fields.items():
                 if data_type.typeName() == "void":
                     continue
@@ -349,6 +369,26 @@ for _, row in manifest.iterrows():
                     enriched = enriched.withColumn(field_name, F.col(field_name).cast(data_type))
                 else:
                     enriched = enriched.withColumn(field_name, F.lit(None).cast(data_type))
+            if cast_targets:
+                cast_null_row: dict[str, object] = (
+                    enriched.agg(*cast_null_expressions).first().asDict()
+                )
+                for field_name in cast_targets:
+                    source_nulls: int = int(source_null_row.get(field_name) or 0)
+                    cast_nulls: int = int(cast_null_row.get(field_name) or 0)
+                    bounded_source: int = min(source_nulls, src_count)
+                    source_non_null: int = src_count - bounded_source
+                    new_nulls: int = max(0, cast_nulls - bounded_source)
+                    drift_rate: float = (
+                        0.0
+                        if source_non_null <= 0
+                        else min(1.0, new_nulls / source_non_null)
+                    )
+                    if drift_rate > max_cast_null_drift:
+                        raise ValueError(
+                            f"cast-null drift on {field_name}: {new_nulls}/{source_non_null} "
+                            f"= {drift_rate:.4f} exceeds {max_cast_null_drift}"
+                        )
         else:
             void_columns: list[str] = [
                 field.name

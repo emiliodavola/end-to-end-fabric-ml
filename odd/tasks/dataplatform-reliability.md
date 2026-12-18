@@ -21,7 +21,7 @@ Branch: `feat/dataplatform-reliability`. Delivery: work-unit commits on this bra
 | --- | --- | --- | --- | --- |
 | T1 | S1-S2 | inline | done | `conf/window.json` canonical; manifest/ingest/silver/gold/Validate silver consume it; manifest missing gate; tests |
 | T2 | S3 | inline | done | bounded Ingest_Bronze checks; one batched audit-log write; failed rows with reason; helper tests |
-| T3 | S4 | inline | pending | #105 |
+| T3 | S4 | inline | done | `quality_helpers.py` config/thresholds; cast-null drift gate in Ingest; Build_Silver validity/zone gates; Validate_Silver validity/zone/duplicate gates + config sample; tests |
 | T4 | S5 | inline | pending | #100 |
 | T5 | S6 | inline | pending | #108 |
 | T6 | S7 | inline | pending | #103 |
@@ -36,3 +36,5 @@ L2: T1 (#110) delivered: `conf/window.json` is the canonical window; manifest, i
 L3: T2 (#104) delivered: Ingest_Bronze uses bounded existence/count reads, accumulates success/failure rows into one batched `bronze_ingest_log` overwrite per run with `status` and `reason`, and no longer rewrites the log per file. Pure row helpers and notebook structural tests added.
 
 L4 (2026-12-18): live Fabric synchronization for T1/T2 on `ws_dataplatform_dev`: uploaded `conf/window.json`, `ingest.json`, `manifest.csv` to `lh_bronze/Files/_config`; `window.json`, `silver.json` to `lh_silver/Files/_config`; `window.json`, `gold.json` to `lh_gold/Files/_config`; `ls` confirmed `window.json` in all three; republished all 9 dataplatform notebooks with `scripts/deploy.py --profile dataplatform --types Notebook` (Published successfully). Operational requirement documented in runbook/Fabric item deployment/ADR: upload `window.json` before running; missing it fails fast with `FileNotFoundError`.
+
+L5: T3 (#105) delivered: `conf/ingest.json` `quality.max_cast_null_drift=0.01`; Ingest_Bronze checks per-column cast-null drift against source non-null values. `conf/silver.json` validation block supplies sample month/service and thresholds (validity 0.95, unknown-zone 0.10, duplicate 0.001); `Build_Silver` gates validity/unknown-zone before writing and `Validate_Silver` gates validity/unknown-zone/duplicates with config-derived sample values. Pure helper and structural tests added; docs updated.

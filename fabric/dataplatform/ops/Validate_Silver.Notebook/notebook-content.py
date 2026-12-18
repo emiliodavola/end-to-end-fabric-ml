@@ -31,8 +31,6 @@ CONFIG_PATH: str = "/lakehouse/default/Files/_config/silver.json"
 WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_validation"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
-SAMPLE_MONTH: str = "2026-07"
-DUPLICATE_SERVICE: str = "green"
 FH_HV_TOTAL_TOLERANCE: float = 1.0
 
 EXPECTED_COLUMNS: set[str] = {
@@ -125,6 +123,34 @@ def expected_months(start: str, end: str) -> list[str]:
             year, month = year + 1, 1
     return months
 
+
+validation_raw: object = config.get("validation")
+if not isinstance(validation_raw, dict):
+    raise ValueError("silver.json requires a validation object")
+validation: dict[str, Any] = dict(validation_raw)
+sample_month: str = str(validation.get("sample_month", "")).strip()
+duplicate_service: str = str(validation.get("duplicate_service", "")).strip()
+if not sample_month or not YEAR_MONTH_PATTERN.fullmatch(sample_month):
+    raise ValueError("silver.json validation requires a valid sample_month (YYYY-MM)")
+if not duplicate_service:
+    raise ValueError("silver.json validation requires duplicate_service")
+thresholds_raw: object = validation.get("thresholds")
+if not isinstance(thresholds_raw, dict):
+    raise ValueError("silver.json validation requires thresholds")
+thresholds: dict[str, Any] = dict(thresholds_raw)
+for threshold_name in ("min_valid_rate", "max_unknown_zone_rate", "max_duplicate_rate"):
+    if threshold_name not in thresholds:
+        raise ValueError(f"silver.json validation thresholds require {threshold_name}")
+min_valid_rate: float = float(str(thresholds["min_valid_rate"]))
+max_unknown_zone_rate: float = float(str(thresholds["max_unknown_zone_rate"]))
+max_duplicate_rate: float = float(str(thresholds["max_duplicate_rate"]))
+for threshold_name, threshold_value in (
+    ("min_valid_rate", min_valid_rate),
+    ("max_unknown_zone_rate", max_unknown_zone_rate),
+    ("max_duplicate_rate", max_duplicate_rate),
+):
+    if not 0.0 <= threshold_value <= 1.0:
+        raise ValueError(f"{threshold_name} must be between 0 and 1")
 
 target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
 services: list[str] = [
@@ -265,7 +291,7 @@ zone_quality: DataFrame = silver.groupBy("service").agg(
 zone_rows: list[dict[str, Any]] = [row.asDict() for row in zone_quality.collect()]
 
 duplicate_sample: DataFrame = silver.where(
-    (F.col("service") == DUPLICATE_SERVICE) & (F.col("year_month") == SAMPLE_MONTH)
+    (F.col("service") == duplicate_service) & (F.col("year_month") == sample_month)
 )
 duplicate_rows: int = duplicate_sample.count()
 distinct_rows: int = duplicate_sample.distinct().count()
@@ -274,7 +300,7 @@ duplicate_rate: float = (
 )
 
 bronze_fhvhv: DataFrame = spark.read.table(f"{BRONZE_PREFIX}.bronze_fhvhv").where(
-    F.col("year_month") == SAMPLE_MONTH
+    F.col("year_month") == sample_month
 )
 expected_total: float = float(
     bronze_fhvhv.agg(F.sum(fhvhv_total_expression()).alias("expected_total")).first()[
@@ -284,7 +310,7 @@ expected_total: float = float(
 )
 actual_total: float = float(
     silver.where(
-        (F.col("service") == "fhvhv") & (F.col("year_month") == SAMPLE_MONTH)
+        (F.col("service") == "fhvhv") & (F.col("year_month") == sample_month)
     )
     .agg(F.sum("total_amount").alias("actual_total"))
     .first()["actual_total"]
@@ -292,6 +318,18 @@ actual_total: float = float(
 )
 total_difference: float = abs(expected_total - actual_total)
 fhvhv_total_ok: bool = total_difference <= FH_HV_TOTAL_TOLERANCE
+
+validity_ok: bool = bool(validity_rows) and all(
+    (int(row["rows"] or 0) > 0)
+    and (int(row["valid_for_count"] or 0) / int(row["rows"]) >= min_valid_rate)
+    for row in validity_rows
+)
+zone_quality_ok: bool = bool(zone_rows) and all(
+    float(row.get("pu_zone_unknown_rate") or 0.0) <= max_unknown_zone_rate
+    and float(row.get("do_zone_unknown_rate") or 0.0) <= max_unknown_zone_rate
+    for row in zone_rows
+)
+duplicates_ok: bool = duplicate_rate <= max_duplicate_rate
 
 properties: list[Any] = spark.sql(f"SHOW TBLPROPERTIES {target_table}").collect()
 cdf_enabled: bool = any(
@@ -304,6 +342,9 @@ checks: dict[str, bool] = {
     "schema_ok": schema_ok,
     "row_counts_match": row_counts_ok,
     "expected_coverage_ok": expected_coverage_ok,
+    "validity_ok": validity_ok,
+    "zone_quality_ok": zone_quality_ok,
+    "duplicates_ok": duplicates_ok,
     "cdf_enabled": cdf_enabled,
     "fhvhv_total_formula_ok": fhvhv_total_ok,
 }
@@ -324,15 +365,20 @@ result: dict[str, Any] = {
     "validity": validity_rows,
     "rejections": reason_rows,
     "zone_quality": zone_rows,
+    "thresholds": {
+        "min_valid_rate": min_valid_rate,
+        "max_unknown_zone_rate": max_unknown_zone_rate,
+        "max_duplicate_rate": max_duplicate_rate,
+    },
     "duplicates": {
-        "service": DUPLICATE_SERVICE,
-        "year_month": SAMPLE_MONTH,
+        "service": duplicate_service,
+        "year_month": sample_month,
         "rows": duplicate_rows,
         "distinct_rows": distinct_rows,
         "duplicate_rate": duplicate_rate,
     },
     "fhvhv_total": {
-        "year_month": SAMPLE_MONTH,
+        "year_month": sample_month,
         "expected_total": expected_total,
         "actual_total": actual_total,
         "difference": total_difference,
