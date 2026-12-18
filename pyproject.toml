@@ -26,7 +26,7 @@ forecast = [
     "mlforecast==1.1.0",
     "numpy==2.5.5",
     "pandas==2.3.3",
-    "scikit-learn==1.9.1",
+    "scikit-learn==1.10.0",
     "scipy==1.18.1",
 ]
 # Optional external dashboard (D13: outside Fabric, SQL analytics endpoint only).
