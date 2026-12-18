@@ -1151,12 +1151,10 @@ def reconcile_validation_predictions(
     ]
     if len(candidates) != 1:
         raise ValueError(f"could not identify the reconciled point column: {candidates}")
-    result: pd.DataFrame = reconciled.rename(columns={candidates[0]: "y_hat"})
-    return (
-        result.loc[:, [id_col, time_col, "y_hat"]]
-        .sort_values([id_col, time_col])
-        .reset_index(drop=True)
+    result: pd.DataFrame = reconciled.loc[:, [id_col, time_col, candidates[0]]].rename(
+        columns={candidates[0]: "y_hat"}
     )
+    return result.sort_values([id_col, time_col]).reset_index(drop=True)
 
 
 def fit_final(
