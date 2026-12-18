@@ -36,4 +36,5 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 
 EXPOSE 8501
 # Render injects PORT; default to 8501 for local runs.
-CMD ["sh", "-c", "exec streamlit run app/streamlit_app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.headless=true"]
+# Run the bounded SQL readiness probe before Streamlit; liveness stays on /_stcore/health.
+CMD ["sh", "-c", "python app/readiness.py --timeout 10 || true; exec streamlit run app/streamlit_app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.headless=true"]

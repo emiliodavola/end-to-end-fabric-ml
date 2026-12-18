@@ -251,3 +251,41 @@ def test_render_docs_are_present() -> None:
     assert "fabric-forecast-dashboard.onrender.com" in guide
     assert "render.yaml" in agents
     assert "Dockerfile" in agents
+
+
+def test_dockerfile_runs_readiness_probe_before_streamlit() -> None:
+    """The container emits a structured SQL readiness line before Streamlit starts."""
+    text: str = DOCKERFILE.read_text(encoding="utf-8")
+    assert "python app/readiness.py" in text
+    assert "exec streamlit run app/streamlit_app.py" in text
+    assert "|| true" in text
+
+
+def test_deploy_workflow_verifies_dashboard_readiness() -> None:
+    """The Render deploy workflow checks the SQL readiness result after deploy."""
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = workflow["jobs"]["deploy"]["steps"]
+    names: list[str] = [str(step.get("name", "")) for step in steps]
+    deploy_index: int = next(
+        index for index, name in enumerate(names) if name == "Trigger Render deploy"
+    )
+    readiness_index: int = next(
+        index for index, name in enumerate(names) if "readiness" in name.lower()
+    )
+    assert readiness_index > deploy_index
+    readiness_run: str = str(steps[readiness_index]["run"])
+    assert 'render logs -r "$SRV"' in readiness_run
+    assert "dashboard readiness" in readiness_run
+    assert "status=ready category=ok" in readiness_run
+    assert "healthCheckPath" in (ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "/_stcore/health" in (ROOT / "render.yaml").read_text(encoding="utf-8")
+
+
+def test_render_docs_describe_the_readiness_probe() -> None:
+    """The Render guide documents liveness vs readiness and the workflow check."""
+    guide: str = (ROOT / "docs" / "render-deployment.md").read_text(encoding="utf-8")
+    assert "readiness" in guide.lower()
+    assert "app/readiness.py" in guide
+    assert "/_stcore/health" in guide
+    assert "status=ready category=ok" in guide
+    assert "SELECT 1" in guide

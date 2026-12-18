@@ -814,6 +814,12 @@ Secret ID, Render 403 key scopes and the CLI binary-name bug) — is in
 512 MB / 0.1 CPU, 15-minute spin-down), the Render `agents.md` guidance and the Fabric trial
 expiry caveat (D26) are recorded there as well.
 
+The container also runs a bounded SQL/authentication readiness probe (`app/readiness.py`,
+`SELECT 1`) before Streamlit starts and logs a structured `dashboard readiness` line. The deploy
+workflow verifies the latest line reports `status=ready category=ok` in addition to Render's
+`/_stcore/health` liveness check; the probe categories and troubleshooting are in
+`render-deployment.md`.
+
 ## Interval evaluation
 
 `scripts/evaluate_intervals.py` measures empirical coverage and pinball loss for the 85/90

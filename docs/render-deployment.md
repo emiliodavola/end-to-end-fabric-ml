@@ -271,6 +271,23 @@ Invoke-WebRequest -UseBasicParsing "https://<service>.onrender.com/_stcore/healt
 
 Expected: HTTP `200 ok`. Open the service URL and check Forecast, Accuracy and Monitoring.
 
+`/_stcore/health` is the process liveness check. SQL and authentication readiness is checked
+separately: before Streamlit starts, the container runs `python app/readiness.py --timeout 10`,
+which executes a bounded `SELECT 1` against the primary SQL endpoint and emits one structured log
+line, for example:
+
+```text
+dashboard readiness status=ready category=ok timeout_seconds=10 reference=-
+```
+
+A failure reports `status=not_ready` with category `configuration` (missing `FABRIC_SQL_*`
+variables), `authentication` (credentials or workspace permissions), `endpoint` (unreachable host
+or timeout) or `unknown`, plus a correlation reference; secrets and raw exceptions are never
+logged. The workflow's `Verify dashboard SQL readiness` step reads the recent Render logs after
+the deploy and fails unless the latest readiness line is `status=ready category=ok`, in addition
+to Render's liveness gate. The probe timeout is bounded via pyodbc's connection/query timeout and
+can be tuned with `--timeout`; it is not an HTTP endpoint and leaves `/_stcore/health` unchanged.
+
 ## 9. Rotating or correcting service secrets after creation
 
 `AZURE_CLIENT_SECRET` and other `sync: false` values live in the Render service environment.
