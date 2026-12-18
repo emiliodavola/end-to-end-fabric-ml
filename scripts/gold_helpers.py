@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
 
+import window_config
 from month_utils import month_range, parse_month
 
 VALID_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
@@ -335,11 +336,15 @@ def origin_bounds(
     return first, last
 
 
-def validate_gold_config(config: Mapping[str, Any]) -> dict[str, Any]:
+def validate_gold_config(
+    config: Mapping[str, Any],
+    window: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate and normalise the gold builder configuration.
 
     Args:
         config: Parsed ``conf/gold.json`` mapping.
+        window: Optional window mapping; defaults to ``conf/window.json``.
 
     Returns:
         A normalised mapping with a concrete service list, validated months and
@@ -361,8 +366,18 @@ def validate_gold_config(config: Mapping[str, Any]) -> dict[str, Any]:
     if not services:
         services = list(VALID_SERVICES)
 
-    start_month: str = str(config.get("start_month", "2019-02"))
-    end_month: str = str(config.get("end_month", "2026-07"))
+    if window is None:
+        loaded: window_config.IngestionWindow = window_config.load_window()
+        window_mapping: Mapping[str, Any] = {
+            "start_month": loaded.start_month,
+            "end_month": loaded.end_month,
+        }
+    else:
+        window_mapping = window
+    start_month: str = str(window_mapping.get("start_month", "")).strip()
+    end_month: str = str(window_mapping.get("end_month", "")).strip()
+    if not start_month or not end_month:
+        raise ValueError("window requires start_month and end_month")
     month_range(start_month, end_month)
 
     horizon_hours: int = int(config.get("horizon_hours", DEFAULT_HORIZON_HOURS))

@@ -32,6 +32,7 @@ from pyspark.sql import functions as F
 
 MANIFEST_PATH: str = "/lakehouse/default/Files/_config/manifest.csv"
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/ingest.json"
+WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 LANDING_DIR: str = "/lakehouse/default/Files/_landing"
 RESULT_DIR: str = "/lakehouse/default/Files/_ingest_log"
 LOG_TABLE: str = "bronze_ingest_log"
@@ -96,6 +97,13 @@ os.makedirs(RESULT_DIR, exist_ok=True)
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, object] = json.load(config_handle)
 
+if not os.path.exists(WINDOW_PATH):
+    raise FileNotFoundError(
+        f"missing {WINDOW_PATH}; upload conf/window.json to lh_bronze/Files/_config"
+    )
+with open(WINDOW_PATH, encoding="utf-8") as window_handle:
+    window: dict[str, object] = json.load(window_handle)
+
 services: list[str] = [str(s).strip() for s in config.get("services", []) if str(s).strip()]
 if not services:
     services = ["yellow", "green", "fhv", "fhvhv"]
@@ -115,8 +123,10 @@ required_manifest_columns: set[str] = {"service", "year_month", "status"}
 missing_columns: set[str] = required_manifest_columns - set(manifest.columns)
 if missing_columns:
     raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
-manifest_start: str = str(config.get("start_month", "") or manifest["year_month"].min())
-manifest_end: str = str(config.get("end_month", "") or manifest["year_month"].max())
+manifest_start: str = str(window.get("start_month", "")).strip()
+manifest_end: str = str(window.get("end_month", "")).strip()
+if not manifest_start or not manifest_end:
+    raise ValueError("window.json requires start_month and end_month")
 expected_pairs: set[tuple[str, str]] = {
     (service, month)
     for service in services

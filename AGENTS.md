@@ -124,12 +124,13 @@ fabric/        # Fabric item definitions in Git format, one profile per workspac
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
                #               Monitor_Forecast, Forecast_Environment.Environment, ml/registry
                #               (demand.MLExperiment / demand.MLModel)
-conf/          # dataplatform.toml, analytics.toml, manifest.csv, ingest.json, silver.json,
-               # gold.json, forecast.json, forecast-requirements.{in,lock}, fabric-versions.json,
-               # reference/
-scripts/       # bootstrap, deploy, manifest, gold_helpers, ml_registry, schedule_forecast, versions,
-               # replay (ledger + slot planner), fabric_cli, fabric_config, month_utils, capacity_utils,
-               # status, destroy, destroy_all, dashboard, evaluate_intervals, check_conventions
+conf/          # dataplatform.toml, analytics.toml, window.json, manifest.csv, ingest.json,
+               # silver.json, gold.json, forecast.json, forecast-requirements.{in,lock},
+               # fabric-versions.json, reference/
+scripts/       # bootstrap, deploy, manifest, window_config, gold_helpers, ml_registry,
+               # schedule_forecast, versions, replay (ledger + slot planner), fabric_cli,
+               # fabric_config, month_utils, capacity_utils, status, destroy, destroy_all,
+               # dashboard, evaluate_intervals, check_conventions
                # planned: ingest
 app/           # external Streamlit dashboard over the SQL endpoint
 Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lock
@@ -138,8 +139,9 @@ render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
-               # dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast,
-               # interval-calibration, monitoring, render-deployment, shared-tooling
+               # dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown,
+               # gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment,
+               # shared-tooling
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
 justfile       # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib import error, request
 
+import window_config
 from atomic_io import atomic_write_text
 from month_utils import month_range
 
@@ -39,8 +40,6 @@ DEFAULT_OUTPUT: Path = ROOT / "conf" / "manifest.csv"
 
 BASE_URL: str = "https://d37ci6vzurychx.cloudfront.net/trip-data"
 DEFAULT_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
-DEFAULT_START: str = "2019-02"
-DEFAULT_END: str = "2026-07"
 CSV_FIELDS: tuple[str, ...] = (
     "service",
     "year_month",
@@ -226,8 +225,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Generate the NYC TLC ingestion manifest (one HEAD per file)."
     )
-    parser.add_argument("--start", default=DEFAULT_START, help="First month, YYYY-MM")
-    parser.add_argument("--end", default=DEFAULT_END, help="Last month, YYYY-MM")
+    parser.add_argument(
+        "--start", default=None, help="First month, YYYY-MM (default: conf/window.json)"
+    )
+    parser.add_argument(
+        "--end", default=None, help="Last month, YYYY-MM (default: conf/window.json)"
+    )
     parser.add_argument(
         "--services",
         default=",".join(DEFAULT_SERVICES),
@@ -242,6 +245,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Write error rows to the manifest instead of refusing to replace it",
     )
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Write missing rows to the manifest instead of refusing to replace it",
+    )
     return parser.parse_args(argv)
 
 
@@ -255,7 +263,10 @@ def main(argv: list[str] | None = None) -> int:
         Result of ``main``.
     """
     args: argparse.Namespace = parse_args(argv)
-    months: list[str] = month_range(str(args.start), str(args.end))
+    window: window_config.IngestionWindow = window_config.load_window()
+    start: str = str(args.start) if args.start else window.start_month
+    end: str = str(args.end) if args.end else window.end_month
+    months: list[str] = month_range(start, end)
     services: list[str] = [s.strip() for s in str(args.services).split(",") if s.strip()]
     if not services:
         raise SystemExit("no services selected")
@@ -273,20 +284,22 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         counts[row.status] = counts.get(row.status, 0) + 1
     errors: int = counts.get("error", 0)
-    if errors and not bool(args.allow_errors):
-        print(
-            f"Refusing to replace {output}: {errors} probe error row(s). "
-            "Fix connectivity or pass --allow-errors to write them."
-        )
-        print(
-            f"  present={counts.get('present', 0)} "
-            f"missing={counts.get('missing', 0)} error={errors}"
-        )
+    missing: int = counts.get("missing", 0)
+    blocked_errors: bool = errors > 0 and not bool(args.allow_errors)
+    blocked_missing: bool = missing > 0 and not bool(args.allow_missing)
+    if blocked_errors or blocked_missing:
+        reasons: list[str] = []
+        if blocked_errors:
+            reasons.append(f"{errors} probe error row(s); pass --allow-errors to write")
+        if blocked_missing:
+            reasons.append(f"{missing} missing row(s); pass --allow-missing to write")
+        print(f"Refusing to replace {output}: " + "; ".join(reasons) + ".")
+        print(f"  present={counts.get('present', 0)} missing={missing} error={errors}")
         return 1
     write_manifest(rows, output)
     print(f"Wrote {len(rows)} rows to {output}")
-    print(f"  present={counts.get('present', 0)} missing={counts.get('missing', 0)} error={errors}")
-    return 0 if errors == 0 else 1
+    print(f"  present={counts.get('present', 0)} missing={missing} error={errors}")
+    return 0 if errors == 0 and missing == 0 else 1
 
 
 if __name__ == "__main__":

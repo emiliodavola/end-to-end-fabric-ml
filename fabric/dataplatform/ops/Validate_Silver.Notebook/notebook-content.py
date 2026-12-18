@@ -28,6 +28,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/silver.json"
+WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_validation"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
 SAMPLE_MONTH: str = "2026-07"
@@ -68,6 +69,13 @@ os.makedirs(RESULT_DIR, exist_ok=True)
 
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, Any] = json.load(config_handle)
+
+if not os.path.exists(WINDOW_PATH):
+    raise FileNotFoundError(
+        f"missing {WINDOW_PATH}; upload conf/window.json to lh_silver/Files/_config"
+    )
+with open(WINDOW_PATH, encoding="utf-8") as window_handle:
+    window: dict[str, Any] = json.load(window_handle)
 
 TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
@@ -204,11 +212,11 @@ mismatch_count: int = mismatches.count()
 mismatch_rows: list[dict[str, Any]] = [
     row.asDict() for row in mismatches.limit(100).collect()
 ]
-expected_start: str = str(config.get("start_month", ""))
-expected_end: str = str(config.get("end_month", ""))
-expected_month_list: list[str] = (
-    expected_months(expected_start, expected_end) if expected_start and expected_end else []
-)
+expected_start: str = str(window.get("start_month", "")).strip()
+expected_end: str = str(window.get("end_month", "")).strip()
+if not expected_start or not expected_end:
+    raise ValueError("window.json requires start_month and end_month")
+expected_month_list: list[str] = expected_months(expected_start, expected_end)
 expected_pairs_df: DataFrame = spark.createDataFrame(
     [(service, month) for service in services for month in expected_month_list],
     "service string, year_month string",

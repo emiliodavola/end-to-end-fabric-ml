@@ -196,7 +196,9 @@ mirror is only a CI fixture.
 ### D2 — History window `[decided]`
 
 The **ingestion** window runs from 2019-02 (the first month with the complete four-channel
-hierarchy) to 2026-07, plus the August replay. The dataset's 2011-01 → 2019-01 total-only history
+hierarchy) to 2026-07, plus the August replay. The canonical values live once in
+`conf/window.json`; manifest, ingest, silver, and gold consume that window (the same file is
+uploaded to each lakehouse `_config`). The dataset's 2011-01 → 2019-01 total-only history
 is available but **descoped** (D39). See D28 for the staged ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`
@@ -1067,17 +1069,19 @@ fabric/                 # item definitions in Git format, one profile per worksp
 conf/dataplatform.toml  # capacity, workspace, folders, medallion lakehouses
 conf/analytics.toml     # capacity, workspace, folders, source_workspace, analytics lakehouse, [ml]
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
-conf/ingest.json        # bronze ingester config (services, month range, keep_landing, reset_tables)
-conf/silver.json        # silver builder config (services, month range, target table, reset flag)
-conf/gold.json          # gold builder config (services, month range, horizon, D_max, reset flag)
+conf/window.json        # canonical ingestion window (start_month, end_month)
+conf/ingest.json        # bronze ingester config (services, keep_landing, reset_tables)
+conf/silver.json        # silver builder config (services, target table, reset flag)
+conf/gold.json          # gold builder config (services, horizon, D_max, reset flag)
 conf/forecast.json      # forecast config (splits A/B/C, cv, selection, raw_steps, product_horizon)
 conf/forecast-requirements.{in,lock}  # Nixtla stack pins and the Python 3.13 lock
 conf/fabric-versions.json             # generated Fabric platform version snapshot
 conf/reference/         # committed reference data: tlc_codes.csv, taxi_zone_lookup.csv
 scripts/bootstrap.py    # workspace + lakehouses + schemas + ml/registry (idempotent)
 scripts/deploy.py       # fabric-cicd create-or-update + Environment wheel staging
+scripts/manifest.py     # regenerate conf/manifest.csv from conf/window.json (one HEAD per file)
+scripts/window_config.py # load/validate the canonical ingestion window
 scripts/gold_helpers.py # pure gold config, month-grid and US-DST helpers
-scripts/manifest.py     # regenerate conf/manifest.csv (one HEAD per file)
 scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
 scripts/schedule_forecast.py  # hourly Serve_Forecast schedule
 scripts/versions.py     # Fabric platform version snapshot
@@ -1094,7 +1098,7 @@ scripts/capacity_utils.py  # deterministic Fabric capacity selection
 justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
+odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```

@@ -29,6 +29,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/silver.json"
+WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_silver_log"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
 D_MAX_SECONDS: int = 2 * 60 * 60
@@ -67,6 +68,13 @@ def validate_table_name(value: str) -> str:
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, Any] = json.load(config_handle)
 
+if not os.path.exists(WINDOW_PATH):
+    raise FileNotFoundError(
+        f"missing {WINDOW_PATH}; upload conf/window.json to lh_silver/Files/_config"
+    )
+with open(WINDOW_PATH, encoding="utf-8") as window_handle:
+    window: dict[str, Any] = json.load(window_handle)
+
 services: list[str] = [
     str(s).strip().lower() for s in (config.get("services") or []) if str(s).strip()
 ]
@@ -87,8 +95,10 @@ for service in services:
 if missing_tables:
     raise RuntimeError("missing or unreadable bronze tables: " + ", ".join(missing_tables))
 
-start_month: str = str(config.get("start_month", "2019-02"))
-end_month: str = str(config.get("end_month", "2026-07"))
+start_month: str = str(window.get("start_month", "")).strip()
+end_month: str = str(window.get("end_month", "")).strip()
+if not start_month or not end_month:
+    raise ValueError("window.json requires start_month and end_month")
 target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
 reset_table: bool = bool(config.get("reset_table", False))
 
