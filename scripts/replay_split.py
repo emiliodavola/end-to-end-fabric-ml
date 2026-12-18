@@ -14,7 +14,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from month_utils import month_bounds, previous_month
 from replay_gold import DEFAULT_D_MAX_HOURS, DEFAULT_TIMEZONE, hours_to_write
+
+__all__: list[str] = ["month_bounds", "previous_month"]
 
 DEFAULT_SLICE_MINUTES: int = 15
 REPLAY_ROOT: str = "Files/_replay"
@@ -25,69 +28,6 @@ PICKUP_COLUMNS: dict[str, str] = {
     "fhv": "pickup_datetime",
     "fhvhv": "pickup_datetime",
 }
-
-
-def previous_month(month: str) -> str:
-    """Return the calendar month before ``month``.
-
-    Args:
-        month: ``YYYY-MM`` month.
-
-    Returns:
-        The previous ``YYYY-MM`` month, rolling the year when needed.
-
-    Raises:
-        ValueError: If the month is not ``YYYY-MM``.
-    """
-    parts: list[str] = str(month).split("-")
-    if (
-        len(parts) != 2
-        or len(parts[0]) != 4
-        or len(parts[1]) != 2
-        or not parts[0].isdigit()
-        or not parts[1].isdigit()
-    ):
-        raise ValueError(f"month must be YYYY-MM: {month!r}")
-    year: int = int(parts[0])
-    number: int = int(parts[1])
-    if not 1 <= number <= 12:
-        raise ValueError(f"month out of range: {month!r}")
-    if number == 1:
-        return f"{year - 1:04d}-12"
-    return f"{year:04d}-{number - 1:02d}"
-
-
-def month_bounds(month: str) -> tuple[datetime, datetime]:
-    """Return the half-open local timestamp range of one month.
-
-    Args:
-        month: ``YYYY-MM`` month.
-
-    Returns:
-        ``(first_day_00:00, next_month_first_day_00:00)`` with the end exclusive.
-
-    Raises:
-        ValueError: If the month is not ``YYYY-MM``.
-    """
-    parts: list[str] = str(month).split("-")
-    if (
-        len(parts) != 2
-        or len(parts[0]) != 4
-        or len(parts[1]) != 2
-        or not parts[0].isdigit()
-        or not parts[1].isdigit()
-    ):
-        raise ValueError(f"month must be YYYY-MM: {month!r}")
-    year: int = int(parts[0])
-    number: int = int(parts[1])
-    if not 1 <= number <= 12:
-        raise ValueError(f"month out of range: {month!r}")
-    start: datetime = datetime(year, number, 1)
-    if number == 12:
-        end: datetime = datetime(year + 1, 1, 1)
-    else:
-        end = datetime(year, number + 1, 1)
-    return start, end
 
 
 def slot_label(value: datetime, *, slice_minutes: int = DEFAULT_SLICE_MINUTES) -> str:

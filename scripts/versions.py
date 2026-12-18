@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import os
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -28,6 +28,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import capacity_utils
+import fabric_cli
+import fabric_config
 from atomic_io import atomic_write_text
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -35,15 +38,6 @@ CONFIG_DIR: Path = ROOT / "conf"
 DOCS_DIR: Path = ROOT / "docs"
 JSON_PATH: Path = CONFIG_DIR / "fabric-versions.json"
 MARKDOWN_PATH: Path = DOCS_DIR / "fabric-versions.md"
-SPARK_COMPUTE_YML: Path = (
-    ROOT
-    / "fabric"
-    / "analytics"
-    / "ml"
-    / "Forecast_Environment.Environment"
-    / "Setting"
-    / "Sparkcompute.yml"
-)
 RUNTIME_SOURCE: str = "https://learn.microsoft.com/en-us/fabric/data-engineering/runtime"
 RUNTIME_COMPONENTS: dict[str, dict[str, str]] = {
     "2.0": {
@@ -65,52 +59,6 @@ RUNTIME_COMPONENTS: dict[str, dict[str, str]] = {
 }
 
 
-def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
-
-    Args:
-        *args: Arguments passed to ``fab``.
-
-    Returns:
-        The parsed JSON envelope.
-
-    Raises:
-        SystemExit: If the command fails or does not return a JSON object.
-    """
-    cmd: list[str] = ["fab", *args, "--json"]
-    proc: subprocess.CompletedProcess[str] = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8"
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stdout + proc.stderr)
-        raise SystemExit(f"fab failed: {' '.join(cmd)}")
-    try:
-        envelope: Any = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"fab returned non-JSON output: {proc.stdout!r}") from exc
-    if not isinstance(envelope, dict):
-        raise SystemExit(f"fab returned a non-object JSON payload: {proc.stdout!r}")
-    return envelope
-
-
-def _result(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Return the envelope's ``result`` object or fail on a malformed shape.
-
-    Args:
-        envelope: Parsed ``fab --json`` envelope.
-
-    Returns:
-        The ``result`` mapping.
-
-    Raises:
-        SystemExit: If ``result`` is missing or not an object.
-    """
-    result: Any = envelope.get("result")
-    if not isinstance(result, dict):
-        raise SystemExit(f"fab returned a malformed envelope: missing result object: {envelope!r}")
-    return result
-
-
 def api_values(*args: str) -> list[dict[str, Any]]:
     """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
 
@@ -121,24 +69,9 @@ def api_values(*args: str) -> list[dict[str, Any]]:
         The concatenated object entries.
 
     Raises:
-        SystemExit: If the envelope or any chunk is malformed.
+        fabric_cli.FabricError: If the envelope or any chunk is malformed.
     """
-    envelope: dict[str, Any] = fab("api", *args)
-    data: Any = _result(envelope).get("data", [])
-    if not isinstance(data, list):
-        raise SystemExit(f"fab api returned a malformed data payload: {data!r}")
-    values: list[dict[str, Any]] = []
-    for chunk in data:
-        if not isinstance(chunk, dict):
-            raise SystemExit(f"fab api returned a non-object chunk: {chunk!r}")
-        text: Any = chunk.get("text")
-        if not isinstance(text, dict) or not isinstance(text.get("value"), list):
-            raise SystemExit(f"fab api returned a malformed text chunk: {chunk!r}")
-        for entry in text["value"]:
-            if not isinstance(entry, dict):
-                raise SystemExit(f"fab api returned a non-object value entry: {entry!r}")
-            values.append(entry)
-    return values
+    return fabric_cli.api_values(*args)
 
 
 def api_object(*args: str) -> dict[str, Any]:
@@ -151,18 +84,12 @@ def api_object(*args: str) -> dict[str, Any]:
         *args: Arguments forwarded to the helper.
 
     Returns:
-        Result of ``api_object``.
+        The object payload, or an empty mapping when none is present.
+
+    Raises:
+        fabric_cli.FabricError: If the envelope or any chunk is malformed.
     """
-    envelope: dict[str, Any] = fab("api", *args)
-    for chunk in envelope.get("result", {}).get("data", []):
-        text: Any = chunk.get("text")
-        if isinstance(text, dict):
-            value: Any = text.get("value")
-            if isinstance(value, list) and value:
-                return dict(value[0])
-            if not isinstance(value, list):
-                return dict(text)
-    return {}
+    return fabric_cli.api_object(*args)
 
 
 def load_toml(path: Path) -> dict[str, Any]:
@@ -196,26 +123,54 @@ def parse_runtime_version(path: Path) -> str:
     raise SystemExit(f"no runtime_version in {path}")
 
 
-def resolve_capacity(capacities: list[dict[str, Any]]) -> dict[str, str]:
-    """Return the trial or first paid Fabric capacity.
+def configured_capacity(profiles: Mapping[str, Mapping[str, Any]]) -> str:
+    """Return the single explicit capacity pinned by the profile configs.
+
+    Args:
+        profiles: Loaded profile configurations.
+
+    Returns:
+        The configured capacity display name, or an empty string when unpinned.
+
+    Raises:
+        SystemExit: If profiles pin different capacities.
+    """
+    values: list[str] = sorted(
+        {
+            str(config.get("capacity", "")).strip()
+            for config in profiles.values()
+            if str(config.get("capacity", "")).strip()
+            and str(config.get("capacity", "")).strip().lower() != "auto"
+        }
+    )
+    if len(values) > 1:
+        raise SystemExit("profiles pin different capacities: " + ", ".join(values))
+    return values[0] if values else ""
+
+
+def resolve_capacity(
+    capacities: list[dict[str, Any]],
+    configured: str = "",
+    override: str | None = None,
+) -> dict[str, str]:
+    """Return the selected Fabric capacity details.
+
+    The selection uses the same deterministic ambiguity check as bootstrap.
 
     Args:
         capacities: Raw capacity payloads.
+        configured: Optional configured capacity display name.
+        override: Optional environment override.
 
     Returns:
         Display name, SKU, region and state.
 
     Raises:
-        SystemExit: If no Fabric capacity exists.
+        SystemExit: If no capacity exists or the selection is ambiguous.
     """
-    fabric: list[dict[str, Any]] = [
-        capacity for capacity in capacities if str(capacity.get("sku", "")).startswith(("FTL", "F"))
-    ]
-    if not fabric:
-        raise SystemExit("no Fabric capacity found")
+    selected_name: str = capacity_utils.select_capacity(capacities, configured, override)
     selected: dict[str, Any] = next(
-        (capacity for capacity in fabric if str(capacity.get("sku", "")).startswith("FTL")),
-        fabric[0],
+        capacity for capacity in capacities if str(capacity.get("displayName", "")) == selected_name
     )
     return {
         "display_name": str(selected.get("displayName", "")),
@@ -265,6 +220,47 @@ def workspace_runtimes(
     return result
 
 
+def environment_runtime_location(
+    profiles: Mapping[str, Mapping[str, Any]],
+    fabric_root: Path | None = None,
+) -> tuple[Path, str]:
+    """Locate the configured Environment runtime file from profile configs.
+
+    Args:
+        profiles: Loaded profile configurations.
+        fabric_root: Optional Fabric item-definition root.
+
+    Returns:
+        ``(sparkcompute_path, environment_name)``.
+
+    Raises:
+        SystemExit: If zero or multiple matching Environment items are found.
+    """
+    root: Path = fabric_config.FABRIC_ROOT if fabric_root is None else fabric_root
+    matches: list[tuple[Path, str]] = []
+    for profile, config in profiles.items():
+        parameterization: Any = config.get("parameterization", {})
+        if not isinstance(parameterization, Mapping):
+            continue
+        environment_name: str = str(parameterization.get("environment_name", "")).strip()
+        if not environment_name:
+            continue
+        profile_dir: Path = fabric_config.profile_root(profile, root)
+        if not profile_dir.is_dir():
+            continue
+        for environment_dir in sorted(profile_dir.rglob(f"{environment_name}.Environment")):
+            sparkcompute: Path = environment_dir / "Setting" / "Sparkcompute.yml"
+            if environment_dir.is_dir() and sparkcompute.is_file():
+                matches.append((sparkcompute, environment_name))
+    if len(matches) != 1:
+        found: str = ", ".join(str(path) for path, _ in matches) or "none"
+        raise SystemExit(
+            "expected exactly one configured Environment Sparkcompute.yml, "
+            f"found {len(matches)}: {found}"
+        )
+    return matches[0]
+
+
 def build_manifest() -> dict[str, Any]:
     """Collect the Fabric platform versions into one manifest.
 
@@ -272,15 +268,19 @@ def build_manifest() -> dict[str, Any]:
         Result of ``build_manifest``.
     """
     profiles: dict[str, dict[str, Any]] = {}
-    for profile in ("dataplatform", "analytics"):
-        path: Path = CONFIG_DIR / f"{profile}.toml"
-        if path.is_file():
-            profiles[profile] = load_toml(path)
-    capacities: list[dict[str, Any]] = api_values("-X", "get", "capacities")
-    capacity: dict[str, str] = resolve_capacity(capacities)
+    for profile in fabric_config.profile_names(CONFIG_DIR):
+        profiles[profile] = fabric_config.load_config(profile, CONFIG_DIR)
+    capacities: list[dict[str, Any]] = fabric_cli.api_values("-X", "get", "capacities")
+    capacity: dict[str, str] = resolve_capacity(
+        capacities,
+        configured=configured_capacity(profiles),
+        override=os.environ.get("FABRIC_CAPACITY"),
+    )
     runtimes: dict[str, dict[str, str]] = workspace_runtimes(profiles)
-    environment_runtime: str = parse_runtime_version(SPARK_COMPUTE_YML)
-    environment_name: str = SPARK_COMPUTE_YML.parent.parent.name.removesuffix(".Environment")
+    environment_path: Path
+    environment_name: str
+    environment_path, environment_name = environment_runtime_location(profiles)
+    environment_runtime: str = parse_runtime_version(environment_path)
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "fabric": {
@@ -361,8 +361,8 @@ def render_markdown(manifest: Mapping[str, Any]) -> str:
             "",
             "## Repository pins (not duplicated here)",
             "",
-            "The forecast library pins are declared in",
-            "`fabric/analytics/ml/Forecast_Environment.Environment/Libraries/PublicLibraries/environment.yml`;",
+            "The forecast library pins are declared in the Forecast Environment item's",
+            "`Libraries/PublicLibraries/environment.yml`;",
             "the local toolchain and wheel version are declared in `pyproject.toml`/`uv.lock`.",
             "",
             "## Sources",
@@ -413,7 +413,11 @@ def main(argv: list[str] | None = None) -> int:
         Result of ``main``.
     """
     args: argparse.Namespace = parse_args(argv)
-    manifest: dict[str, Any] = build_manifest()
+    try:
+        manifest: dict[str, Any] = build_manifest()
+    except fabric_cli.FabricError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     if args.dry_run:
         print(json.dumps(manifest, indent=2, default=str))
         return 0

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import fabric_cli
+import fabric_config
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -183,7 +184,7 @@ def build_plan(
     return DestroyPlan(
         profile=validated,
         workspace=target,
-        parameter_file=_confined_path(ROOT / "fabric", validated, "parameter.yml"),
+        parameter_file=fabric_config.parameter_file(validated, ROOT / "fabric"),
         clean_params=clean_params,
     )
 
@@ -278,8 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"command: fab {' '.join(command)}")
     if plan.clean_params:
         print(f"parameter file: {plan.parameter_file} (remove)")
-    if plan.profile == "dataplatform":
-        print("warning: destroy the analytics consumer first; it reads lh_gold.")
+    dependents: list[str] = fabric_config.dependent_profiles(plan.workspace)
+    if dependents:
+        names: str = ", ".join(dependents)
+        print(f"warning: destroy the dependent consumer profile(s) first: {names} (reads lh_gold).")
     if not args.yes:
         print("refusing to destroy without --yes")
         return EXIT_PLAN

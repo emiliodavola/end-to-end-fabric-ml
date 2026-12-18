@@ -43,6 +43,17 @@ lh_analytics = [
 # MLflow creates MLExperiment/MLModel items at the workspace root. Bootstrap
 # keeps them in this nested folder instead: it creates the items there, or
 # moves an existing root item automatically (idempotent).
+[scheduling]
+default_item = "serve"
+
+[scheduling.items]
+serve = "ml.Folder/Serve_Forecast.Notebook"
+monitor = "ml.Folder/Monitor_Forecast.Notebook"
+
+[status]
+serving_item = "ml.Folder/Serve_Forecast.Notebook"
+summary_path = "ml.Folder/lh_analytics.Lakehouse/Files/_serve_log/summary.json"
+
 [ml]
 folder = "ml/registry"
 experiment = "demand"

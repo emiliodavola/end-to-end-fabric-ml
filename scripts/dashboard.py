@@ -16,6 +16,8 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from fabric_forecast.intervals import interval_metrics
+
 DEFAULT_SCHEMA: str = "dbo"
 NEW_YORK_TIMEZONE: str = "America/New_York"
 TABLE: str = "gold_predictions"
@@ -89,10 +91,6 @@ ACCURACY_COLUMNS: tuple[str, ...] = (
     "lo_90",
     "hi_90",
 )
-PINBALL_QUANTILES: dict[int, tuple[float, float, float]] = {
-    85: (0.075, 0.5, 0.925),
-    90: (0.05, 0.5, 0.95),
-}
 _KPI_WINDOWS: dict[str, int | None] = {"hour": 24, "day": 7, "week": None}
 
 _SCHEMA_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -637,31 +635,10 @@ def load_watermark(engine: Engine, *, schema: str = DEFAULT_SCHEMA) -> pd.DataFr
     return frame.loc[:, list(WATERMARK_COLUMNS)].reset_index(drop=True)
 
 
-def _pinball_loss(actual: pd.Series, predicted: pd.Series, quantile: float) -> float:
-    """Return the mean pinball loss at one quantile.
-
-    Args:
-        actual: Realized values.
-        predicted: Quantile predictions.
-        quantile: Target quantile in ``(0, 1)``.
-
-    Returns:
-        The mean pinball loss.
-
-    Raises:
-        ValueError: If the quantile is outside ``(0, 1)``.
-    """
-    if not 0 < quantile < 1:
-        raise ValueError("quantile must be between 0 and 1")
-    error: pd.Series = actual.astype(float) - predicted.astype(float)
-    loss: pd.Series = (quantile * error).where(error >= 0, (quantile - 1) * error)
-    return float(loss.mean())
-
-
 def accuracy_metrics(frame: pd.DataFrame) -> dict[str, float]:
     """Compute accuracy and interval quality metrics for observed rows.
 
-    The coverage, width and pinball definitions match
+    The interval coverage, width and pinball definitions come from
     ``fabric_forecast.intervals.interval_metrics``; MAE and WAPE are added for
     the dashboard accuracy panel.
 
@@ -675,34 +652,15 @@ def accuracy_metrics(frame: pd.DataFrame) -> dict[str, float]:
     Raises:
         ValueError: If a required column is missing or no complete row remains.
     """
-    missing: set[str] = set(ACCURACY_COLUMNS) - set(frame.columns)
-    if missing:
-        raise ValueError(f"missing columns: {sorted(missing)}")
+    metrics: dict[str, float] = interval_metrics(frame)
     clean: pd.DataFrame = frame.dropna(subset=list(ACCURACY_COLUMNS))
-    if clean.empty:
-        raise ValueError("the frame has no complete rows")
     actual: pd.Series = clean["y"].astype(float)
     point: pd.Series = clean["y_hat"].astype(float)
     absolute_error: pd.Series = (actual - point).abs()
     denominator: float = float(actual.sum())
     wape: float = float(absolute_error.sum() / denominator) if denominator else float("nan")
-    metrics: dict[str, float] = {
-        "n": float(len(clean)),
-        "mae": float(absolute_error.mean()),
-        "wape": wape,
-    }
-    for level, (q_low, q_med, q_high) in PINBALL_QUANTILES.items():
-        low: pd.Series = clean[f"lo_{level}"].astype(float)
-        high: pd.Series = clean[f"hi_{level}"].astype(float)
-        inside: pd.Series = (actual >= low) & (actual <= high)
-        pinball: float = (
-            _pinball_loss(actual, low, q_low)
-            + _pinball_loss(actual, point, q_med)
-            + _pinball_loss(actual, high, q_high)
-        ) / 3.0
-        metrics[f"coverage_{level}"] = float(inside.mean())
-        metrics[f"width_{level}"] = float((high - low).mean())
-        metrics[f"pinball_{level}"] = pinball
+    metrics["mae"] = float(absolute_error.mean())
+    metrics["wape"] = wape
     return metrics
 
 

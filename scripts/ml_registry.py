@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+import fabric_cli
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -30,57 +31,39 @@ ITEM_TYPES: dict[str, str] = {"MLExperiment": "mlExperiments", "MLModel": "mlMod
 
 
 def fab(*args: str) -> dict[str, Any]:
-    """Run a ``fab`` command with ``--json`` and return the parsed envelope.
+    """Delegate a ``fab ... --json`` call to the shared CLI wrapper.
 
     Args:
         *args: Arguments forwarded to the helper.
 
     Returns:
-        Result of ``fab``.
+        The parsed JSON envelope.
     """
-    cmd: list[str] = ["fab", *args, "--json"]
-    proc: subprocess.CompletedProcess[str] = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8"
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stdout + proc.stderr)
-        raise SystemExit(f"fab failed: {' '.join(cmd)}")
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"fab returned non-JSON output: {proc.stdout!r}") from exc
+    return fabric_cli.run_fab(list(args))
 
 
 def api_values(*args: str) -> list[dict[str, Any]]:
-    """Return the concatenated ``text.value`` payloads of a ``fab api`` call.
+    """Delegate a ``fab api`` read to the shared CLI wrapper.
 
     Args:
         *args: Arguments forwarded to the helper.
 
     Returns:
-        Result of ``api_values``.
+        The concatenated object entries.
     """
-    envelope: dict[str, Any] = fab("api", *args)
-    values: list[dict[str, Any]] = []
-    for chunk in envelope.get("result", {}).get("data", []):
-        text: Any = chunk.get("text")
-        if isinstance(text, dict) and isinstance(text.get("value"), list):
-            values.extend(text["value"])
-    return values
+    return fabric_cli.api_values(*args)
 
 
 def exists(path: str) -> bool:
-    """Return whether a workspace path exists.
+    """Delegate a workspace existence probe to the shared CLI wrapper.
 
     Args:
         path: Target path.
 
     Returns:
-        Result of ``exists``.
+        Whether the workspace path exists.
     """
-    envelope: dict[str, Any] = fab("exists", path)
-    message: str = str(envelope.get("result", {}).get("message", "")).strip().lower()
-    return message == "true"
+    return fabric_cli.exists(path)
 
 
 def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
@@ -290,16 +273,20 @@ def main(argv: list[str] | None = None) -> int:
         Result of ``main``.
     """
     args: argparse.Namespace = parse_args(argv)
-    config: dict[str, Any] = load_config(str(args.profile))
-    settings: Any = config.get("ml")
-    if not isinstance(settings, dict):
-        raise SystemExit("the profile TOML has no [ml] block")
-    workspace: str = str(config.get("workspace", "")).strip()
-    if not workspace:
-        raise SystemExit("the profile TOML has no `workspace`")
-    workspace_id: str = workspace_id_by_name(workspace)
-    print(f"ML registry for {workspace}:")
-    ensure_registry(f"{workspace}.Workspace", workspace_id, settings)
+    try:
+        config: dict[str, Any] = load_config(str(args.profile))
+        settings: Any = config.get("ml")
+        if not isinstance(settings, dict):
+            raise SystemExit("the profile TOML has no [ml] block")
+        workspace: str = str(config.get("workspace", "")).strip()
+        if not workspace:
+            raise SystemExit("the profile TOML has no `workspace`")
+        workspace_id: str = workspace_id_by_name(workspace)
+        print(f"ML registry for {workspace}:")
+        ensure_registry(f"{workspace}.Workspace", workspace_id, settings)
+    except fabric_cli.FabricError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     print("ML registry complete (idempotent).")
     return 0
 

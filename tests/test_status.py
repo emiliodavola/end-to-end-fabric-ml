@@ -203,6 +203,44 @@ def test_main_returns_nonzero_on_query_failure(
     assert "auth failed" in captured.err
 
 
+def test_collect_uses_profile_configuration_for_serving_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serving schedule and summary paths come from ``conf/<profile>.toml``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        'workspace = "ws_custom"\n[status]\n'
+        'serving_item = "custom.Folder/Custom_Serve.Notebook"\n'
+        'summary_path = "custom.Folder/lh.Lakehouse/Files/_serve_log/custom.json"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(status, "CONFIG_DIR", tmp_path)
+    seen: list[list[str]] = []
+    summary: dict[str, object] = {"status": "issued", "origin": "2026-08-01T03:00:00"}
+    report: Any = status.collect(
+        "analytics", runner=_runner(seen, items=("custom.Folder",), summary=summary)
+    )
+    assert report["schedule"] == [{"id": "run-1"}]
+    assert report["serving"] == summary
+    assert [
+        "fab",
+        "job",
+        "run-list",
+        "ws_custom.Workspace/custom.Folder/Custom_Serve.Notebook",
+        "--schedule",
+        "--json",
+    ] in seen
+    assert any(
+        cmd[1] == "cp"
+        and cmd[2] == "ws_custom.Workspace/custom.Folder/lh.Lakehouse/Files/_serve_log/custom.json"
+        for cmd in seen
+    )
+
+
 def test_render_includes_the_serving_lag() -> None:
     """The human report exposes the watermark fields."""
     report: dict[str, object] = {

@@ -22,11 +22,12 @@ from typing import Any
 
 import destroy
 import fabric_cli
+import fabric_config
 
 ROOT: Any = destroy.ROOT
 RENDER_API_BASE: str = "https://api.render.com/v1"
 DEFAULT_RENDER_SERVICE_NAME: str = "fabric-forecast-dashboard"
-FABRIC_PROFILES: tuple[str, ...] = ("analytics", "dataplatform")
+FABRIC_PROFILES: tuple[str, ...] = tuple(fabric_config.destruction_order())
 TARGETS: tuple[str, ...] = ("all", "render", "fabric")
 EXIT_PLAN: int = destroy.EXIT_PLAN
 PAGE_LIMIT: int = 100

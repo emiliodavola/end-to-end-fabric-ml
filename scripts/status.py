@@ -16,12 +16,11 @@ from pathlib import Path
 from typing import Any
 
 import fabric_cli
+import fabric_config
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "analytics"
-SERVING_ITEM: str = "ml.Folder/Serve_Forecast.Notebook"
-SUMMARY_PATH: str = "ml.Folder/lh_analytics.Lakehouse/Files/_serve_log/summary.json"
 
 
 def load_workspace(profile: str) -> str:
@@ -77,7 +76,10 @@ def job_runs(item_path: str, *, runner: fabric_cli.Runner | None = None) -> list
 
 
 def download_summary(
-    workspace: str, *, runner: fabric_cli.Runner | None = None
+    workspace: str,
+    summary_path: str | None = None,
+    *,
+    runner: fabric_cli.Runner | None = None,
 ) -> dict[str, Any] | None:
     """Download and parse the serving summary.
 
@@ -86,6 +88,8 @@ def download_summary(
 
     Args:
         workspace: Workspace display name that holds the analytics lakehouse.
+        summary_path: Workspace-relative summary path; defaults to the
+            configured status path for the default profile.
         runner: Subprocess runner.
 
     Returns:
@@ -94,7 +98,20 @@ def download_summary(
     Raises:
         fabric_cli.FabricError: If the existence probe, download or JSON parse fails.
     """
-    source: str = f"{workspace}.Workspace/{SUMMARY_PATH}"
+    resolved_path: str = summary_path or ""
+    if not resolved_path:
+        try:
+            settings: dict[str, str] | None = fabric_config.status_settings(
+                DEFAULT_PROFILE, CONFIG_DIR
+            )
+        except ValueError as exc:
+            raise fabric_cli.FabricError(str(exc)) from exc
+        if settings is None:
+            raise fabric_cli.FabricError(
+                f"profile {DEFAULT_PROFILE!r} has no [status] summary configuration"
+            )
+        resolved_path = settings["summary_path"]
+    source: str = f"{workspace}.Workspace/{resolved_path}"
     if not fabric_cli.exists(source, runner=runner):
         return None
     with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +148,10 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
     """
     workspace: str = load_workspace(profile)
     workspace_path: str = f"{workspace}.Workspace"
+    try:
+        status_config: dict[str, str] | None = fabric_config.status_settings(profile, CONFIG_DIR)
+    except ValueError as exc:
+        raise fabric_cli.FabricError(str(exc)) from exc
     report: dict[str, Any] = {
         "profile": profile,
         "workspace": workspace,
@@ -138,14 +159,19 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
         "items": [],
         "schedule": [],
         "serving": None,
+        "status_configured": status_config is not None,
     }
     if not fabric_cli.exists(workspace_path, runner=runner):
         return report
     report["exists"] = True
     report["items"] = sorted(fabric_cli.ls_names(workspace_path, runner=runner))
-    if profile == "analytics":
-        report["schedule"] = job_runs(f"{workspace_path}/{SERVING_ITEM}", runner=runner)
-        report["serving"] = download_summary(workspace, runner=runner)
+    if status_config is not None:
+        report["schedule"] = job_runs(
+            f"{workspace_path}/{status_config['serving_item']}", runner=runner
+        )
+        report["serving"] = download_summary(
+            workspace, status_config["summary_path"], runner=runner
+        )
     return report
 
 
@@ -169,7 +195,7 @@ def render(report: dict[str, Any]) -> str:
     lines.append(f"items: {len(items)}")
     lines.extend(f"  - {name}" for name in items)
     schedule: list[dict[str, Any]] = list(report["schedule"])
-    if report["profile"] == "analytics":
+    if bool(report.get("status_configured", True)):
         lines.append(f"schedule runs: {len(schedule)}")
         serving: Any = report["serving"]
         if isinstance(serving, dict):

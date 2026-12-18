@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import fabric_cli
+import fabric_config
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -44,15 +45,29 @@ DEFAULT_INTERVALS: dict[str, int] = {
     "replay": REPLAY_DEFAULT_INTERVAL,
 }
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
+SCHEDULE_PROFILES: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles()
 ITEM_PATHS: dict[str, str] = {
-    "serve": "ml.Folder/Serve_Forecast.Notebook",
-    "monitor": "ml.Folder/Monitor_Forecast.Notebook",
-    "replay": "ops.Folder/Replay_Month.Notebook",
+    item: str(path)
+    for settings in SCHEDULE_PROFILES.values()
+    for item, path in settings["items"].items()
 }
 PROFILE_ITEMS: dict[str, frozenset[str]] = {
-    "analytics": frozenset({"serve", "monitor"}),
-    "dataplatform": frozenset({"replay"}),
+    profile: frozenset(settings["items"]) for profile, settings in SCHEDULE_PROFILES.items()
 }
+
+
+def default_item_path(profile: str = DEFAULT_PROFILE) -> str:
+    """Return the configured default notebook path for a profile.
+
+    Args:
+        profile: Workspace profile name.
+
+    Returns:
+        The relative Fabric item path of the profile's default scheduled item.
+    """
+    settings: dict[str, Any] = fabric_config.scheduling_settings(profile, CONFIG_DIR)
+    items: dict[str, str] = settings["items"]
+    return str(items[str(settings["default_item"])])
 
 
 def default_start(now: datetime | None = None) -> str:
@@ -92,16 +107,19 @@ def validate_args(
         ValueError: If the profile/item combination is unsupported, the
             interval is not positive, the dates are malformed or reversed.
     """
-    if profile not in PROFILE_ITEMS:
-        raise ValueError(
-            f"unsupported profile {profile!r}; expected one of {sorted(PROFILE_ITEMS)}"
-        )
-    if item not in ITEM_PATHS:
-        raise ValueError(f"unsupported item {item!r}; expected one of {sorted(ITEM_PATHS)}")
-    if item not in PROFILE_ITEMS[profile]:
+    profiles: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles(CONFIG_DIR)
+    if profile not in profiles:
+        raise ValueError(f"unsupported profile {profile!r}; expected one of {sorted(profiles)}")
+    profile_items: list[str] = sorted(profiles[profile]["items"])
+    all_items: list[str] = sorted(
+        {item for settings in profiles.values() for item in settings["items"]}
+    )
+    if item not in all_items:
+        raise ValueError(f"unsupported item {item!r}; expected one of {all_items}")
+    if item not in profile_items:
         raise ValueError(
             f"item {item!r} is not supported for profile {profile!r}; "
-            f"expected one of {sorted(PROFILE_ITEMS[profile])}"
+            f"expected one of {profile_items}"
         )
     if interval <= 0:
         raise ValueError(f"--interval must be a positive number of minutes, got {interval}")
@@ -160,22 +178,24 @@ def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> d
 def _create_args(
     workspace: str,
     payload: dict[str, Any],
-    item_path: str = ITEM_PATHS["serve"],
+    item_path: str | None = None,
 ) -> list[str]:
     """Build the ``fab`` arguments (after ``fab``) creating a schedule.
 
     Args:
         workspace: Workspace display name.
         payload: Schedule payload.
-        item_path: Notebook item path to schedule.
+        item_path: Notebook item path to schedule; defaults to the profile's
+            configured default item.
 
     Returns:
         The CLI arguments, without ``fab`` or ``--json``.
     """
+    resolved_path: str = default_item_path() if item_path is None else item_path
     return [
         "job",
         "run-sch",
-        f"{workspace}.Workspace/{item_path}",
+        f"{workspace}.Workspace/{resolved_path}",
         "--input",
         json.dumps(payload),
     ]
@@ -184,7 +204,7 @@ def _create_args(
 def command(
     workspace: str,
     payload: dict[str, Any],
-    item_path: str = ITEM_PATHS["serve"],
+    item_path: str | None = None,
 ) -> list[str]:
     """Build the ``fab`` command that creates a forecast schedule.
 
@@ -203,7 +223,7 @@ def update_command(
     workspace: str,
     schedule_id: str,
     payload: dict[str, Any],
-    item_path: str = ITEM_PATHS["serve"],
+    item_path: str | None = None,
 ) -> list[str]:
     """Build the ``fab`` command that updates an existing schedule.
 
@@ -216,11 +236,12 @@ def update_command(
     Returns:
         The command list.
     """
+    resolved_path: str = default_item_path() if item_path is None else item_path
     return [
         "fab",
         "job",
         "run-update",
-        f"{workspace}.Workspace/{item_path}",
+        f"{workspace}.Workspace/{resolved_path}",
         "--id",
         schedule_id,
         "--input",
@@ -318,8 +339,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Create or update the hourly Serve_Forecast or Monitor_Forecast schedule."
     )
+    profiles: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles(CONFIG_DIR)
+    item_names: list[str] = sorted(
+        {item for settings in profiles.values() for item in settings["items"]}
+    )
+    default_settings: dict[str, Any] = profiles.get(DEFAULT_PROFILE, {})
+    default_item: str = str(
+        default_settings.get("default_item", item_names[0] if item_names else "serve")
+    )
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
-    parser.add_argument("--item", choices=sorted(ITEM_PATHS), default="serve")
+    parser.add_argument("--item", choices=item_names, default=default_item)
     parser.add_argument(
         "--start",
         default=None,
@@ -371,7 +400,11 @@ def main(
     if not workspace:
         raise SystemExit("the profile TOML has no `workspace`")
     payload: dict[str, Any] = schedule_payload(start, str(args.end), interval, str(args.timezone))
-    item_path: str = ITEM_PATHS[item]
+    try:
+        item_path: str = str(fabric_config.scheduling_settings(profile, CONFIG_DIR)["items"][item])
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     if args.dry_run:
         print(" ".join(command(workspace, payload, item_path)))
         return 0

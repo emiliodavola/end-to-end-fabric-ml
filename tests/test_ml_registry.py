@@ -46,3 +46,29 @@ def test_item_action_creates_moves_or_keeps() -> None:
     assert ml_registry.item_action({"folderId": "registry-id"}, "registry-id") == "exists"
     assert ml_registry.item_action({"folderId": "root"}, "registry-id") == "move"
     assert ml_registry.item_action({}, "registry-id") == "move"
+
+
+def test_main_returns_nonzero_on_fabric_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Fabric CLI failure is reported as a clean nonzero exit.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def fail(_name: str) -> str:
+        """Raise the simulated Fabric failure.
+
+        Args:
+            _name: Workspace display name.
+
+        Returns:
+            Never returns; raises ``FabricError``.
+        """
+        raise ml_registry.fabric_cli.FabricError("fab failed")
+
+    monkeypatch.setattr(ml_registry, "workspace_id_by_name", fail)
+    assert ml_registry.main(["--profile", "analytics"]) == 1
+    assert "fab failed" in capsys.readouterr().err

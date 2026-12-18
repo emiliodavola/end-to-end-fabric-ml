@@ -430,6 +430,7 @@ def test_main_stages_the_wheel_for_the_environment_type(
 
     fabric_dir: Path = tmp_path / "fabric" / "analytics"
     fabric_dir.mkdir(parents=True)
+    (fabric_dir / "ml" / "Forecast_Environment.Environment").mkdir(parents=True)
     (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
     wheel: Path = tmp_path / "end_to_end_fabric_ml-0.1.0-py3-none-any.whl"
     wheel.write_bytes(b"wheel")
@@ -461,3 +462,85 @@ def test_main_stages_the_wheel_for_the_environment_type(
     assert deploy.main(["--profile", "analytics", "--types", "Environment"]) == 0
     assert captured["item_type_in_scope"] == ["Environment"]
     assert was_staged == [wheel]
+
+
+def test_main_rejects_environment_type_without_environment_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--types Environment`` fails clearly when no Environment is staged.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    fabric_dir: Path = tmp_path / "fabric" / "analytics"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_analytics_dev"})
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+    monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
+    monkeypatch.setattr(deploy, "build_project_wheel", lambda: pytest.fail("wheel built"))
+    with pytest.raises(SystemExit, match=r"no \*\.Environment"):
+        deploy.main(["--profile", "analytics", "--types", "Environment"])
+
+
+def test_environment_publish_logs_elapsed_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Environment publishing logs start and completion with elapsed seconds.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    captured: dict[str, Any] = {}
+
+    class FakeWorkspace:
+        """Capture the keyword arguments passed to ``FabricWorkspace``."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            """Initialize the test double.
+
+            Args:
+                **kwargs: Value passed as ``kwargs``.
+            """
+            captured.update(kwargs)
+
+    fabric_dir: Path = tmp_path / "fabric" / "analytics"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "ml" / "Forecast_Environment.Environment").mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    wheel: Path = tmp_path / "end_to_end_fabric_ml-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    times: list[float] = [100.0, 112.5]
+
+    def monotonic() -> float:
+        """Return the next simulated timestamp.
+
+        Returns:
+            The next timestamp from the test list.
+        """
+        return times.pop(0)
+
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_analytics_dev"})
+    monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
+    monkeypatch.setattr(deploy, "publish_all_items", lambda _: None)
+    monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+    monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
+    monkeypatch.setattr(deploy, "build_project_wheel", lambda: wheel)
+    monkeypatch.setattr(deploy, "stage_environment_wheels", lambda _root, _wheel: [wheel])
+    monkeypatch.setattr(deploy.time, "monotonic", monotonic)
+
+    assert deploy.main(["--profile", "analytics", "--types", "Environment"]) == 0
+    output: str = capsys.readouterr().out
+    assert "Environment publish started" in output
+    assert "Environment publish completed in 12.5s" in output
+    assert captured["item_type_in_scope"] == ["Environment"]

@@ -18,6 +18,8 @@ from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from month_utils import month_range, parse_month
+
 VALID_SERVICES: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
 DEFAULT_HORIZON_HOURS: int = 168
 DEFAULT_D_MAX_HOURS: int = 2
@@ -180,63 +182,6 @@ def validate_reset_table(value: str) -> str:
     if not RESET_TABLE_PATTERN.fullmatch(text):
         raise ValueError(f"invalid reset table: {value!r}")
     return text
-
-
-def month_range(start: str, end: str) -> list[str]:
-    """Return every inclusive ``YYYY-MM`` month from ``start`` to ``end``.
-
-    Args:
-        start: First month, as ``YYYY-MM``.
-        end: Last month, as ``YYYY-MM``.
-
-    Returns:
-        The ordered month list.
-
-    Raises:
-        ValueError: If either month is malformed or ``start`` is after ``end``.
-    """
-    start_year: int
-    start_number: int
-    end_year: int
-    end_number: int
-    start_year, start_number = parse_month(start)
-    end_year, end_number = parse_month(end)
-    if (start_year, start_number) > (end_year, end_number):
-        raise ValueError(f"start month {start!r} is after end month {end!r}")
-    months: list[str] = []
-    year: int = start_year
-    month: int = start_number
-    while (year, month) <= (end_year, end_number):
-        months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            year, month = year + 1, 1
-    return months
-
-
-def parse_month(value: str) -> tuple[int, int]:
-    """Parse a ``YYYY-MM`` string into ``(year, month)``.
-
-    Args:
-        value: Month string to parse.
-
-    Returns:
-        The year and month numbers.
-
-    Raises:
-        ValueError: If the string is not a valid ``YYYY-MM`` month.
-    """
-    parts: list[str] = value.split("-")
-    if len(parts) != 2:
-        raise ValueError(f"month must be YYYY-MM: {value!r}")
-    try:
-        year: int = int(parts[0])
-        month: int = int(parts[1])
-    except ValueError as exc:
-        raise ValueError(f"month must be YYYY-MM: {value!r}") from exc
-    if not 1 <= month <= 12:
-        raise ValueError(f"month out of range in {value!r}")
-    return year, month
 
 
 def month_bounds(start_month: str, end_month: str) -> tuple[datetime, datetime]:

@@ -538,6 +538,32 @@ def test_parameter_file_is_profile_scoped() -> None:
     )
 
 
+def test_main_returns_nonzero_on_fabric_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Fabric CLI failure is reported as a clean nonzero exit.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def fail(_profile: str) -> int:
+        """Raise the simulated Fabric failure.
+
+        Args:
+            _profile: Workspace profile name.
+
+        Returns:
+            Never returns; raises ``FabricError``.
+        """
+        raise bootstrap.fabric_cli.FabricError("fab failed")
+
+    monkeypatch.setattr(bootstrap, "_bootstrap_profile", fail)
+    assert bootstrap.main(["--profile", "dataplatform"]) == 1
+    assert "fab failed" in capsys.readouterr().err
+
+
 def test_load_config_uses_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The profile name selects ``conf/<profile>.toml``.
 

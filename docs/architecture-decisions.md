@@ -1087,11 +1087,14 @@ scripts/status.py       # read-only workspace/items/runs/serving summary
 scripts/destroy.py      # guarded workspace teardown (exact name + --yes)
 scripts/dashboard.py    # dashboard data contract over the SQL endpoint
 scripts/evaluate_intervals.py  # coverage/pinball report over the predictions and actuals
-scripts/fabric_cli.py   # shared fab wrapper
+scripts/fabric_cli.py   # single fab wrapper (timeout, bounded read retries, JSON envelope)
+scripts/fabric_config.py  # profile paths and config-driven scheduling/status sections
+scripts/month_utils.py  # strict YYYY-MM parser/range/previous-month helpers
+scripts/capacity_utils.py  # deterministic Fabric capacity selection
 justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment)
+odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```

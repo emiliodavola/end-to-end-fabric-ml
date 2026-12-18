@@ -5,7 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 import versions
+
+ROOT: Path = Path(__file__).resolve().parents[1]
 
 
 def test_parse_runtime_version(tmp_path: Path) -> None:
@@ -27,8 +30,22 @@ def test_runtime_components_match_runtime_two() -> None:
     assert components["delta_lake"] == "4.2"
 
 
-def test_resolve_capacity_prefers_the_trial() -> None:
-    """The trial capacity wins over a paid capacity in the payload."""
+def test_resolve_capacity_selects_the_single_fabric_capacity() -> None:
+    """A single Fabric capacity resolves automatically."""
+    capacities: list[Any] = [
+        {"displayName": "PPU", "sku": "PP3", "region": "East US", "state": "Active"},
+        {
+            "displayName": "Trial",
+            "sku": "FTL64",
+            "region": "South Central US",
+            "state": "Active",
+        },
+    ]
+    assert versions.resolve_capacity(capacities)["sku"] == "FTL64"
+
+
+def test_resolve_capacity_rejects_ambiguity_and_accepts_a_pin() -> None:
+    """Ambiguous capacities fail unless an explicit pin is supplied."""
     capacities: list[Any] = [
         {"displayName": "Paid", "sku": "F64", "region": "East US", "state": "Active"},
         {
@@ -38,7 +55,54 @@ def test_resolve_capacity_prefers_the_trial() -> None:
             "state": "Active",
         },
     ]
-    assert versions.resolve_capacity(capacities)["sku"] == "FTL64"
+    with pytest.raises(SystemExit, match="Multiple Fabric capacities"):
+        versions.resolve_capacity(capacities)
+    assert versions.resolve_capacity(capacities, configured="Trial")["sku"] == "FTL64"
+    assert versions.resolve_capacity(capacities, override="Paid")["sku"] == "F64"
+
+
+def test_environment_runtime_location_is_derived_from_profile_config() -> None:
+    """The Environment path comes from the configured profile environment name."""
+    profiles: dict[str, Any] = {
+        profile: versions.load_toml(ROOT / "conf" / f"{profile}.toml")
+        for profile in versions.fabric_config.profile_names()
+    }
+    path: Path
+    name: str
+    path, name = versions.environment_runtime_location(profiles)
+    assert name == "Forecast_Environment"
+    assert path == (
+        ROOT
+        / "fabric"
+        / "analytics"
+        / "ml"
+        / "Forecast_Environment.Environment"
+        / "Setting"
+        / "Sparkcompute.yml"
+    )
+
+
+def test_main_returns_nonzero_on_fabric_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Fabric CLI failure is a clean nonzero exit.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def fail() -> dict[str, Any]:
+        """Raise the simulated Fabric failure.
+
+        Returns:
+            Never returns; raises ``FabricError``.
+        """
+        raise versions.fabric_cli.FabricError("fab failed")
+
+    monkeypatch.setattr(versions, "build_manifest", fail)
+    assert versions.main([]) == 1
+    assert "fab failed" in capsys.readouterr().err
 
 
 def test_render_markdown_has_the_fabric_sections() -> None:
