@@ -7,10 +7,12 @@ forecast grid shape but are flagged ``is_dst_missing``; the fall-back repeated
 01:00 (assigned to the first occurrence, the merged gold bucket) inserts the
 second real hour with ``is_dst_missing = True`` and ``is_dst_fold = True``.
 Training, refit, interval calibration, monitoring and serving updates exclude
-every flagged row through :func:`filter_for_metrics`; metrics also use it.
-:func:`missing_hour_counts` and :func:`assert_missing_hours` surface the
-missing-hour count and enforce the configured threshold instead of silently
-treating zeros as real demand. Calendar features come from New York local time.
+flagged rows from metrics through :func:`filter_for_metrics`; because
+``mlforecast`` needs a gap-free regular series, model inputs use
+:func:`impute_missing_hours` to replace flagged rows with deterministic time
+interpolation instead of training on synthetic zeros. :func:`missing_hour_counts`
+and :func:`assert_missing_hours` surface the missing-hour count and enforce the
+configured threshold. Calendar features come from New York local time.
 """
 
 from __future__ import annotations
@@ -141,6 +143,45 @@ def filter_for_metrics(frame: pd.DataFrame) -> pd.DataFrame:
         The rows that carry a real observation.
     """
     return frame.loc[~frame["is_dst_missing"]].copy()
+
+
+def impute_missing_hours(
+    frame: pd.DataFrame,
+    *,
+    id_col: str = "unique_id",
+    time_col: str = "ds",
+    target_col: str = "y",
+) -> pd.DataFrame:
+    """Fill flagged synthetic rows by deterministic time interpolation for model inputs.
+
+    ``mlforecast`` requires a gap-free regular series, so training, refit and
+    serving-update inputs impute flagged missing/fold hours from their observed
+    neighbours (linear interpolation, nearest valid value at the edges) instead
+    of training on synthetic zeros. Flags are preserved; metrics and diagnostics
+    still use :func:`filter_for_metrics`.
+
+    Args:
+        frame: Model series with ``is_dst_missing`` and the target column.
+        id_col: Series identifier column.
+        time_col: Timestamp column.
+        target_col: Target value column.
+
+    Returns:
+        A copy with flagged values interpolated.
+    """
+    if "is_dst_missing" not in frame.columns or not bool(frame["is_dst_missing"].any()):
+        return frame.copy()
+    result: pd.DataFrame = frame.sort_values([id_col, time_col], kind="mergesort").copy()
+    for _, group in result.groupby(id_col, sort=False):
+        values: pd.Series = group[target_col].astype(float)
+        missing: pd.Series = group["is_dst_missing"].astype(bool)
+        observed: pd.Series = values.where(~missing)
+        if observed.notna().any():
+            filled: pd.Series = observed.interpolate(method="linear", limit_direction="both")
+        else:
+            filled = observed
+        result.loc[group.index, target_col] = filled.to_numpy()
+    return result
 
 
 def missing_hour_counts(

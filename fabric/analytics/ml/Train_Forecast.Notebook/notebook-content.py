@@ -49,7 +49,12 @@ from fabric_forecast.monitoring import (
 )
 from fabric_forecast.reconcile import cross_sectional_frame
 from fabric_forecast.select import evaluate_reconciliation_levels, selection_ranking
-from fabric_forecast.series import assert_missing_hours, build_model_series, filter_for_metrics
+from fabric_forecast.series import (
+    assert_missing_hours,
+    build_model_series,
+    filter_for_metrics,
+    impute_missing_hours,
+)
 from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
@@ -251,14 +256,16 @@ def main() -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for scheme_name in config.selection.schemes:
         scheme = config.splits[scheme_name]
-        train = filter_for_metrics(window_frame(scheme, raw_series, "train"))[MODEL_COLUMNS]
+        train_raw = window_frame(scheme, raw_series, "train")
+        train = impute_missing_hours(train_raw)[MODEL_COLUMNS]
+        train_metric = filter_for_metrics(train_raw)[MODEL_COLUMNS]
         val = filter_for_metrics(window_frame(scheme, raw_series, "val"))[MODEL_COLUMNS]
         auto = fit_selection(train, config, budget)
         selected = selected_configuration(auto)
         for family, fitted in auto.models_.items():
             model_name: str = next(iter(fitted.models_))
             metrics: dict[str, float] = evaluate_base(
-                fitted, val, train, model_name=model_name
+                fitted, val, train_metric, model_name=model_name
             )
             base_predictions = predict_window(fitted, val, model_name=model_name)
             val_predictions[(scheme_name, family)] = base_predictions
@@ -271,7 +278,7 @@ def main() -> dict[str, Any]:
                 level_metrics: dict[str, float] = evaluate_reconciliation_levels(
                     val[["unique_id", "ds", "y"]],
                     reconciled,
-                    train,
+                    train_metric,
                     levels=config.selection.levels,
                     primary_metric=config.selection.primary_metric,
                 )
@@ -324,9 +331,13 @@ def main() -> dict[str, Any]:
     best_reconciliation: str = str(best["reconciliation"])
     best_selected: dict[str, Any] = selected_configs[(best_scheme_name, best_family)]
     best_scheme = config.splits[best_scheme_name]
-    train = filter_for_metrics(window_frame(best_scheme, raw_series, "train"))[MODEL_COLUMNS]
-    val = filter_for_metrics(window_frame(best_scheme, raw_series, "val"))[MODEL_COLUMNS]
-    train_and_val = pd.concat([train, val], ignore_index=True)
+    train_raw = window_frame(best_scheme, raw_series, "train")
+    val_raw = window_frame(best_scheme, raw_series, "val")
+    train = filter_for_metrics(train_raw)[MODEL_COLUMNS]
+    val = filter_for_metrics(val_raw)[MODEL_COLUMNS]
+    train_fit = impute_missing_hours(train_raw)[MODEL_COLUMNS]
+    val_fit = impute_missing_hours(val_raw)[MODEL_COLUMNS]
+    train_and_val = pd.concat([train_fit, val_fit], ignore_index=True)
 
     final = fit_final(
         train_and_val,
@@ -343,7 +354,7 @@ def main() -> dict[str, Any]:
     candidate_used: bool = False
     if not weekly:
         candidate_train = fit_weekly_lag_candidate(
-            train, config, champion.models_[champion_name]
+            train_fit, config, champion.models_[champion_name]
         )
         candidate_metrics = evaluate_base(
             candidate_train, val, train, model_name="weekly_lag"
@@ -428,7 +439,9 @@ def main() -> dict[str, Any]:
     if previous_promotion.get("promoted_at"):
         last_promoted_at = datetime.fromisoformat(str(previous_promotion["promoted_at"]))
 
-    august = filter_for_metrics(window_frame(best_scheme, raw_series, "test"))[MODEL_COLUMNS]
+    august_full = impute_missing_hours(window_frame(best_scheme, raw_series, "test"))
+    august = august_full[MODEL_COLUMNS]
+    august_actuals = filter_for_metrics(august_full)[MODEL_COLUMNS]
     holdout_available: bool = has_full_product_window(train_and_val, august, config)
     challenger_r: float | None = None
     champion_r: float | None = None
@@ -452,7 +465,7 @@ def main() -> dict[str, Any]:
             champion, train_and_val, august, config, model_name=champion_name
         )
         challenger_rows = monitoring_windows(
-            challenger_walk.predictions, august, baseline_source
+            challenger_walk.predictions, august_actuals, baseline_source
         )
         challenger_r = aggregate_r_k(challenger_rows)
         serving_uri: str = str(serving_block.get("model_uri") or "")
@@ -464,7 +477,7 @@ def main() -> dict[str, Any]:
                     serving_model, train_and_val, august, config, model_name=serving_name
                 )
                 champion_rows = monitoring_windows(
-                    serving_walk.predictions, august, baseline_source
+                    serving_walk.predictions, august_actuals, baseline_source
                 )
                 champion_r = aggregate_r_k(champion_rows)
                 challenger_losses: pd.Series = window_loss_series(

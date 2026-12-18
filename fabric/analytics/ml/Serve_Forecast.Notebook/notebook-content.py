@@ -43,7 +43,7 @@ from fabric_forecast.series import (
     assert_missing_hours,
     build_model_series,
     common_last_finalized,
-    filter_for_metrics,
+    impute_missing_hours,
 )
 from fabric_forecast.watermark import (
     Lease,
@@ -373,7 +373,7 @@ def main() -> dict[str, Any]:
     missing_counts: dict[str, int] = assert_missing_hours(
         raw_series, max_missing_hours=config.max_missing_hours
     )
-    series: pd.DataFrame = filter_for_metrics(raw_series)[["unique_id", "ds", "y"]]
+    series: pd.DataFrame = impute_missing_hours(raw_series)[["unique_id", "ds", "y"]]
     last_finalized: pd.Timestamp = common_last_finalized(raw_series[["unique_id", "ds"]])
     series = series.loc[series["ds"] <= last_finalized].copy()
     origin: ForecastOrigin = next_origin(
