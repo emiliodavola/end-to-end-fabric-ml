@@ -9,6 +9,15 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # The forecast group mirrors the published Fabric Environment stack and
+      # conf/forecast-requirements.lock; update these together with the Environment.
+      - dependency-name: "hierarchicalforecast"
+      - dependency-name: "mlforecast"
+      - dependency-name: "numpy"
+      - dependency-name: "pandas"
+      - dependency-name: "scikit-learn"
+      - dependency-name: "scipy"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -23,3 +32,9 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(docker)"
+    ignore:
+      # Keep the dashboard on Python 3.12; only patch/digest updates are proposed.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

@@ -955,6 +955,9 @@ rebuilds remains a documented follow-up.
   `uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps` (Fabric runtime
   lock). Both run in CI.
 - **Dependabot** — monthly `uv`, `github-actions` and `docker` updates in `.github/dependabot.yml`.
+  The Docker ecosystem ignores Python minor/major bumps (only 3.12 patch/digest updates), and `uv`
+  ignores the pinned forecast-mirror packages (`hierarchicalforecast`, `mlforecast`, `numpy`,
+  `pandas`, `scikit-learn`, `scipy`) until the Fabric Environment is deliberately updated.
 - **pre-commit** — runs ruff, gitleaks and hygiene hooks and blocks commits to `main`/`master`
 - **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
   mypy, pytest and the dependency audit on every pull request and `main` push. An
