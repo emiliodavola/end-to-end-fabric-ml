@@ -329,6 +329,11 @@ The medallion runs every **15 minutes** during the live month, in **real time**:
   ~1 hour and counts firings and overlap behavior. If Fabric supports a ≤ 15-minute minimum, use
   15 minutes (primary). If the minimum is longer, fall back to the longest allowed interval and
   batch `interval/15` slices per cycle (adaptive cadence) — never run a laptop-driven loop.
+- **Implementation note (2026-12-18)**: the August replay completed through the accelerated
+  fallback. Its actual schedule used `--interval 30` with up to 500 slices per fire (`7845ecad`);
+  it was disabled after completion on 2026-12-13. `scripts/schedule_forecast.py` defaults to 15
+  minutes for `replay` and 60 minutes for hourly `serve`/`monitor`; the simulated slot width is 15
+  minutes.
 - The cycle must be idempotent and skip when the previous one is still running (D20).
 
 ### D10 — Monitoring and retraining `[decided]`
@@ -500,7 +505,11 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
   retried tick resolves to the same August slice. The mapping is persisted so a restart resumes the
   same sequence.
 - Missing slices are processed **in order** before the current one.
-- A lock/lease prevents overlapping cycles; do not assume the scheduler serializes them.
+- A lock/lease prevents overlapping cycles; do not assume the scheduler
+  serializes them. The replay ledger lease is 15 minutes (`scripts/replay.py`
+  `DEFAULT_LEASE_MINUTES`); the separate serving watermark lease is 120 minutes
+  (`src/fabric_forecast/watermark.py` `DEFAULT_LEASE_MINUTES`, mirrored by
+  `Serve_Forecast.LEASE_MINUTES`).
 - Each slice is written with delete + insert or MERGE on the partition key.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
   in a test schema and assert its gold equals the bulk gold for the same period. TLC cross-month
@@ -728,7 +737,7 @@ Three schedules plus maintenance, all created through the REST scheduler API (no
 
 | Schedule | Cadence | Purpose | Ref |
 |---|---|---|---|
-| Replay pipeline | every 15 min (primary; Phase 0-confirmed, adaptive fallback) | one `bronze_slice` → silver → gold cycle | D9 |
+| Replay pipeline | every 15 min (D9 live cadence; accelerated fallback used a 30-min schedule, disabled after completion) | one `bronze_slice` → silver → gold cycle | D9 |
 | Forecast issuance | hourly, `localTimeZoneId = Eastern Standard Time` | one 672-hour forecast path per hour | D23, D40 |
 | Retraining | on demand, invoked by the monitor when the trigger fires | `train-challenger` → `staging` → guarded promote | D10, D22 |
 | Maintenance | daily | `OPTIMIZE` / `VACUUM` on the Delta tables | D27 |
@@ -751,8 +760,9 @@ injection asserts a decision:
 **Implementation note (#37)**: `tests/test_forecast_monitoring.py` encodes the decision table:
 a transient dip and a calendar one-off do not trigger, three consecutive breached windows do request
 retraining, an incomplete window produces no model alert, and a high invalid-row rate raises a
-data-quality alert instead of a retrain. The August replay is still required to validate the
-calibration and the live holdout.
+data-quality alert instead of a retrain. The August replay completed on 2026-12-13 and the live
+holdout validation completed on 2026-12-15 (candidate v4 retained by the D22 guards; Production
+stayed `demand` v3); the 2026-12-16 rerun retained v5.
 
 ### D33 — Workspace and medallion topology `[decided]`
 
@@ -1036,8 +1046,8 @@ early phases to slip; the "replay what fits + backtest the rest" fallback (D9) i
 
 Phase 3 code (Environment, core library, training/registry and serving) was delivered on
 2026-12-06 with the **smoke budget**, and the **full-budget** champion (`B_postcovid`/`lgb`,
-version 6) trained on 2026-12-07; the August evaluation remains open because the replay has not
-produced the live month yet.
+version 6) trained on 2026-12-07; the August replay completed on 2026-12-13 and the August
+evaluation completed on 2026-12-15 (candidate v4 retained; Production stays `demand` v3).
 
 ## 6. Repository layout
 
@@ -1078,10 +1088,10 @@ scripts/destroy.py      # guarded workspace teardown (exact name + --yes)
 scripts/dashboard.py    # dashboard data contract over the SQL endpoint
 scripts/evaluate_intervals.py  # coverage/pinball report over the predictions and actuals
 scripts/fabric_cli.py   # shared fab wrapper
-justfile                # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
+justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (hourly-forecast.md, august-replay.md)
+odd/tasks/              # ODD feature documents (analytics-consumer, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```
@@ -1094,7 +1104,9 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 - [ ] OneLake storage limit vs the critical-path footprint (≥ 2× ~50 GB ≈ 100 GB); the 2011–2019 backfill is descoped (D39).
 - [ ] Scheduler limits for the replay (verify in Phase 0): minimum interval, overlap behavior,
       identity without an operator, ForEach limits. A notebook can be scheduled directly (the
-      hourly `Serve_Forecast` schedule is live); the 15-minute replay cadence (D9) remains open.
+      hourly `Serve_Forecast` and `Monitor_Forecast` schedules are live); the accelerated replay
+      fallback ran on a 30-minute schedule (disabled after completion) and the D9 15-minute live
+      cadence was not exercised.
 - [ ] Whether the trial supports Reflex (event triggers) and capacity suspend.
 - [ ] Gold feature expansion (D36): the phase-1 list is decided; holiday/UNGA-week features need a
       committed reference calendar.
@@ -1105,8 +1117,8 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
 - [x] Interval calibration: origin-bootstrap (#70) live since 2026-12-16; overall cov85 0.861 /
       cov90 0.910 pass, pinball below legacy; yellow day/week over-cover slightly (see
       `docs/interval-calibration.md`).
-- [ ] Hosting for the external dashboard: Render Blueprint + GitHub Actions configured (#87);
-      remote deploy pending the Render account/API key and GitHub secrets.
+- [x] Hosting for the external dashboard: Render Blueprint + GitHub Actions live at
+      <https://fabric-forecast-dashboard.onrender.com> (`/_stcore/health`); #87 completed.
 
 ## 8. Glossary
 

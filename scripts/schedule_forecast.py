@@ -1,7 +1,7 @@
-"""Create the hourly Fabric schedule for a forecast notebook.
+"""Create the scheduled Fabric jobs for forecast notebooks.
 
 The schedule runs ``Serve_Forecast`` (default), ``Monitor_Forecast`` (analytics)
-or ``Replay_Month`` (dataplatform) every hour in New York local time
+or ``Replay_Month`` (dataplatform) in New York local time
 (``Eastern Standard Time``) across DST, as required by D19/D31. Run with::
 
     uv run python scripts/schedule_forecast.py --dry-run
@@ -9,8 +9,11 @@ or ``Replay_Month`` (dataplatform) every hour in New York local time
     uv run python scripts/schedule_forecast.py --item monitor
     uv run python scripts/schedule_forecast.py --profile dataplatform --item replay --interval 30
 
-The replay schedule uses the notebook defaults (``MODE=accelerated``,
-``MAX_SLICES=500``); the ledger lease makes a fire a no-op while a batch runs.
+The default interval is 60 minutes for the hourly ``serve``/``monitor``
+schedules and 15 minutes for ``replay`` (the D9 live cadence). The accelerated
+fallback used ``--interval 30`` with the notebook defaults (``MODE=accelerated``,
+``MAX_SLICES=500``); that schedule was disabled after the replay completed, and
+the ledger lease makes a fire a no-op while a batch runs.
 
 The start defaults to today at 00:00 UTC and the end to 2027-01-19 23:00, the
 last hour before the D26 freeze on 2027-01-20. ``fab job run-rm`` /
@@ -34,6 +37,12 @@ CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "analytics"
 DEFAULT_END: str = "2027-01-19T23:00:00"
 DEFAULT_INTERVAL: int = 60
+REPLAY_DEFAULT_INTERVAL: int = 15
+DEFAULT_INTERVALS: dict[str, int] = {
+    "serve": DEFAULT_INTERVAL,
+    "monitor": DEFAULT_INTERVAL,
+    "replay": REPLAY_DEFAULT_INTERVAL,
+}
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
 ITEM_PATHS: dict[str, str] = {
     "serve": "ml.Folder/Serve_Forecast.Notebook",
@@ -317,7 +326,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="UTC start datetime (default: today 00:00:00 UTC)",
     )
     parser.add_argument("--end", default=DEFAULT_END, help="UTC end datetime")
-    parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help="Minutes between runs (default: 60 serve/monitor, 15 replay)",
+    )
     parser.add_argument("--timezone", default=DEFAULT_TIMEZONE)
     parser.add_argument("--dry-run", action="store_true", help="Print the command only")
     return parser.parse_args(argv)
@@ -342,8 +356,9 @@ def main(
     profile: str = str(args.profile)
     item: str = str(args.item)
     start: str = str(args.start) if args.start else default_start()
+    interval: int = int(args.interval) if args.interval is not None else DEFAULT_INTERVALS[item]
     try:
-        validate_args(profile, item, start, str(args.end), int(args.interval))
+        validate_args(profile, item, start, str(args.end), interval)
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
@@ -355,9 +370,7 @@ def main(
     workspace: str = str(config.get("workspace", "")).strip()
     if not workspace:
         raise SystemExit("the profile TOML has no `workspace`")
-    payload: dict[str, Any] = schedule_payload(
-        start, str(args.end), int(args.interval), str(args.timezone)
-    )
+    payload: dict[str, Any] = schedule_payload(start, str(args.end), interval, str(args.timezone))
     item_path: str = ITEM_PATHS[item]
     if args.dry_run:
         print(" ".join(command(workspace, payload, item_path)))

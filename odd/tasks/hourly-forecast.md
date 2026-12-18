@@ -64,7 +64,7 @@ Branch: `feat/hourly-forecast`. Delivery: one PR per slice (`ask-on-risk`). Test
 |----|-------|-------|--------|--------|
 | T1 | #29 | inline | done (Environment published 2026-12-06) | df11e7d |
 | T2 | #30 | inline | done | b642ca9 |
-| T3 | #31 | inline (notebook) | done (smoke 2026-12-06; full-budget champion 2026-12-07: `B_postcovid`/`lgb` v6; August pending) | 1397188, 88b87cc, 7ad4c4a, 86d64e0 |
+| T3 | #31 | inline (notebook) | done (smoke 2026-12-06; full-budget champion 2026-12-07: `B_postcovid`/`lgb` v6; August evaluation complete 2026-12-15/16, serving champion `demand` v3, candidates v4/v5 retained; L9) | 1397188, 88b87cc, 7ad4c4a, 86d64e0 |
 | T4 | #32 | inline (live) | done | 7bd54e2, 8213c1f |
 
 ## Log
@@ -137,3 +137,8 @@ guard retained v3 (margin). The live `gold_predictions` latest origin `2026-09-0
 hour + 28 day + 4 week nodes (5 series x 672/28/4). `Monitor_Forecast` is live with an hourly
 schedule (baseline backfilled for the serving v3) and recorded 32 windows; it flagged fhvhv on
 2026-08-31 and persisted `retrain_requested`. Horizon docstrings/tests were aligned to 672 (this PR).
+
+L9 (2026-12-18, #156): documentation alignment with live state. The August replay and holdout
+completed (2026-12-13/15, rerun 2026-12-16); the serving champion remains `demand` v3 and
+candidates v4/v5 were retained. This closes the "August pending" note in T3; L7 remains as the
+historical 2026-12-07 record.

@@ -137,10 +137,12 @@ Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lo
 render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
-odd/tasks/     # ODD feature documents (current: hourly-forecast.md, august-replay.md, render-deployment.md)
+odd/tasks/     # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
+               # dashboard-refresh, dataplatform-profile, full-teardown, gold-layer, hourly-forecast,
+               # interval-calibration, monitoring, render-deployment
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
-justfile       # implemented: bootstrap | deploy | status | status-all | destroy | versions | test | lint
+justfile       # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
                # pending: ingest | replay | drill
 ```
 
@@ -190,7 +192,7 @@ gh workflow run deploy-render.yml --ref main              # deploy dashboard to 
 `just` wrappers (install `just` first):
 
 ```bash
-just bootstrap|deploy|status|status-all|destroy|versions|test|lint
+just bootstrap|deploy|status|status-all|destroy|destroy-all|versions|test|lint
 ```
 
 `ingest`, `replay` and `drill` wait for their scripts.
