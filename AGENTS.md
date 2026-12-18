@@ -33,6 +33,11 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
     renamed, update the `justfile` and the documented commands in the same pull request;
     `tests/test_justfile.py` guards that every wrapped script exists.
+15. **No functions or classes in Fabric notebooks.** Keep `fabric/**/notebook-content.py` as thin
+    parameters, imports and top-level entrypoints; shared helpers, business logic and adapters
+    belong in `src/fabric_forecast` (or another shared wheel), not in the notebook. Do not add
+    `def` or `class` declarations to a notebook. Existing notebook-local definitions are tracked
+    for migration in #191; `scripts/check_conventions.py` enforcement will land with that refactor.
 
 ## Git workflow
 
