@@ -29,6 +29,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import WindowSpec
 
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/gold.json"
+WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 REFERENCE_DIR: str = "Files/reference"
 RESULT_DIR: str = "/lakehouse/default/Files/_gold_log"
 SILVER_TABLE: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
@@ -84,6 +85,26 @@ def load_config() -> dict[str, Any]:
         return json.load(handle)
 
 
+def load_window() -> dict[str, Any]:
+    """Load the canonical ingestion window from the lakehouse Files area.
+
+    Returns:
+        The parsed window mapping with ``start_month`` and ``end_month``.
+
+    Raises:
+        FileNotFoundError: If ``conf/window.json`` was not uploaded to the lakehouse.
+    """
+    if not os.path.exists(WINDOW_PATH):
+        raise FileNotFoundError(
+            f"missing {WINDOW_PATH}; upload conf/window.json to lh_gold/Files/_config"
+        )
+    with open(WINDOW_PATH, encoding="utf-8") as handle:
+        raw: dict[str, Any] = json.load(handle)
+    if not str(raw.get("start_month", "")).strip() or not str(raw.get("end_month", "")).strip():
+        raise ValueError("window.json requires start_month and end_month")
+    return raw
+
+
 def parse_month(value: str) -> tuple[int, int]:
     """Parse a ``YYYY-MM`` string into ``(year, month)``.
 
@@ -128,11 +149,12 @@ def month_bounds(start_month: str, end_month: str) -> tuple[datetime, datetime]:
     return first, last
 
 
-def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
+def normalize_config(config: dict[str, Any], window: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalise the gold builder configuration.
 
     Args:
         config: Raw configuration mapping.
+        window: Canonical ingestion window mapping.
 
     Returns:
         A normalised mapping with the resolved service list and integers.
@@ -152,8 +174,10 @@ def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
             services.append(name)
     if not services:
         services = list(VALID_SERVICES)
-    start_month: str = str(config.get("start_month", "2019-02"))
-    end_month: str = str(config.get("end_month", "2026-07"))
+    start_month: str = str(window.get("start_month", "")).strip()
+    end_month: str = str(window.get("end_month", "")).strip()
+    if not start_month or not end_month:
+        raise ValueError("window.json requires start_month and end_month")
     month_bounds(start_month, end_month)
     horizon_hours: int = int(config.get("horizon_hours", 168))
     d_max_hours: int = int(config.get("d_max_hours", 2))
@@ -540,7 +564,7 @@ def write_summary(payload: dict[str, Any]) -> None:
         json.dump(payload, handle, indent=2, default=str)
 
 
-config: dict[str, Any] = normalize_config(load_config())
+config: dict[str, Any] = normalize_config(load_config(), load_window())
 services: list[str] = config["services"]
 def month_list(start_month: str, end_month: str) -> list[str]:
     """Return every inclusive ``YYYY-MM`` month between the bounds.

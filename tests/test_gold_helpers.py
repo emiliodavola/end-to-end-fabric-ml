@@ -103,11 +103,14 @@ def test_validate_gold_config_defaults() -> None:
 
 
 def test_validate_gold_config_subset() -> None:
-    """A subset config keeps its services and range."""
+    """A subset config keeps its services and the canonical window range."""
     normalized: Any = gold_helpers.validate_gold_config(
-        {"services": ["yellow", "fhvhv"], "start_month": "2026-07", "end_month": "2026-07"}
+        {"services": ["yellow", "fhvhv"]},
+        window={"start_month": "2026-07", "end_month": "2026-07"},
     )
     assert normalized["services"] == ["yellow", "fhvhv"]
+    assert normalized["start_month"] == "2026-07"
+    assert normalized["end_month"] == "2026-07"
 
 
 def test_validate_gold_config_rejects_unknown_service() -> None:
@@ -119,7 +122,10 @@ def test_validate_gold_config_rejects_unknown_service() -> None:
 def test_validate_gold_config_rejects_bad_range() -> None:
     """A reversed month range is an error."""
     with pytest.raises(ValueError):
-        gold_helpers.validate_gold_config({"start_month": "2026-07", "end_month": "2026-06"})
+        gold_helpers.validate_gold_config(
+            {},
+            window={"start_month": "2026-07", "end_month": "2026-06"},
+        )
 
 
 def test_committed_gold_config_is_valid() -> None:

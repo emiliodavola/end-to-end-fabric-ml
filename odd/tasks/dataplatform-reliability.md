@@ -1,0 +1,38 @@
+# Data Platform Reliability — ODD feature (#180, children #110/#104/#105/#100/#108/#103)
+
+Objective: make dataplatform ingestion, silver, gold and maintenance resumable, quality-gated, observable and cheaper on trial capacity.
+
+Branch: `feat/dataplatform-reliability`. Delivery: work-unit commits on this branch; PR when requested. Test runner: `uv run pytest`.
+
+## Specs
+
+- S1 (#110): Define the ingestion window in exactly one config place; manifest, ingest, silver and gold consume it with no divergent defaults.
+- S2 (#110): Manifest generation/CI fails on non-`present` rows in the expected window unless an explicit override is used.
+- S3 (#104): Remove redundant full scans in Ingest_Bronze and persist failed attempts as Delta log rows.
+- S4 (#105): Gate cast-null drift, validity, unknown-zone and duplicate metrics; derive validation sample values from config.
+- S5 (#100): Add a per-month Build_Silver ledger with source fingerprint, skip unchanged months and explicit reset.
+- S6 (#108): Add read-only dataplatform status sections and an idempotent config/reference upload command.
+- S7 (#103): Control replay/silver/gold small files and document automated OPTIMIZE/VACUUM with retention.
+- S8: Runbook/AGENTS/ADR and tests stay aligned; `uv run pytest` and `uv run ruff check .` pass.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| T1 | S1-S2 | inline | done | `conf/window.json` canonical; manifest/ingest/silver/gold/Validate silver consume it; manifest missing gate; tests |
+| T2 | S3 | inline | done | bounded Ingest_Bronze checks; one batched audit-log write; failed rows with reason; helper tests |
+| T3 | S4 | inline | pending | #105 |
+| T4 | S5 | inline | pending | #100 |
+| T5 | S6 | inline | pending | #108 |
+| T6 | S7 | inline | pending | #103 |
+| T7 | S8 | inline | pending | docs/tests/full gates |
+
+## Log
+
+L1: User request verbatim: "arrancá" after roadmap recommendation for #180 Data Platform (#110 → #104 → #105 → #100 → #108 → #103).
+
+L2: T1 (#110) delivered: `conf/window.json` is the canonical window; manifest, ingest, Build_Silver, Validate_Silver and Build_Gold read it (notebooks from their lakehouse `_config/window.json`), duplicated `start_month`/`end_month` keys/defaults removed, and manifest replacement refuses `missing`/`error` rows unless explicit `--allow-missing`/`--allow-errors` is passed. Runbook upload steps and docs updated; window/manifest tests added.
+
+L3: T2 (#104) delivered: Ingest_Bronze uses bounded existence/count reads, accumulates success/failure rows into one batched `bronze_ingest_log` overwrite per run with `status` and `reason`, and no longer rewrites the log per file. Pure row helpers and notebook structural tests added.
+
+L4 (2026-12-18): live Fabric synchronization for T1/T2 on `ws_dataplatform_dev`: uploaded `conf/window.json`, `ingest.json`, `manifest.csv` to `lh_bronze/Files/_config`; `window.json`, `silver.json` to `lh_silver/Files/_config`; `window.json`, `gold.json` to `lh_gold/Files/_config`; `ls` confirmed `window.json` in all three; republished all 9 dataplatform notebooks with `scripts/deploy.py --profile dataplatform --types Notebook` (Published successfully). Operational requirement documented in runbook/Fabric item deployment/ADR: upload `window.json` before running; missing it fails fast with `FileNotFoundError`.

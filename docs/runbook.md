@@ -32,6 +32,8 @@
   2019-02 → 2026-07, August 2026 produced by the replay; the 2011–2019 backfill is descoped (D39);
   target `completed_trips` per channel × hour. See `docs/architecture-decisions.md`.
 - **Ingestion manifest**: `conf/manifest.csv` — 360/360 files present for 2019-02 → 2026-07
+  (canonical window in `conf/window.json`); regenerating refuses missing/error rows unless its
+  explicit override flag is passed.
   (4 services × 90 months), ~44.5 GiB raw (47.7 GB), `fhvhv` ≈ 40.9 GB.
 - **Bronze**: one table per service (`bronze_yellow`, `bronze_green`, `bronze_fhv`, `bronze_fhvhv`),
   partitioned by `year_month`. Bulk ingestion for 2019-02 → 2026-07 **completed on 2026-12-04**:
@@ -107,6 +109,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-07 | Status and guarded destroy wrappers | `scripts/status.py` reports workspace/items/runs/summary read-only; `scripts/destroy.py` needs the exact workspace name and `--yes`; the justfile exposes only implemented commands. |
 | 2026-12-07 | 2011–2019 backfill descoped (D39) | It adds only total history, not the four-channel split, and saves ~20 GB on the trial. |
 | 2026-12-18 | Shared tooling consolidation (#182) | `fabric_cli` is the single `fab` wrapper with timeout/retry for idempotent reads; month, capacity and interval helpers are shared; profile schedule/status paths come from `conf/<profile>.toml`; Environment publish logs elapsed time and rejects missing Environment folders. |
+| 2026-12-18 | Canonical window + batched ingest live (#180/#110/#104) | Uploaded `conf/window.json` and current `ingest.json`/`silver.json`/`gold.json` to the three lakehouse `_config` folders; republished all 9 dataplatform notebooks from `feat/dataplatform-reliability` (PR #185); each `_config` lists `window.json`. |
 
 ## Environment layout (current)
 
@@ -126,9 +129,10 @@ conf/
   dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling replay item
   analytics.toml    # capacity, workspace, lakehouse, scheduling serve/monitor, status serving/summary
   manifest.csv      # (service, year-month, url, size, etag, last_modified, status)
-  ingest.json       # bronze ingester config (services, month range, keep_landing, reset_tables)
-  silver.json       # silver builder config (services, month range, target table, reset flag)
-  gold.json         # gold builder config (services, month range, horizon, D_max, reset flag)
+  window.json       # canonical ingestion window (start_month, end_month); uploaded to each _config
+  ingest.json       # bronze ingester config (services, keep_landing, reset_tables)
+  silver.json       # silver builder config (services, target table, reset flag)
+  gold.json         # gold builder config (services, horizon, D_max, reset flag)
   forecast.json     # forecast config (splits A/B/C, cv, selection, h=675, product_horizon=672)
   forecast-requirements.in    # direct forecast stack dependencies
   forecast-requirements.lock  # full export resolved for Linux x86_64, Python 3.13
@@ -171,7 +175,9 @@ src/
 scripts/
   bootstrap.py      # workspace + folders + lakehouses + Files + parameter.yml (reads conf/<profile>.toml)
   deploy.py         # fabric-cicd create-or-update from fabric/<profile>/ (requires its parameter.yml)
-  manifest.py       # regenerate conf/manifest.csv with one HEAD per file
+  manifest.py       # regenerate conf/manifest.csv from conf/window.json (one HEAD per file)
+  window_config.py  # load/validate the canonical ingestion window
+  ingest_helpers.py # pure bronze ingestion audit-log row helpers (notebook mirrors)
   gold_helpers.py   # pure gold config, month-grid and US-DST helpers (tested; notebook-inlined)
   replay.py         # replay ledger, slot planner and retry/quarantine rules (the ops notebooks are live)
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
@@ -194,9 +200,9 @@ render.yaml         # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy of the exact main commit
 odd/
   tasks/            # ODD feature documents: analytics-consumer, august-replay, bug-sweep,
-                    # dashboard-refresh, dataplatform-profile, full-teardown, gold-layer,
-                    # hourly-forecast, interval-calibration, monitoring, render-deployment,
-                    # shared-tooling
+                    # dashboard-refresh, dataplatform-profile, dataplatform-reliability,
+                    # full-teardown, gold-layer, hourly-forecast, interval-calibration,
+                    # monitoring, render-deployment, shared-tooling
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -241,12 +247,15 @@ uv run python scripts/deploy.py
 # 10. Upload the ingestion config to the bronze lakehouse.
 #     fabric-cicd deploys item definitions, not Files/: this is a separate, idempotent copy.
 uv run fab cp "conf/manifest.csv" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv" -f
+uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/window.json" -f
 uv run fab cp "conf/ingest.json"  "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/ingest.json" -f
 
 # 11. Upload the silver config to the silver lakehouse.
+uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/window.json" -f
 uv run fab cp "conf/silver.json"  "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/silver.json" -f
 
 # 12. Upload the gold config and reference data.
+uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/_config/window.json" -f
 uv run fab cp "conf/gold.json" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/_config/gold.json" -f
 uv run fab cp "conf/reference/tlc_codes.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/tlc_codes.csv" -f
 uv run fab cp "conf/reference/taxi_zone_lookup.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/taxi_zone_lookup.csv" -f
@@ -260,10 +269,22 @@ moves the MLflow `MLExperiment`/`MLModel` items there. The forecast path starts 
 gold layer: see [Forecast Environment](#forecast-environment-runtime-20),
 [Training and registry](#training-and-registry-31) and [Hourly serving](#hourly-serving-32).
 
-The bronze notebook reads `/lakehouse/default/Files/_config/manifest.csv` and `ingest.json`; a fresh
-workspace has neither until step 10 runs. The silver notebooks read `silver.json` from `lh_silver`
-after step 11. The gold notebooks read `gold.json` from `lh_gold` and the reference CSVs from
-`lh_gold/Files/reference/` after step 12. `bootstrap.py` creates the `Files/_config` directories, the
+The bronze notebook reads `/lakehouse/default/Files/_config/manifest.csv`, `ingest.json`, and the
+canonical `window.json`; a fresh workspace has none until step 10 runs. The silver notebooks read
+`window.json` and `silver.json` from `lh_silver` after step 11. The gold notebooks read
+`window.json` and `gold.json` from `lh_gold` and the reference CSVs from
+`lh_gold/Files/reference/` after step 12. `conf/window.json` is the single source of truth for
+`start_month`/`end_month`; upload the same file to every lakehouse `_config`.
+
+**Required before deploy/run (verified 2026-12-18):** `window.json` must exist in each lakehouse
+`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, or
+`Build_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `deploy.py`
+publishes definitions only and does not upload runtime config files, so upload `conf/window.json`
+and the current `ingest.json`/`silver.json`/`gold.json` first. On 2026-12-18 the three `_config`
+folders were updated and all 9 dataplatform notebooks were republished from branch
+`feat/dataplatform-reliability` (PR #185).
+
+`bootstrap.py` creates the `Files/_config` directories, the
 `Files/reference` directory in `lh_gold`, and the generated `fabric/dataplatform/parameter.yml`
 (gitignored) with the current workspace and lakehouse ids; `deploy.py` requires that generated file.
 Both scripts default to `--profile dataplatform`; the analytics consumer uses `--profile analytics`,
@@ -888,13 +909,17 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    defaults to `--profile dataplatform` (reads `conf/dataplatform.toml`).
 2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks from
    `fabric/dataplatform/`. `deploy.py` requires `fabric/dataplatform/parameter.yml`; a fresh clone
-   must run bootstrap first.
+   must run bootstrap first. Deploying definitions does not upload runtime files; step 3 uploads
+   `window.json` before any job runs.
 3. **Upload the configs and reference data** (bootstrap created the directories; the copies are
    idempotent):
    ```powershell
    uv run fab cp "conf/manifest.csv" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv" -f
+   uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/window.json" -f
    uv run fab cp "conf/ingest.json"  "ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse/Files/_config/ingest.json" -f
+   uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/window.json" -f
    uv run fab cp "conf/silver.json"  "ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse/Files/_config/silver.json" -f
+   uv run fab cp "conf/window.json" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/_config/window.json" -f
    uv run fab cp "conf/gold.json"    "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/_config/gold.json" -f
    uv run fab cp "conf/reference/tlc_codes.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/tlc_codes.csv" -f
    uv run fab cp "conf/reference/taxi_zone_lookup.csv" "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Files/reference/taxi_zone_lookup.csv" -f
@@ -905,7 +930,9 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    uv run fab job run-status "ws_dataplatform_dev.Workspace/bronze.Folder/Ingest_Bronze.Notebook" --id <id> --json
    ```
    Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester
-   enables CDF on every `bronze_<service>` table as it creates it.
+   enables CDF on every `bronze_<service>` table as it creates it, checks each partition with
+   bounded reads, writes `bronze_ingest_log` once per run, and persists failed attempts with
+   `status='failed'` and a `reason`.
 5. **Build silver** (~61 minutes for 2019-02 → 2026-07):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --json
@@ -923,15 +950,17 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    `lh_silver.dbo.silver_trips` and writes five tables in one full-overwrite pass.
    a. **Subset drill** (yellow + fhvhv, 2026-07): upload a subset `gold.json`:
       ```json
-      {"services": ["yellow", "fhvhv"], "start_month": "2026-07", "end_month": "2026-07",
-       "horizon_hours": 168, "d_max_hours": 2, "reset_tables": false}
+      {"services": ["yellow", "fhvhv"], "horizon_hours": 168, "d_max_hours": 2,
+       "reset_tables": false}
       ```
-      Run `Build_Gold`, then `Validate_Gold`, and check
+      Set the drill window `{"start_month": "2026-07", "end_month": "2026-07"}` in
+      `lh_gold/Files/_config/window.json`, run `Build_Gold`, then `Validate_Gold`, and check
       `lh_gold/Files/_validation/gold_validation.json`: `"status": "passed"`, with
       `dst.fold_hours_in_range = 0` (July has no transition; the 2026-11-01 fold is covered by the
-      logic test) and `features.leakage.ok = true`.
-   b. **Full critical path**: upload the committed `conf/gold.json` (2019-02 → 2026-07, all four
-      services) and rerun `Build_Gold`, then `Validate_Gold`:
+      logic test) and `features.leakage.ok = true`. Restore the committed `conf/window.json` before
+      the full run.
+   b. **Full critical path**: upload the committed `conf/window.json` and `conf/gold.json`
+      (2019-02 → 2026-07, all four services), rerun `Build_Gold`, then `Validate_Gold`:
       ```powershell
       uv run fab job start "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --json
       uv run fab job run-status "ws_dataplatform_dev.Workspace/gold.Folder/Build_Gold.Notebook" --id <id> --json

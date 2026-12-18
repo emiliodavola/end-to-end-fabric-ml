@@ -32,6 +32,7 @@ from pyspark.sql import functions as F
 
 MANIFEST_PATH: str = "/lakehouse/default/Files/_config/manifest.csv"
 CONFIG_PATH: str = "/lakehouse/default/Files/_config/ingest.json"
+WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 LANDING_DIR: str = "/lakehouse/default/Files/_landing"
 RESULT_DIR: str = "/lakehouse/default/Files/_ingest_log"
 LOG_TABLE: str = "bronze_ingest_log"
@@ -96,6 +97,13 @@ os.makedirs(RESULT_DIR, exist_ok=True)
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:
     config: dict[str, object] = json.load(config_handle)
 
+if not os.path.exists(WINDOW_PATH):
+    raise FileNotFoundError(
+        f"missing {WINDOW_PATH}; upload conf/window.json to lh_bronze/Files/_config"
+    )
+with open(WINDOW_PATH, encoding="utf-8") as window_handle:
+    window: dict[str, object] = json.load(window_handle)
+
 services: list[str] = [str(s).strip() for s in config.get("services", []) if str(s).strip()]
 if not services:
     services = ["yellow", "green", "fhv", "fhvhv"]
@@ -115,8 +123,10 @@ required_manifest_columns: set[str] = {"service", "year_month", "status"}
 missing_columns: set[str] = required_manifest_columns - set(manifest.columns)
 if missing_columns:
     raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
-manifest_start: str = str(config.get("start_month", "") or manifest["year_month"].min())
-manifest_end: str = str(config.get("end_month", "") or manifest["year_month"].max())
+manifest_start: str = str(window.get("start_month", "")).strip()
+manifest_end: str = str(window.get("end_month", "")).strip()
+if not manifest_start or not manifest_end:
+    raise ValueError("window.json requires start_month and end_month")
 expected_pairs: set[tuple[str, str]] = {
     (service, month)
     for service in services
@@ -164,6 +174,7 @@ if spark.catalog.tableExists(LOG_TABLE):
 processed: int = 0
 skipped: int = 0
 failed: list[dict[str, str]] = []
+log_rows: list[tuple[object, ...]] = []
 per_service: dict[str, int] = {}
 cdf_enabled: set[str] = set()
 
@@ -199,6 +210,52 @@ def write_progress(current: str) -> None:
         json.dump(payload, handle)
 
 
+def write_log_rows() -> None:
+    """Persist all audit rows with one batched Delta write per run.
+
+    Previous rows for the same ``(service, year_month)`` keys are replaced, so
+    a rerun stays idempotent and failed attempts remain visible with a reason.
+    """
+    if not log_rows:
+        return
+    columns: list[str] = [
+        "service",
+        "year_month",
+        "url",
+        "size_bytes",
+        "etag",
+        "last_modified",
+        "row_count",
+        "ingested_at",
+        "batch_id",
+        "status",
+        "reason",
+    ]
+    schema: str = (
+        "service string, year_month string, url string, size_bytes long, "
+        "etag string, last_modified string, row_count long, ingested_at string, "
+        "batch_id string, status string, reason string"
+    )
+    new_log: DataFrame = spark.createDataFrame(log_rows, schema=schema)
+    if spark.catalog.tableExists(LOG_TABLE):
+        existing: DataFrame = spark.table(LOG_TABLE)
+        for column_name in columns:
+            if column_name not in existing.columns:
+                existing = existing.withColumn(column_name, F.lit(""))
+        keys: DataFrame = new_log.select("service", "year_month")
+        merged: DataFrame = existing.select(*columns).join(
+            keys, ["service", "year_month"], "left_anti"
+        ).unionByName(new_log.select(*columns))
+    else:
+        merged = new_log
+    (
+        merged.write.mode("overwrite")
+        .partitionBy("service", "year_month")
+        .format("delta")
+        .saveAsTable(LOG_TABLE)
+    )
+
+
 def already_ingested(service: str, year_month: str, etag: str, table: str) -> bool:
     """Return True when the log etag matches and the target partition exists.
 
@@ -215,7 +272,7 @@ def already_ingested(service: str, year_month: str, etag: str, table: str) -> bo
         return False
     if not spark.catalog.tableExists(table):
         return False
-    return spark.table(table).where(f"year_month = '{year_month}'").count() > 0
+    return spark.table(table).where(f"year_month = '{year_month}'").limit(1).count() > 0
 
 
 # Existing tables keep CDF enabled even when all their months are skipped.
@@ -240,10 +297,12 @@ for _, row in manifest.iterrows():
     local_path: str = f"{LANDING_DIR}/{service}_{year_month}.parquet"
     relative_path: str = f"Files/_landing/{service}_{year_month}.parquet"
     batch_id: str = f"{service}-{year_month}-{uuid.uuid4().hex[:8]}"
+    size_bytes: int = 0
+    etag: str = ""
+    last_modified: str = ""
+    ingested_at: str = ""
     try:
         request: Request = Request(url, headers={"User-Agent": "end-to-end-fabric-ml/0.1"})
-        etag: str = ""
-        last_modified: str = ""
         for attempt in range(3):
             try:
                 with urlopen(request, timeout=300) as response:
@@ -307,16 +366,15 @@ for _, row in manifest.iterrows():
         )
         ensure_cdf(table)
 
-        dest_count: int = spark.table(table).where(f"year_month = '{year_month}'").count()
+        # Bounded count is equivalent to an exact count check: if the partition
+        # has more than src_count rows, limit(src_count + 1) exposes the drift.
+        dest_count: int = (
+            spark.table(table).where(f"year_month = '{year_month}'").limit(src_count + 1).count()
+        )
         if dest_count != src_count:
             raise ValueError(f"row-count mismatch: {dest_count} != {src_count}")
 
-        log_schema: str = (
-            "service string, year_month string, url string, size_bytes long, "
-            "etag string, last_modified string, row_count long, ingested_at string, "
-            "batch_id string, status string"
-        )
-        log_row: list[tuple[object, ...]] = [
+        log_rows.append(
             (
                 service,
                 year_month,
@@ -328,14 +386,8 @@ for _, row in manifest.iterrows():
                 ingested_at,
                 batch_id,
                 "present",
+                "",
             )
-        ]
-        log_df: DataFrame = spark.createDataFrame(log_row, schema=log_schema)
-        (
-            log_df.write.mode("overwrite")
-            .partitionBy("service", "year_month")
-            .format("delta")
-            .saveAsTable(LOG_TABLE)
         )
 
         if not keep_landing:
@@ -346,10 +398,25 @@ for _, row in manifest.iterrows():
         print(f"OK {service} {year_month} rows={src_count} etag={etag}")
     except Exception as exc:
         failed.append({"service": service, "year_month": year_month, "error": str(exc)})
-        with open(f"{RESULT_DIR}/errors.json", "w", encoding="utf-8") as handle:
-            json.dump(failed, handle, indent=2)
+        failed_at: str = datetime.now(timezone.utc).isoformat()
+        log_rows.append(
+            (
+                service,
+                year_month,
+                url,
+                size_bytes,
+                etag,
+                last_modified,
+                0,
+                failed_at,
+                batch_id,
+                "failed",
+                str(exc),
+            )
+        )
         print(f"FAIL {service} {year_month}: {exc}")
 
+write_log_rows()
 summary: dict[str, object] = {
     "manifest_rows": len(manifest),
     "processed": processed,
