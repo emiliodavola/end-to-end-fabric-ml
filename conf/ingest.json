@@ -1,5 +1,8 @@
 {
   "services": [],
   "keep_landing": false,
-  "reset_tables": []
+  "reset_tables": [],
+  "quality": {
+    "max_cast_null_drift": 0.01
+  }
 }

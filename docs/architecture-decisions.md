@@ -1071,8 +1071,8 @@ conf/dataplatform.toml  # capacity, workspace, folders, medallion lakehouses
 conf/analytics.toml     # capacity, workspace, folders, source_workspace, analytics lakehouse, [ml]
 conf/manifest.csv       # (service, year-month, url, size, etag, last_modified, status)
 conf/window.json        # canonical ingestion window (start_month, end_month)
-conf/ingest.json        # bronze ingester config (services, keep_landing, reset_tables)
-conf/silver.json        # silver builder config (services, target table, reset flag)
+conf/ingest.json        # bronze ingester config (services, keep_landing, reset_tables, cast-null quality)
+conf/silver.json        # silver config (services, target table, reset, validation sample/thresholds)
 conf/gold.json          # gold builder config (services, horizon, D_max, reset flag)
 conf/forecast.json      # forecast config (splits A/B/C, cv, selection, raw_steps, product_horizon)
 conf/forecast-requirements.{in,lock}  # Nixtla stack pins and the Python 3.13 lock
@@ -1083,6 +1083,7 @@ scripts/deploy.py       # fabric-cicd create-or-update + Environment wheel stagi
 scripts/manifest.py     # regenerate conf/manifest.csv from conf/window.json (one HEAD per file)
 scripts/window_config.py # load/validate the canonical ingestion window
 scripts/ingest_helpers.py # pure bronze ingestion audit-log row helpers
+scripts/quality_helpers.py # silver validation settings and quality-gate checks
 scripts/gold_helpers.py # pure gold config, month-grid and US-DST helpers
 scripts/ml_registry.py  # ensure MLExperiment/MLModel live in ml/registry
 scripts/schedule_forecast.py  # hourly Serve_Forecast schedule

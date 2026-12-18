@@ -99,6 +99,24 @@ start_month: str = str(window.get("start_month", "")).strip()
 end_month: str = str(window.get("end_month", "")).strip()
 if not start_month or not end_month:
     raise ValueError("window.json requires start_month and end_month")
+validation_raw: object = config.get("validation")
+if not isinstance(validation_raw, dict):
+    raise ValueError("silver.json requires a validation object")
+thresholds_raw: object = validation_raw.get("thresholds")
+if not isinstance(thresholds_raw, dict):
+    raise ValueError("silver.json validation requires thresholds")
+thresholds: dict[str, object] = dict(thresholds_raw)
+for threshold_name in ("min_valid_rate", "max_unknown_zone_rate", "max_duplicate_rate"):
+    if threshold_name not in thresholds:
+        raise ValueError(f"silver.json validation thresholds require {threshold_name}")
+min_valid_rate: float = float(str(thresholds["min_valid_rate"]))
+max_unknown_zone_rate: float = float(str(thresholds["max_unknown_zone_rate"]))
+for threshold_name, threshold_value in (
+    ("min_valid_rate", min_valid_rate),
+    ("max_unknown_zone_rate", max_unknown_zone_rate),
+):
+    if not 0.0 <= threshold_value <= 1.0:
+        raise ValueError(f"{threshold_name} must be between 0 and 1")
 target_table: str = validate_table_name(str(config.get("target_table", "silver_trips")))
 reset_table: bool = bool(config.get("reset_table", False))
 
@@ -377,6 +395,54 @@ for month in months:
                 f"missing bronze rows for {month}: services={missing_service_months}"
             )
         union_df: DataFrame = reduce(lambda left, right: left.unionByName(right), frames)
+        quality_rows: list[dict[str, Any]] = [
+            row.asDict()
+            for row in union_df.groupBy("service")
+            .agg(
+                F.count("*").alias("rows"),
+                F.coalesce(F.sum(F.col("valid_for_count").cast("long")), F.lit(0)).alias(
+                    "valid_rows"
+                ),
+                F.avg(
+                    F.when(
+                        F.col("pu_zone").isNull() | F.col("pu_zone").isin(264, 265), 1.0
+                    ).otherwise(0.0)
+                ).alias("pu_zone_unknown_rate"),
+                F.avg(
+                    F.when(
+                        F.col("do_zone").isNull() | F.col("do_zone").isin(264, 265), 1.0
+                    ).otherwise(0.0)
+                ).alias("do_zone_unknown_rate"),
+            )
+            .collect()
+        ]
+        violations: list[str] = []
+        for quality_row in quality_rows:
+            service_name: str = str(quality_row["service"])
+            row_count: int = int(quality_row["rows"] or 0)
+            valid_rate: float = (
+                int(quality_row["valid_rows"] or 0) / row_count if row_count else 0.0
+            )
+            pu_unknown: float = float(quality_row.get("pu_zone_unknown_rate") or 0.0)
+            do_unknown: float = float(quality_row.get("do_zone_unknown_rate") or 0.0)
+            if row_count == 0 or valid_rate < min_valid_rate:
+                violations.append(
+                    f"{service_name} validity {valid_rate:.4f} < {min_valid_rate}"
+                )
+            if pu_unknown > max_unknown_zone_rate:
+                violations.append(
+                    f"{service_name} pu_zone_unknown_rate {pu_unknown:.4f} "
+                    f"> {max_unknown_zone_rate}"
+                )
+            if do_unknown > max_unknown_zone_rate:
+                violations.append(
+                    f"{service_name} do_zone_unknown_rate {do_unknown:.4f} "
+                    f"> {max_unknown_zone_rate}"
+                )
+        if violations:
+            raise ValueError(
+                f"silver quality gate failed for {month}: " + "; ".join(violations)
+            )
         (
             union_df.write.mode("overwrite")
             .partitionBy("service", "year_month")
