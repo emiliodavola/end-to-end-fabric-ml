@@ -960,8 +960,8 @@ CD is deliberately separate: Fabric authentication, `parameter.yml` generation i
 dashboard deploy workflow (`.github/workflows/deploy-render.yml`) is gated on CI success:
 automatic runs use a completed `CI` `workflow_run` for `main` pushes (checking `conclusion ==
 success`, `event == push`, `head_branch == main` and the deployable changed paths), and manual
-dispatches require a completed successful `CI` push run for the exact commit. It remains
-`disabled_manually` (captured 2026-12-18); re-enabling it is a separate human decision.
+dispatches require a completed successful `CI` push run for the exact commit. The workflow is
+active (re-enabled 2026-12-18).
 
 ### D38 - Public release security posture `[decided]`
 

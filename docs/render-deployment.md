@@ -7,7 +7,8 @@ Monitoring views) and GitHub Actions deploys of the exact `main` commit.
 - Hosting decision: [issue #87](https://github.com/emiliodavola/end-to-end-fabric-ml/issues/87);
   D13 addendum in `docs/architecture-decisions.md`.
 - Current deployment fix history: #89/#90 (Render CLI archive binary name), #91 (this runbook),
-  #78 (Hugging Face Spaces, paused).
+  #78 (Hugging Face Spaces, paused), #194 (Render image includes the shared `fabric_forecast`
+  package).
 
 ## 1. Architecture and moving parts
 
@@ -16,7 +17,7 @@ GitHub main push / workflow_dispatch
   -> .github/workflows/deploy-render.yml (GitHub Actions, pinned Render CLI v2.44.0 + SHA256SUMS)
   -> Render CLI `render deploys create <srv-id> --wait --confirm --commit <GITHUB_SHA>`
   -> Render free Docker web service `fabric-forecast-dashboard` (render.yaml)
-       builds root Dockerfile (Python 3.12-slim pinned by digest, ODBC Driver 18 pinned by package version, checksum-verified uv, locked app group)
+       builds root Dockerfile (Python 3.12-slim pinned by digest, ODBC Driver 18 pinned by package version, checksum-verified uv, locked app group, shared `src/fabric_forecast` package on `PYTHONPATH=/app/src`)
        runs Streamlit on 0.0.0.0:${PORT:-8501}, health check /_stcore/health
   -> Fabric SQL endpoints (TDS 1433) using Azure service principal env vars
        lh_analytics (ws_analytics_dev): gold_predictions, gold_monitoring, forecast_watermark
@@ -28,7 +29,10 @@ by digest (Dependabot's `docker` ecosystem updates it), `msodbcsql18` by the
 `MSODBCSQL18_VERSION` build argument against the Microsoft Debian 12 repository, and `uv` by
 `UV_SHA256` over the `linux/amd64` release archive used by Render. `hatchling` is pinned in
 `pyproject.toml`, and the `app` dependency group uses lower bounds equal to the tested versions in
-`uv.lock`. If Microsoft removes the pinned ODBC package version from its repository, update
+`uv.lock`. The app-only sync skips the project install (which would add `fabric-cicd`); the image
+explicitly copies `src/fabric_forecast` and sets `PYTHONPATH=/app/src` because
+`scripts/dashboard.py` imports `fabric_forecast.intervals`. If Microsoft removes the pinned ODBC
+package version from its repository, update
 `MSODBCSQL18_VERSION` from the repository `Packages` index; Debian packages come from the
 digest-pinned base image plus `apt-get update`.
 
@@ -394,6 +398,7 @@ deployment and was not committed to the repo.
 | `render blueprints validate` says no workspace | CLI not logged in/no active workspace | `render login` or `$env:RENDER_API_KEY`; `render workspace set <id> --confirm` |
 | Blueprint `manual-env-vars` values empty or ignored | File not filled before `approve`, or trying to update an existing service through a later Blueprint sync (`sync: false` ignored) | Fill the generated JSON before approve; update existing env via Render Environment/API (step 9) |
 | Service builds but health check fails | Wrong port/address, missing ODBC driver, or Dockerfile build issue | Check Render build/deploy logs (`render logs -r <srv-id> --start 30m --limit 200`); confirm `0.0.0.0:${PORT:-8501}` and `/ _stcore/health` (`/_stcore/health` without space); local `docker build` smoke |
+| `ModuleNotFoundError: No module named 'fabric_forecast'` during container startup | `scripts/dashboard.py` imports the shared package, but the image syncs only the app group with `--no-install-project` | Keep `COPY --chown=appuser:appuser src/fabric_forecast ./src/fabric_forecast` and `PYTHONPATH=/app/src` in `Dockerfile`; `tests/test_render_deploy.py` guards the contract |
 | Freez/expired Fabric data or SQL stops responding after January 2027 | Trial capacity frozen/expired (D26) | Expected platform lifecycle; no snapshot fallback in this deployment |
 | Two services exist, one at `...-<suffix>.onrender.com` | A second Blueprint/service was created while the original name was taken; Render slugs are global and never released | Repair the canonical owner service, delete the duplicate service + disconnect its Blueprint, update `RENDER_SERVICE_ID`; never rename the suffixed service (see section 2.1) |
 | Service cold/slow after idle | Render free tier sleeps after 15 min | First request wakes in ~1 minute; upgrade plan for always-on if needed |

@@ -13,10 +13,8 @@
 # and the gate verifies the same deployable changed paths as the old `push`
 # path filter. Manual dispatches on `main` must also find a completed
 # successful `CI` push run for the exact commit (`actions: read` API check).
-# The workflow was captured `disabled_manually` on 2026-12-18; re-enabling it
-# remains a separate human decision.
-#
-# Trigger manually with:
+# The workflow is active; it was re-enabled on 2026-12-18 after the CI-gated
+# deploy change was merged. Run it manually with:
 #   gh workflow run deploy-render.yml --ref main
 name: Deploy dashboard to Render
 

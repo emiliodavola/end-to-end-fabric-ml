@@ -86,8 +86,10 @@ def test_dockerfile_contract() -> None:
         in text
     )
     assert "COPY --chown=appuser:appuser app ./app" in text
+    assert "COPY --chown=appuser:appuser src/fabric_forecast ./src/fabric_forecast" in text
     assert "COPY --chown=appuser:appuser scripts/dashboard.py ./scripts/dashboard.py" in text
     assert "COPY --chown=appuser:appuser .streamlit/config.toml ./.streamlit/config.toml" in text
+    assert 'PYTHONPATH="/app/src"' in text
     assert "useradd --create-home --uid 1000" in text
     assert "USER appuser" in text
     assert "EXPOSE 8501" in text
@@ -95,6 +97,15 @@ def test_dockerfile_contract() -> None:
     assert "--server.address=0.0.0.0" in text
     assert "--server.headless=true" in text
     assert "USER root" not in text
+
+
+def test_dockerfile_copies_shared_package_imported_by_dashboard() -> None:
+    """The image includes the shared package required by ``scripts/dashboard.py``."""
+    dashboard: str = (ROOT / "scripts" / "dashboard.py").read_text(encoding="utf-8")
+    assert "from fabric_forecast.intervals import interval_metrics" in dashboard
+    text: str = DOCKERFILE.read_text(encoding="utf-8")
+    assert "COPY --chown=appuser:appuser src/fabric_forecast ./src/fabric_forecast" in text
+    assert 'PYTHONPATH="/app/src"' in text
 
 
 def test_dockerfile_pins_base_image_odbc_and_verified_uv() -> None:
@@ -426,12 +437,13 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     assert "service-instance-type" not in workflow_text
 
 
-def test_render_docs_record_ci_gate_and_disabled_state() -> None:
-    """The runbook records the CI gate and the workflow's disabled state."""
+def test_render_docs_record_ci_gate_and_active_workflow() -> None:
+    """The runbook records the CI gate and the workflow's active state."""
     runbook: str = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
     assert "workflow_run" in runbook
-    assert "disabled_manually" in runbook
+    assert "disabled_manually" not in runbook
     assert "successful `CI` push run" in runbook or "successful CI push run" in runbook
+    assert "re-enabled" in runbook
 
 
 def test_render_docs_are_present() -> None:
@@ -493,6 +505,8 @@ def test_render_docs_describe_the_readiness_probe() -> None:
     assert "/_stcore/health" in guide
     assert "status=ready category=ok" in guide
     assert "SELECT 1" in guide
+    assert "src/fabric_forecast" in guide
+    assert "PYTHONPATH" in guide
 
 
 def test_deploy_workflow_resolves_render_workspace_before_reading_logs() -> None:
