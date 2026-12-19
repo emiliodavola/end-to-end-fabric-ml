@@ -336,7 +336,9 @@ class RenderClient:
         """
         _status: Any
         payload: Any
-        _status, payload = self._request("GET", f"/blueprints/{urllib.parse.quote(blueprint_id)}")
+        _status, payload = self._request(
+            "GET", f"/blueprints/{urllib.parse.quote(blueprint_id, safe='')}"
+        )
         if isinstance(payload, dict) and isinstance(payload.get("blueprint"), dict):
             return payload["blueprint"]
         if not isinstance(payload, dict):
@@ -376,7 +378,7 @@ class RenderClient:
         """
         if not blueprint_id.startswith("exs-"):
             raise RenderApiError(f"refusing invalid Blueprint ID {blueprint_id!r}")
-        return self._delete(f"/blueprints/{urllib.parse.quote(blueprint_id)}")
+        return self._delete(f"/blueprints/{urllib.parse.quote(blueprint_id, safe='')}")
 
     def delete_service(self, service_id: str) -> bool:
         """Delete a Render service.
@@ -389,7 +391,7 @@ class RenderClient:
         """
         if not service_id.startswith("srv-"):
             raise RenderApiError(f"refusing invalid service ID {service_id!r}")
-        return self._delete(f"/services/{urllib.parse.quote(service_id)}")
+        return self._delete(f"/services/{urllib.parse.quote(service_id, safe='')}")
 
 
 def discover_render_plan(client: RenderClient, service_name: str) -> RenderPlan:

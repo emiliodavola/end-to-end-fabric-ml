@@ -71,6 +71,42 @@ def test_notebooks_do_not_embed_real_workspace_or_lakehouse_uuids() -> None:
                 assert '"00000000-0000-0000-0000-000000000000"' in line, (path, line)
 
 
+def test_notebook_identifiers_are_validated_before_destructive_statements() -> None:
+    """SQL/path identifiers are validated before destructive notebook statements."""
+    silver: str = (
+        ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert silver.index('validate_table_name(str(config.get("target_table"') < silver.index(
+        "DROP TABLE IF EXISTS {target_table}"
+    )
+    bronze: str = (
+        ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert bronze.index('validate_reset_table(str(name)) for name in config.get("reset_tables"') < (
+        bronze.index("DROP TABLE IF EXISTS {table_name}")
+    )
+    replay: str = (
+        ROOT / "fabric/dataplatform/ops/Replay_Month.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert replay.index("TABLE_SUFFIX: str = validate_table_suffix(TABLE_SUFFIX)") < (
+        replay.index("SILVER_TABLE: str =")
+    )
+    assert replay.index("REPLAY_ROOT: str = validate_relative_path(REPLAY_ROOT)") < (
+        replay.index("def read_slice")
+    )
+    assert (
+        replay.index("def silver_delete_sql")
+        < replay.index("service = validate_service(service)")
+        < replay.index("DELETE FROM {SILVER_TABLE}")
+    )
+    prepare: str = (
+        ROOT / "fabric/dataplatform/ops/Prepare_Replay.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert prepare.index("REPLAY_ROOT = validate_relative_path(REPLAY_ROOT)") < prepare.index(
+        "provenance_path"
+    )
+
+
 def test_dataplatform_validation_completeness_and_coverage_gates() -> None:
     """Ingest/silver/gold fail loudly on missing coverage; rebuild includes replay months."""
     bronze: str = (

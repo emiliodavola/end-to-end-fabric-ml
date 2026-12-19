@@ -72,3 +72,19 @@ def test_main_returns_nonzero_on_fabric_error(
     monkeypatch.setattr(ml_registry, "workspace_id_by_name", fail)
     assert ml_registry.main(["--profile", "analytics"]) == 1
     assert "fab failed" in capsys.readouterr().err
+
+
+def test_ml_registry_rejects_profile_traversal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Profile traversal is rejected before reading configuration or calling Fabric.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    monkeypatch.setattr(ml_registry, "workspace_id_by_name", lambda _: pytest.fail("called"))
+    with pytest.raises(ValueError, match="invalid profile"):
+        ml_registry.load_config("../evil")
+    assert ml_registry.main(["--profile", "../evil"]) == 1
+    assert "invalid profile" in capsys.readouterr().err

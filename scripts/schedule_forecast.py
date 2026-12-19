@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -141,9 +140,12 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
 
     Returns:
         The parsed configuration mapping.
+
+    Raises:
+        ValueError: If the profile name is invalid.
+        OSError: If the profile TOML cannot be read.
     """
-    with (CONFIG_DIR / f"{profile}.toml").open("rb") as handle:
-        return tomllib.load(handle)
+    return fabric_config.load_config(profile, CONFIG_DIR)
 
 
 def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> dict[str, Any]:
@@ -393,7 +395,7 @@ def main(
         return 1
     try:
         config: dict[str, Any] = load_config(profile)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"cannot read profile config for {profile!r}: {exc}\n")
         return 1
     workspace: str = str(config.get("workspace", "")).strip()

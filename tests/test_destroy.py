@@ -113,6 +113,41 @@ def test_execute_does_not_report_absent_on_malformed_exists() -> None:
         destroy.execute(plan, runner=_runner([], exists_message="maybe"))
 
 
+def test_execute_propagates_a_rm_failure() -> None:
+    """A failed fab rm raises instead of reporting the workspace removed."""
+    seen: list[list[str]] = []
+    plan: Any = destroy.build_plan(profile="dataplatform", workspace="ws_dataplatform_dev")
+    with pytest.raises(destroy.fabric_cli.FabricError, match="fab failed"):
+        destroy.execute(plan, runner=_runner(seen, exists_message="true", rm_code=1))
+    assert any(cmd[1] == "rm" for cmd in seen)
+
+
+def test_main_returns_nonzero_on_rm_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Fabric failure during teardown exits 1 and reports the error.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def failing_execute(plan: destroy.DestroyPlan) -> dict[str, object]:
+        """Raise the simulated teardown failure.
+
+        Args:
+            plan: Validated teardown plan.
+
+        Returns:
+            Never returns; raises ``FabricError``.
+        """
+        raise destroy.fabric_cli.FabricError("rm failed")
+
+    monkeypatch.setattr(destroy, "execute", failing_execute)
+    assert destroy.main(["--workspace", "ws_dataplatform_dev", "--yes"]) == 1
+    assert "rm failed" in capsys.readouterr().err
+
+
 def test_execute_is_a_noop_when_absent() -> None:
     """An absent workspace removes nothing and exits cleanly."""
     seen: list[list[str]] = []

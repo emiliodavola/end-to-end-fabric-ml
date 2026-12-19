@@ -16,12 +16,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import fabric_cli
+import fabric_config
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -70,13 +70,16 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
     """Load ``conf/<profile>.toml``.
 
     Args:
-        profile: Value passed as ``profile``.
+        profile: Workspace profile name.
 
     Returns:
-        Result of ``load_config``.
+        The parsed configuration mapping.
+
+    Raises:
+        ValueError: If the profile name is invalid.
+        OSError: If the profile TOML cannot be read.
     """
-    with (CONFIG_DIR / f"{profile}.toml").open("rb") as handle:
-        return tomllib.load(handle)
+    return fabric_config.load_config(profile, CONFIG_DIR)
 
 
 def registry_settings(settings: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -284,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace_id: str = workspace_id_by_name(workspace)
         print(f"ML registry for {workspace}:")
         ensure_registry(f"{workspace}.Workspace", workspace_id, settings)
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     print("ML registry complete (idempotent).")

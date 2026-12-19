@@ -261,16 +261,69 @@ def test_ci_audits_app_group_and_limits_secret_scan_permissions() -> None:
 
 
 def test_deploy_workflow_triggers_and_permissions() -> None:
-    """The workflow deploys only main pushes/manual runs with read-only permissions."""
+    """The workflow runs after CI on main or manual dispatch with read-only permissions."""
     workflow: dict[str, Any] = _render_workflow()
     triggers: dict[str, Any] = workflow["on"]
     assert "pull_request" not in triggers
+    assert "push" not in triggers
     assert triggers["workflow_dispatch"] is None or triggers["workflow_dispatch"] == {}
-    push: dict[str, Any] = triggers["push"]
-    assert push["branches"] == ["main"]
-    paths: set[str] = set(push["paths"])
-    assert {
-        "app/**",
+    workflow_run: dict[str, Any] = triggers["workflow_run"]
+    assert workflow_run["workflows"] == ["CI"]
+    assert workflow_run["types"] == ["completed"]
+    assert workflow_run["branches"] == ["main"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    gate: dict[str, Any] = workflow["jobs"]["gate"]
+    assert gate["if"] == "github.ref == 'refs/heads/main'"
+    assert gate["permissions"] == {"actions": "read", "contents": "read"}
+    deploy: dict[str, Any] = workflow["jobs"]["deploy"]
+    assert deploy["needs"] == "gate"
+    assert "github.ref == 'refs/heads/main'" in str(deploy["if"])
+    assert "needs.gate.outputs.allowed == 'true'" in str(deploy["if"])
+
+
+def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
+    """The gate requires a successful CI push run on main and the deployable paths."""
+    workflow: dict[str, Any] = _render_workflow()
+    gate: dict[str, Any] = workflow["jobs"]["gate"]
+    steps: list[dict[str, Any]] = list(gate["steps"])
+    checkout: dict[str, Any] = next(
+        step for step in steps if str(step.get("name", "")).startswith("Check out")
+    )
+    assert checkout["with"]["ref"] == "${{ github.event.workflow_run.head_sha || github.sha }}"
+    assert checkout["with"]["fetch-depth"] == 2
+    assert checkout["with"]["persist-credentials"] is False
+    target: dict[str, Any] = next(
+        step for step in steps if "Resolve target commit" in str(step.get("name", ""))
+    )
+    assert target["env"]["WORKFLOW_RUN_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+    assert target["env"]["DISPATCH_SHA"] == "${{ github.sha }}"
+    decide: dict[str, Any] = next(
+        step for step in steps if "Decide whether" in str(step.get("name", ""))
+    )
+    env: dict[str, Any] = decide["env"]
+    assert env["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert env["RUN_CONCLUSION"] == "${{ github.event.workflow_run.conclusion }}"
+    assert env["RUN_EVENT"] == "${{ github.event.workflow_run.event }}"
+    assert env["RUN_BRANCH"] == "${{ github.event.workflow_run.head_branch }}"
+    assert (
+        env["RUN_HEAD_REPOSITORY"] == "${{ github.event.workflow_run.head_repository.full_name }}"
+    )
+    run: str = str(decide["run"])
+    assert 'if [ "$RUN_CONCLUSION" != "success" ]' in run
+    assert '[ "$RUN_EVENT" != "push" ]' in run
+    assert '[ "$RUN_BRANCH" != "main" ]' in run
+    assert '[ "$RUN_HEAD_REPOSITORY" != "$REPOSITORY" ]' in run
+    assert "allowed=false" in run
+    assert 'echo "allowed=$allowed" >> "$GITHUB_OUTPUT"' in run
+    assert "actions/workflows/ci.yml/runs" in run
+    assert "head_sha=${SHA}" in run
+    assert "event=push" in run
+    assert "branch=main" in run
+    assert 'if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]' in run
+    assert "git diff --name-only" in run
+    for pattern in (
+        "app/*",
         "scripts/dashboard.py",
         "Dockerfile",
         ".dockerignore",
@@ -279,9 +332,53 @@ def test_deploy_workflow_triggers_and_permissions() -> None:
         "pyproject.toml",
         "uv.lock",
         ".github/workflows/deploy-render.yml",
-    } <= paths
-    assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["concurrency"]["cancel-in-progress"] is False
+    ):
+        assert pattern in run
+
+
+def test_deploy_job_checks_out_the_gated_commit() -> None:
+    """The deploy job deploys exactly the commit approved by the gate."""
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = list(workflow["jobs"]["deploy"]["steps"])
+    checkout: dict[str, Any] = next(
+        step for step in steps if str(step.get("name", "")).startswith("Check out")
+    )
+    assert checkout["with"]["ref"] == "${{ needs.gate.outputs.commit }}"
+    assert checkout["with"]["persist-credentials"] is False
+    deploy: dict[str, Any] = next(
+        step for step in steps if "Trigger Render deploy" in str(step.get("name", ""))
+    )
+    assert deploy["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
+
+
+def test_ci_runs_tests_on_python_312_and_313_matrix() -> None:
+    """CI keeps the required check name and tests Python 3.12 and 3.13."""
+    ci: Any = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    checks: dict[str, Any] = ci["jobs"]["checks"]
+    assert checks["name"] == "Lint, type-check and test"
+    assert "strategy" not in checks
+    tests: dict[str, Any] = ci["jobs"]["tests"]
+    assert tests["name"] == "Test (Python ${{ matrix.python-version }})"
+    assert tests["strategy"]["fail-fast"] is False
+    assert tests["strategy"]["matrix"]["python-version"] == ["3.12", "3.13"]
+    assert tests["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+    steps: list[dict[str, Any]] = list(tests["steps"])
+    checkout: dict[str, Any] = next(
+        step for step in steps if str(step.get("name", "")).startswith("Check out")
+    )
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert SHA_PATTERN.match(checkout["uses"].split("@", 1)[1])
+    assert checkout["with"]["persist-credentials"] is False
+    setup: dict[str, Any] = next(
+        step for step in steps if str(step.get("name", "")) == "Install uv"
+    )
+    assert setup["uses"].startswith("astral-sh/setup-uv@")
+    assert SHA_PATTERN.match(setup["uses"].split("@", 1)[1])
+    run: str = "\n".join(str(step.get("run", "")) for step in steps)
+    assert "uv sync --frozen --group forecast --group app" in run
+    assert "uv run pytest" in run
 
 
 def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
@@ -289,7 +386,8 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     workflow: dict[str, Any] = _render_workflow()
     assert workflow["env"]["RENDER_CLI_VERSION"] == "v2.44.0"
     job: dict[str, Any] = workflow["jobs"]["deploy"]
-    assert job["if"] == "github.ref == 'refs/heads/main'"
+    assert job["needs"] == "gate"
+    assert "needs.gate.outputs.allowed == 'true'" in str(job["if"])
     steps: list[dict[str, Any]] = job["steps"]
     checkout: dict[str, Any] = next(
         step for step in steps if str(step.get("name", "")).startswith("Check out")
@@ -317,6 +415,7 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     assert '--commit "$COMMIT"' in deploy_run
     assert deploy["env"]["RENDER_API_KEY"] == "${{ secrets.RENDER_API_KEY }}"
     assert deploy["env"]["SRV"] == "${{ secrets.RENDER_SERVICE_ID }}"
+    assert deploy["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     failure_logs: dict[str, Any] = next(
         step for step in steps if "Dump recent logs" in str(step.get("name", ""))
     )
@@ -325,6 +424,14 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     workflow_text: str = WORKFLOW.read_text(encoding="utf-8")
     assert "KOYEB" not in workflow_text
     assert "service-instance-type" not in workflow_text
+
+
+def test_render_docs_record_ci_gate_and_disabled_state() -> None:
+    """The runbook records the CI gate and the workflow's disabled state."""
+    runbook: str = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert "workflow_run" in runbook
+    assert "disabled_manually" in runbook
+    assert "successful `CI` push run" in runbook or "successful CI push run" in runbook
 
 
 def test_render_docs_are_present() -> None:

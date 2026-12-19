@@ -1,8 +1,13 @@
 # Fabric ops wrappers. Install `just` first: https://github.com/casey/just
 #
+# Portable across Linux/macOS (POSIX `sh`) and Windows (`pwsh`). Recipes keep
+# shell-agnostic `uv run python ...` commands and `quote()` protects every
+# recipe argument on both shells.
+#
 # Confirm a teardown with the `--` separator:
 #   just destroy dataplatform ws_dataplatform_dev -- --yes
-set shell := ["pwsh", "-NoProfile", "-Command"]
+set shell := ["sh", "-cu"]
+set windows-shell := ["pwsh", "-NoProfile", "-Command"]
 set unstable
 set lists
 

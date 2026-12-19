@@ -23,6 +23,17 @@ def test_profile_root_is_under_fabric() -> None:
     assert deploy.profile_root("analytics") == deploy.ROOT / "fabric" / "analytics"
 
 
+def test_deploy_rejects_profile_traversal_before_path_access() -> None:
+    """Separators and traversal in a profile name are refused."""
+    for profile in ("../evil", "a/b", "a\\b", "..", "DataPlatform", ""):
+        with pytest.raises(ValueError, match="invalid profile"):
+            deploy.profile_root(profile)
+        with pytest.raises(ValueError, match="invalid profile"):
+            deploy.load_config(profile)
+    with pytest.raises(SystemExit, match="invalid profile"):
+        deploy.main(["--profile", "../evil"])
+
+
 def test_parse_types_splits_and_strips() -> None:
     """A comma-separated item-type list is split and trimmed."""
     assert deploy.parse_types(" Notebook , Lakehouse ") == ["Notebook", "Lakehouse"]

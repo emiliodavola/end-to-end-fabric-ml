@@ -62,16 +62,20 @@ just deploy analytics Notebook
 just deploy analytics Environment
 just status analytics
 just status-all
+just upload-configs dataplatform
+just maintenance dataplatform
 just destroy dataplatform ws_dataplatform_dev -- --yes
 just versions
 just test
 just lint
 ```
 
-This `justfile` uses PowerShell (`set shell := ["pwsh", ...]`), so the recipes target the Windows
-dev environment; the underlying `uv run ...` commands are portable. `ingest`, `replay` and `drill`
-are intentionally absent until their scripts exist; `tests/test_justfile.py` guards that every
-wrapped script exists.
+The `justfile` is portable: it uses POSIX `sh` on Linux/macOS (`set shell := ["sh", "-cu"]`) and
+`pwsh` on Windows (`set windows-shell := ["pwsh", "-NoProfile", "-Command"]`). Every recipe body
+stays shell-agnostic (`uv run ...`) and arguments pass through `quote()`; `tests/test_justfile.py`
+and the Ubuntu `Justfile recipes` CI job guard the recipes, wrapped scripts and quoting. `ingest`
+and `drill` are intentionally absent until their scripts exist; `scripts/replay.py` is a shared
+ledger helper, not a CLI recipe.
 
 ## Documentation
 
@@ -110,7 +114,10 @@ tuned with `raw_steps=675`.
 
 Report a vulnerability privately as described in [`SECURITY.md`](SECURITY.md). The repository runs
 gitleaks secret scanning (pre-commit and CI), `pip-audit` dependency auditing in CI, and Dependabot
-updates for `uv`, GitHub Actions and Docker; see [`docs/runbook.md`](docs/runbook.md#quality-tooling).
+updates for `uv`, GitHub Actions and Docker. GitHub secret scanning with push protection,
+Dependabot alerts and security updates are enabled, and the `main: require CI` ruleset requires
+both the `Lint, type-check and test` and `Secret scan` checks (verified via API on 2026-12-18);
+see [`docs/runbook.md`](docs/runbook.md#quality-tooling).
 
 ## License
 

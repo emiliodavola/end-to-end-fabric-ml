@@ -1,7 +1,10 @@
 # GitHub Actions validation for every pull request and main-branch push.
 #
 # The unit tests are offline: this workflow needs no Azure, Fabric, or repository
-# secret. Deployment to Fabric is a separate, not-yet-implemented workflow.
+# secret. The required `Lint, type-check and test` check stays on Python 3.12;
+# the `tests` matrix also runs the suite on Python 3.13. A `Justfile recipes`
+# job validates the portable justfile on Ubuntu. Deployment to Fabric is a
+# separate, not-yet-implemented workflow.
 name: CI
 
 on:
@@ -55,6 +58,66 @@ jobs:
         run: |
           uv run pip-audit
           uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps
+
+  tests:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install the locked environment (Python ${{ matrix.python-version }})
+        run: uv sync --frozen --group forecast --group app
+
+      - name: Test
+        run: uv run pytest
+
+  justfile:
+    name: Justfile recipes (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Validate the justfile recipes
+        run: |
+          set -euo pipefail
+          just --list
+          just --dry-run bootstrap
+          just --dry-run deploy
+          just --dry-run deploy analytics Notebook
+          just --dry-run status
+          just --dry-run status-all
+          just --dry-run upload-configs
+          just --dry-run maintenance
+          just --dry-run destroy
+          just --dry-run destroy dataplatform ws_dataplatform_dev
+          just --dry-run destroy-all
+          just --dry-run versions
+          just --dry-run test
+          just --dry-run lint
 
   app-tests:
     name: App dependency tests

@@ -115,12 +115,13 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-18 | Dataplatform status + config upload live (#180/#108) | Ran `scripts/upload_configs.py` for both profiles (9 dataplatform files incl. reference, 1 analytics `forecast.json`; all verified via `fab ls`) and republished the 9 dataplatform + 5 analytics notebooks from `feat/dataplatform-status-upload` (PR #188). `status.py --profile dataplatform --json` now reports manifest, ingest, validations, replay ledger/watermark/clock state and counts live. |
 | 2026-12-18 | Small-file control + Maintenance live (#180/#103) | Regenerated `fabric/dataplatform/parameter.yml` via `bootstrap.py` (includes Maintenance); uploaded all mapped configs/reference for both profiles; republished all 10 dataplatform notebooks (incl. `Maintenance`) and 5 analytics notebooks; republished `Forecast_Environment` (Full mode, 530.3s, elapsed logging verified); status live returns `NotFound`-absent optional maintenance summary as unknown. |
 | 2026-12-18 | Analytics pushdown + tested orchestration live (#181/#119/#127) | Republished `Forecast_Environment` with the new `fabric_forecast.orchestration` wheel (411.6s) then the 5 analytics notebooks from `feat/analytics-epic-181`; bootstrap was not needed (no new items/parameterization); status analytics still reports workspace/items/serving summary. No jobs executed. |
+| 2026-12-18 | CI, security and release gates (#183/#159/#158/#143) | `justfile` is portable (`sh` on Unix, `pwsh` on Windows) with an Ubuntu recipe-validation CI job; CI tests run on Python 3.12 and 3.13; `deploy-render.yml` is gated on a successful `CI` `workflow_run` and stays `disabled_manually`; GitHub secret scanning, push protection, Dependabot alerts/security updates and the `main: require CI` ruleset requiring `Lint, type-check and test` plus `Secret scan` were verified read-only via API. |
 
 ## Environment layout (current)
 
 ```text
 AGENTS.md           # agent conventions and hard rules
-.github/            # issue/PR templates and the GitHub Actions CI workflow
+.github/            # issue/PR templates, CI (Python 3.12/3.13, justfile, gitleaks) and CI-gated Render deploy workflow
 .gitignore
 .gitattributes      # EOL normalization
 .editorconfig       # editor defaults
@@ -129,7 +130,7 @@ pyproject.toml      # uv project, requires-python >=3.12 (pinned to 3.12)
 uv.lock             # committed lockfile
 .python-version     # 3.12
 .venv/              # local env (gitignored)
-justfile            # implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
+justfile            # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint; pending: ingest | drill
 conf/
   dataplatform.toml # capacity, workspace, folders, lakehouses, scheduling, dataplatform_status, uploads
   analytics.toml    # capacity, workspace, lakehouse, scheduling, status, uploads
@@ -207,12 +208,13 @@ app/
 Dockerfile          # Render Docker image (Python 3.12, ODBC 18, app dependency group)
 .dockerignore       # excludes secrets, generated configs and non-runtime files
 render.yaml         # Render free Docker web service Blueprint (#87)
-.github/workflows/deploy-render.yml  # pinned Render CLI deploy of the exact main commit
+.github/workflows/deploy-render.yml  # CI-gated pinned Render CLI deploy of the exact main commit (disabled_manually)
 odd/
   tasks/            # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
-                    # august-replay, bug-sweep, dashboard-refresh, dataplatform-profile,
-                    # dataplatform-reliability, full-teardown, gold-layer, hourly-forecast,
-                    # interval-calibration, monitoring, render-deployment, shared-tooling
+                    # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
+                    # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
+                    # hourly-forecast, interval-calibration, monitoring, render-deployment,
+                    # shared-tooling
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
 docs/               # documentation
   runbook.md        # this file
@@ -806,7 +808,12 @@ uv run python scripts/destroy_all.py --target fabric --yes   # Fabric only, no R
 keeps it retired); run this before the trial freeze on 2027-01-20 if you want to tear down
 cleanly rather than let services expire. It is never scheduled or run automatically.
 
-`just` wraps the implemented commands; `ingest`, `replay` and `drill` wait for their scripts:
+`just` wraps the implemented commands. The `justfile` is portable: POSIX `sh` on Linux/macOS
+(`set shell := ["sh", "-cu"]`), `pwsh` on Windows (`set windows-shell := ["pwsh", "-NoProfile",
+"-Command"]`), shell-agnostic `uv run ...` recipe bodies and `quote()` on every argument. The Ubuntu
+`Justfile recipes` CI job dry-runs every recipe and `tests/test_justfile.py` guards the platform
+contract. `ingest` and `drill` wait for their scripts; `scripts/replay.py` is a shared ledger
+helper, not a CLI recipe.
 
 ```powershell
 just --list
@@ -906,6 +913,17 @@ The current live service is the canonical URL `https://fabric-forecast-dashboard
 (health path `/_stcore/health`). The deploy workflow is paused manually (`gh workflow disable
 deploy-render.yml`; state `disabled_manually`) on 2026-12-18; re-enable it with
 `gh workflow enable deploy-render.yml` before the next dashboard deploy.
+
+The deploy workflow is gated on CI: its automatic trigger is a completed `CI` `workflow_run` for a
+push to `main`, and the `gate` job requires `conclusion == success`, `event == push`,
+`head_branch == main` and the same repository, then checks the tested commit's changed paths
+against the deploy paths (`app/**`, `scripts/dashboard.py`, `Dockerfile`, `.dockerignore`,
+`render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `uv.lock`,
+`.github/workflows/deploy-render.yml`). Manual dispatch on `main` also requires a completed
+successful `CI` push run for the exact commit (verified through the GitHub API with `actions: read`).
+The deploy job checks out and deploys the gated commit (`needs.gate.outputs.commit`); a commit whose
+CI failed cannot deploy. The workflow remains `disabled_manually` (verified 2026-12-18); enabling it
+stays a human decision.
 
 The complete, reproducible, field-by-field procedure — Azure service principal and Fabric
 workspace roles, exact Fabric SQL hosts, Render workspace/login/API key, Blueprint
@@ -1080,23 +1098,41 @@ rebuilds remains a documented follow-up.
   `pandas`, `scikit-learn`, `scipy`) until the Fabric Environment is deliberately updated.
 - **pre-commit** — runs ruff, check_conventions, gitleaks and hygiene hooks and blocks commits to `main`/`master`
 - **CI** — `.github/workflows/ci.yml` runs `uv sync --frozen --group forecast`, ruff check/format,
-  check_conventions, mypy, pytest and the dependency audit on every pull request and `main` push. An
-  `App dependency tests` job syncs `uv sync --frozen --group app` and runs the dashboard/Streamlit
-  tests without the forecast group; a `Secret scan` job covers the full history. It needs no
-  Azure/Fabric credentials.
+  check_conventions, mypy, pytest and the dependency audit on every pull request and `main` push.
+  The required `Lint, type-check and test` check stays on Python 3.12; a `Test (Python 3.12)`
+  / `Test (Python 3.13)` matrix (job `tests`) runs the full suite on both versions. A `Justfile
+  recipes (Ubuntu)` job installs pinned `just` 1.59.0 and dry-runs every recipe; an `App dependency
+  tests` job syncs `uv sync --frozen --group app` and runs the dashboard/Streamlit tests without the
+  forecast group; a `Secret scan` job covers the full history. It needs no Azure/Fabric credentials.
 - Config: `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) and `.pre-commit-config.yaml`.
 - `fabric/` is linted by ruff with per-file ignores (injected `spark`, the notebook metadata docstring,
   runtime-sensitive `datetime.UTC`); mypy still excludes it.
 
-### Public-release security settings (manual, GitHub UI)
+### Enforced GitHub security settings (verified 2026-12-18)
 
-The workflows cover secret scanning and dependency auditing, but these repository settings are not
-expressed in Git and must be enabled once:
+These repository settings are enforced on `emiliodavola/end-to-end-fabric-ml` (they are not expressed
+in Git; verification was read-only, without mutating settings):
 
-- **Secret scanning** and **Push protection** (Settings → Code security).
-- **Dependabot alerts** and **Dependabot security updates**.
-- Add the `Secret scan` check to the `main: require CI` ruleset; the ruleset currently requires only
-  `Lint, type-check and test`.
+- **Secret scanning** — enabled (`security_and_analysis.secret_scanning.status == "enabled"`).
+- **Push protection** — enabled
+  (`security_and_analysis.secret_scanning_push_protection.status == "enabled"`).
+- **Dependabot alerts** — enabled (`GET /repos/<owner>/<repo>/vulnerability-alerts` returns HTTP 204).
+- **Dependabot security updates** — enabled (`automated-security-fixes` returns
+  `{"enabled": true, "paused": false}`).
+- **Ruleset `main: require CI`** — id `28824092`, enforcement `active`, requires both
+  `Lint, type-check and test` and `Secret scan` on `main` (no bypass actors, no required approvals).
+
+Read-only evidence commands:
+
+```bash
+gh api repos/emiliodavola/end-to-end-fabric-ml --jq '.security_and_analysis'
+gh api repos/emiliodavola/end-to-end-fabric-ml/vulnerability-alerts
+gh api repos/emiliodavola/end-to-end-fabric-ml/automated-security-fixes
+gh api repos/emiliodavola/end-to-end-fabric-ml/rulesets/28824092
+```
+
+The Render deploy workflow stays `disabled_manually` (verified 2026-12-18); see the Render section
+above.
 
 ## Gotchas / lessons
 
@@ -1304,7 +1340,9 @@ expressed in Git and must be enabled once:
 - [x] Analytics consumer workspace `ws_analytics_dev` created with `ml` / `ops` folders and the schema-enabled `ml/lh_analytics` (2026-12-05)
 - [x] `Analytics_Smoke` read `ws_dataplatform_dev/lh_gold` cross-workspace, wrote `analytics_smoke` + `summary.json` (1,830,528 features, 262,816 hourly rows, 4 services)
 - [x] `Validate_Analytics` passed: services, per-service and total counts match; evidence in `docs/drills/2026-12-05-analytics-consumer.md`
-- [x] Ruleset `main: require CI` active: the `Lint, type-check and test` check is required on `main` (2026-12-05)
+- [x] Ruleset `main: require CI` active: the `Lint, type-check and test` check is required on `main` (2026-12-05); extended 2026-12-18 to also require `Secret scan`
+- [x] Security gates verified via read-only API: secret scanning + push protection enabled, Dependabot alerts + security updates enabled, ruleset requires both checks (2026-12-18)
+- [x] CI runs tests on Python 3.12 and 3.13 and validates the portable justfile on Ubuntu; Render deploy workflow gated on CI success and left `disabled_manually` (2026-12-18)
 - [x] `Forecast_Environment` published on Runtime 2.0 with the `fabric_forecast` wheel (2026-12-06)
 - [x] `Train_Forecast` smoke/calibration: `B_postcovid`/`xgb` v4, `forecast_calibration` 5,376 rows; experiment/model in `ml/registry` (2026-12-06)
 - [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
@@ -1326,8 +1364,9 @@ expressed in Git and must be enabled once:
 - [x] Generate `conf/manifest.csv`: 360/360 files present, 2019-02 → 2026-07 (~44.5 GiB raw).
 - [ ] Phase 0: verify scheduler overlap (no auto-serialization; lock/lease per D20) and benchmark 1/10 cycles.
 - [x] Merge the CI workflow (`.github/workflows/ci.yml`) and confirm a green run on `main` (run [47548442562](https://github.com/emiliodavola/end-to-end-fabric-ml/actions/runs/47548442562), 2026-12-05).
-- [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` check (no approvals, no bypass; 2026-12-05).
-- [ ] In the GitHub UI: enable secret scanning + push protection and Dependabot alerts/security updates, and add the `Secret scan` check to the `main: require CI` ruleset.
+- [x] Protect `main` with a ruleset that requires the `Lint, type-check and test` and `Secret scan` checks (no approvals, no bypass; extended 2026-12-18).
+- [x] Enable and verify secret scanning + push protection and Dependabot alerts/security updates via API, and add the `Secret scan` check to the `main: require CI` ruleset (2026-12-18).
+- [ ] Re-enable the CI-gated `deploy-render.yml` workflow (`gh workflow enable deploy-render.yml`) when the next dashboard deploy is intended; it remains `disabled_manually` (verified 2026-12-18).
 - [x] Add the `deploy` wrapper (`scripts/deploy.py`, create-or-update).
 - [x] Add `status` / `destroy` wrappers (`destroy` explicit and guarded; 2026-12-07).
 - [x] Declare the Fabric runtime with an **Environment item** (libraries pinned), separate from uv:

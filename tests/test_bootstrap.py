@@ -575,3 +575,234 @@ def test_load_config_uses_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     (tmp_path / "dataplatform.toml").write_text('workspace = "ws_test"\n', encoding="utf-8")
     monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
     assert bootstrap.load_config("dataplatform")["workspace"] == "ws_test"
+
+
+def test_load_config_and_main_reject_profile_traversal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Profile traversal is rejected before reading configuration or provisioning.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    monkeypatch.setattr(bootstrap, "api_values", lambda *args: pytest.fail("api called"))
+    with pytest.raises(ValueError, match="invalid profile"):
+        bootstrap.load_config("../evil")
+    assert bootstrap.main(["--profile", "../evil"]) == 1
+    assert "invalid profile" in capsys.readouterr().err
+
+
+def test_bootstrap_profile_orchestrates_provisioning_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace, folders, lakehouses, files, parameter file and registry run in order.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    events: list[str] = []
+    config: dict[str, Any] = _dataplatform_config()
+    config["source_workspace"] = "ws_source"
+    config["ml"] = {"folder": "ml/registry", "experiment": "demand", "model": "demand"}
+    monkeypatch.delenv("FABRIC_CAPACITY", raising=False)
+
+    def fake_load_config(profile: str = bootstrap.DEFAULT_PROFILE) -> dict[str, Any]:
+        """Return the orchestration fixture config.
+
+        Args:
+            profile: Workspace profile name.
+
+        Returns:
+            The fixture configuration mapping.
+        """
+        events.append(f"load_config:{profile}")
+        return config
+
+    def fake_api_values(*args: str) -> list[dict[str, Any]]:
+        """Return one Fabric capacity for deterministic selection.
+
+        Args:
+            *args: Fabric CLI API arguments.
+
+        Returns:
+            A single capacity entry.
+        """
+        events.append("api:capacities")
+        assert args == ("-X", "get", "capacities")
+        return _caps(("Trial", "FTL64"))
+
+    def fake_ensure_workspace(name: str, capacity: str) -> str:
+        """Record the workspace creation and return its CLI path.
+
+        Args:
+            name: Workspace display name.
+            capacity: Resolved capacity display name.
+
+        Returns:
+            The workspace CLI path.
+        """
+        events.append(f"workspace:{name}:{capacity}")
+        return f"{name}.Workspace"
+
+    def fake_ensure_folder(workspace_path: str, name: str) -> str:
+        """Record folder provisioning and return its CLI path.
+
+        Args:
+            workspace_path: Workspace CLI path.
+            name: Folder name.
+
+        Returns:
+            The folder CLI path.
+        """
+        events.append(f"folder:{name}")
+        assert workspace_path == "ws_dataplatform_dev.Workspace"
+        return f"{workspace_path}/{name}.Folder"
+
+    def fake_ensure_lakehouse(
+        workspace_path: str, name: str, folder: str, enable_schemas: bool
+    ) -> str:
+        """Record lakehouse provisioning and return its CLI path.
+
+        Args:
+            workspace_path: Workspace CLI path.
+            name: Lakehouse name.
+            folder: Parent folder name.
+            enable_schemas: Whether schemas are enabled.
+
+        Returns:
+            The lakehouse CLI path.
+        """
+        events.append(f"lakehouse:{name}:{folder}:{enable_schemas}")
+        assert workspace_path == "ws_dataplatform_dev.Workspace"
+        return f"{workspace_path}/{folder}.Folder/{name}.Lakehouse"
+
+    def fake_ensure_files_config(lakehouse_path: str) -> str:
+        """Record the Files/_config provisioning.
+
+        Args:
+            lakehouse_path: Lakehouse CLI path.
+
+        Returns:
+            The Files/_config path.
+        """
+        events.append(f"files_config:{lakehouse_path}")
+        return f"{lakehouse_path}/Files/_config"
+
+    def fake_ensure_files_reference(lakehouse_path: str) -> str:
+        """Record the Files/reference provisioning.
+
+        Args:
+            lakehouse_path: Lakehouse CLI path.
+
+        Returns:
+            The Files/reference path.
+        """
+        events.append(f"files_reference:{lakehouse_path}")
+        return f"{lakehouse_path}/Files/reference"
+
+    def fake_workspace_id_by_name(name: str) -> str:
+        """Return a deterministic workspace id.
+
+        Args:
+            name: Workspace display name.
+
+        Returns:
+            The fake workspace id.
+        """
+        events.append(f"workspace_id:{name}")
+        return "ws-id"
+
+    def fake_lakehouse_ids(workspace_id: str, names: list[str]) -> dict[str, str]:
+        """Return deterministic lakehouse ids.
+
+        Args:
+            workspace_id: Target workspace id.
+            names: Lakehouse display names.
+
+        Returns:
+            A mapping of lakehouse names to ids.
+        """
+        events.append(f"lakehouse_ids:{workspace_id}:{','.join(names)}")
+        return {"lh_bronze": "b", "lh_silver": "s", "lh_gold": "g"}
+
+    def fake_validate_source_workspace(settings: dict[str, Any]) -> str | None:
+        """Return the configured source workspace.
+
+        Args:
+            settings: Profile configuration mapping.
+
+        Returns:
+            The validated source workspace name.
+        """
+        events.append("validate_source")
+        assert settings["source_workspace"] == "ws_source"
+        return "ws_source"
+
+    def fake_write_parameter_file(
+        settings: dict[str, Any],
+        workspace_id: str,
+        lakehouses: dict[str, str],
+        profile: str = bootstrap.DEFAULT_PROFILE,
+    ) -> Path:
+        """Record the parameter file write.
+
+        Args:
+            settings: Profile configuration mapping.
+            workspace_id: Target workspace id.
+            lakehouses: Lakehouse id mapping.
+            profile: Workspace profile name.
+
+        Returns:
+            The fake parameter file path.
+        """
+        events.append(f"parameter_file:{profile}:{workspace_id}:{','.join(lakehouses)}")
+        return bootstrap.parameter_file(profile)
+
+    def fake_ensure_registry(
+        workspace_path: str, workspace_id: str, settings: dict[str, Any]
+    ) -> None:
+        """Record the ML registry provisioning call.
+
+        Args:
+            workspace_path: Workspace CLI path.
+            workspace_id: Target workspace id.
+            settings: The profile ``[ml]`` settings.
+        """
+        events.append(f"registry:{workspace_path}:{workspace_id}:{settings['folder']}")
+
+    monkeypatch.setattr(bootstrap, "load_config", fake_load_config)
+    monkeypatch.setattr(bootstrap, "api_values", fake_api_values)
+    monkeypatch.setattr(bootstrap, "ensure_workspace", fake_ensure_workspace)
+    monkeypatch.setattr(bootstrap, "ensure_folder", fake_ensure_folder)
+    monkeypatch.setattr(bootstrap, "ensure_lakehouse", fake_ensure_lakehouse)
+    monkeypatch.setattr(bootstrap, "ensure_files_config", fake_ensure_files_config)
+    monkeypatch.setattr(bootstrap, "ensure_files_reference", fake_ensure_files_reference)
+    monkeypatch.setattr(bootstrap, "workspace_id_by_name", fake_workspace_id_by_name)
+    monkeypatch.setattr(bootstrap, "lakehouse_ids", fake_lakehouse_ids)
+    monkeypatch.setattr(bootstrap, "validate_source_workspace", fake_validate_source_workspace)
+    monkeypatch.setattr(bootstrap, "write_parameter_file", fake_write_parameter_file)
+    monkeypatch.setattr(bootstrap, "ensure_registry", fake_ensure_registry)
+
+    assert bootstrap._bootstrap_profile("dataplatform") == 0
+    assert events == [
+        "load_config:dataplatform",
+        "api:capacities",
+        "workspace:ws_dataplatform_dev:Trial",
+        "folder:bronze",
+        "folder:silver",
+        "folder:gold",
+        "folder:ops",
+        "lakehouse:lh_bronze:bronze:True",
+        "files_config:ws_dataplatform_dev.Workspace/bronze.Folder/lh_bronze.Lakehouse",
+        "lakehouse:lh_silver:silver:True",
+        "files_config:ws_dataplatform_dev.Workspace/silver.Folder/lh_silver.Lakehouse",
+        "lakehouse:lh_gold:gold:True",
+        "files_config:ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse",
+        "files_reference:ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse",
+        "workspace_id:ws_dataplatform_dev",
+        "lakehouse_ids:ws-id:lh_bronze,lh_silver,lh_gold",
+        "validate_source",
+        "parameter_file:dataplatform:ws-id:lh_bronze,lh_silver,lh_gold",
+        "registry:ws_dataplatform_dev.Workspace:ws-id:ml/registry",
+    ]

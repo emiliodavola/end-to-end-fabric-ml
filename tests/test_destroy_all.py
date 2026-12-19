@@ -550,3 +550,79 @@ def test_main_execute_render_with_yes(
     report: dict[str, Any] = json.loads(output[output.index("{") :])
     assert report["render"]["service_removed"] is True
     assert f"render:delete:{SERVICE_ID}" in events
+
+
+def test_render_client_rejects_empty_token_and_invalid_retry_settings() -> None:
+    """The Render client refuses blank tokens and invalid retry settings."""
+    for token in ("", "   "):
+        with pytest.raises(ValueError, match="RENDER_API_KEY"):
+            destroy_all.RenderClient(token)
+    with pytest.raises(ValueError, match="retries"):
+        destroy_all.RenderClient("token", retries=0)
+    with pytest.raises(ValueError, match="backoff"):
+        destroy_all.RenderClient("token", backoff=-0.1)
+
+
+def test_render_client_rejects_malformed_ids_before_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Service and Blueprint IDs must carry their Render prefix before any HTTP call.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    calls: list[str] = []
+
+    def unexpected(method: str, path: str) -> tuple[int, Any]:
+        """Record an unexpected request and fail the test.
+
+        Args:
+            method: HTTP method.
+            path: API path.
+
+        Returns:
+            Never returns; raises ``AssertionError``.
+        """
+        calls.append(f"{method} {path}")
+        raise AssertionError(f"unexpected request: {method} {path}")
+
+    client: destroy_all.RenderClient = destroy_all.RenderClient("token")
+    monkeypatch.setattr(client, "_request", unexpected)
+    for bad_blueprint in ("srv-123", "../evil", "", "exs"):
+        with pytest.raises(destroy_all.RenderApiError, match="invalid Blueprint ID"):
+            client.disconnect_blueprint(bad_blueprint)
+    for bad_service in ("exs-123", "../evil", "", "srv"):
+        with pytest.raises(destroy_all.RenderApiError, match="invalid service ID"):
+            client.delete_service(bad_service)
+    assert calls == []
+
+
+def test_render_client_quotes_valid_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Valid IDs are URL-quoted so separators cannot escape the intended path.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    seen: list[str] = []
+
+    def fake_request(method: str, path: str) -> tuple[int, Any]:
+        """Record the API path and return a successful delete status.
+
+        Args:
+            method: HTTP method.
+            path: API path.
+
+        Returns:
+            A successful status and empty body.
+        """
+        seen.append(f"{method} {path}")
+        return 200, None
+
+    client: destroy_all.RenderClient = destroy_all.RenderClient("token")
+    monkeypatch.setattr(client, "_request", fake_request)
+    assert client.delete_service("srv-1/../x")
+    assert client.disconnect_blueprint("exs-1?x")
+    assert seen == [
+        "DELETE /services/srv-1%2F..%2Fx",
+        "DELETE /blueprints/exs-1%3Fx",
+    ]

@@ -28,7 +28,9 @@ reviewable. The PR template repeats this check. When the Fabric runtime, capacit
 or the Forecast Environment runtime changes, rerun `uv run python scripts/versions.py` and commit
 `conf/fabric-versions.json` and `docs/fabric-versions.md`.
 13. **Security checks are part of the gate.** gitleaks (pre-commit and CI) and `pip-audit` (CI) must
-    pass. Never bypass them, and never `git add -f` an ignored file (`.env`,
+    pass. The `main: require CI` ruleset requires both `Lint, type-check and test` and `Secret scan`;
+    GitHub secret scanning with push protection and Dependabot alerts/security updates are enabled.
+    Never bypass them, and never `git add -f` an ignored file (`.env`,
     `fabric/*/parameter.yml`, wheels).
 14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
     renamed, update the `justfile` and the documented commands in the same pull request;
@@ -45,7 +47,7 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 - Branch from `main` with a descriptive name (`feat/...`, `fix/...`, `docs/...`).
 - Keep PRs small and reviewable; ship tests and docs alongside the code.
 - Use Conventional Commit messages.
-- Enforcement: a repository ruleset on `main` requires the `Lint, type-check and test` CI check. Required reviews remain a convention until a second reviewer or bot exists. A rule in this file is a convention; the ruleset is the guard.
+- Enforcement: a repository ruleset on `main` requires both the `Lint, type-check and test` and `Secret scan` CI checks (verified 2026-12-18). Required reviews remain a convention until a second reviewer or bot exists. A rule in this file is a convention; the ruleset is the guard.
 
 ## Agent workflow
 
@@ -61,7 +63,7 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 
 ## Environment & tooling
 
-- **Python**: managed with **uv** (Python 3.12 locally). Use `uv add`, `uv sync --frozen --group forecast` (the group installs the forecast stack needed by the tests), `uv run`. Never `pip install` into the project.
+- **Python**: managed with **uv** (Python 3.12 locally; CI tests Python 3.12 and 3.13). Use `uv add`, `uv sync --frozen --group forecast` (the group installs the forecast stack needed by the tests), `uv run`. Never `pip install` into the project.
 - **Pre-commit hooks**: run `uv run pre-commit install` once after cloning. Hooks live in `.git/hooks` and are not cloned or committed, so every fresh clone must install them.
 - **Fabric CLI**: `fab` from `ms-fabric-cli`, pinned as a dev dependency; run with `uv run fab`. Zero-install fallback: `uvx --from ms-fabric-cli fab` (note: `uvx fab` resolves to the wrong package). It is also pre-installed in Fabric notebooks.
 - **Deployment library**: `fabric-cicd` is a project dependency, imported by the deploy scripts.
@@ -126,7 +128,7 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 ## Repository layout (current)
 
 ```text
-.github/       # CI (ruff/mypy/pytest + gitleaks + pip-audit) and Dependabot
+.github/       # CI (ruff/mypy/pytest, Python 3.12/3.13 matrix, justfile, gitleaks, pip-audit) and Dependabot
 LICENSE        # MIT
 SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
@@ -151,13 +153,14 @@ render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
-               # august-replay, bug-sweep, dashboard-refresh, dataplatform-profile,
-               # dataplatform-reliability, full-teardown, gold-layer, hourly-forecast,
-               # interval-calibration, monitoring, render-deployment, shared-tooling
+               # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
+               # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
+               # hourly-forecast, interval-calibration, monitoring, render-deployment,
+               # shared-tooling
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
-justfile       # implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
-               # pending: ingest | replay | drill
+justfile       # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
+               # pending: ingest | drill (replay.py is a library, not a CLI recipe)
 ```
 
 There is no `infra/` directory: the control plane is created by `scripts/bootstrap.py` (`fab` /
@@ -206,21 +209,24 @@ render blueprints validate render.yaml                    # Render CLI >= 2.35
 gh workflow run deploy-render.yml --ref main              # deploy dashboard to Render (needs secrets)
 ```
 
-`just` wrappers (install `just` first):
+`just` wrappers (install `just` first; POSIX `sh` on Linux/macOS, `pwsh` on Windows):
 
 ```bash
 just bootstrap|deploy|status|status-all|upload-configs|maintenance|destroy|destroy-all|versions|test|lint
 ```
 
-`ingest`, `replay` and `drill` wait for their scripts.
+`ingest` and `drill` wait for their scripts; `scripts/replay.py` is a shared ledger helper. The
+Ubuntu CI job validates every recipe with `just --dry-run`.
 
 ## Security
 
 - Least privilege for the service principal.
 - Secrets via environment/secret store, never in Git. `.env` and generated `fabric/*/parameter.yml`
   are gitignored.
-- Secret scanning: gitleaks in pre-commit (staged) and CI (full history); dependency audit:
-  `pip-audit` in CI; Dependabot opens monthly `uv` and `github-actions` updates.
+- Secret scanning: gitleaks in pre-commit (staged) and CI (full history); GitHub secret scanning
+  with push protection is enabled. Dependency audit: `pip-audit` in CI; Dependabot opens monthly
+  `uv`, `github-actions` and `docker` updates, and Dependabot alerts/security updates are enabled.
+  The `main: require CI` ruleset requires both `Lint, type-check and test` and `Secret scan`.
 - Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md); never open a public issue with
   an unpatched exploit.
 - Treat Fabric item definitions as code: review the diff before deploying.
