@@ -40,11 +40,15 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-default-groups --only-group app --no-install-project
 
 COPY --chown=appuser:appuser app ./app
+# The app-only sync skips the project install, but scripts/dashboard.py imports
+# the shared package; copy it onto PYTHONPATH instead of pulling fabric-cicd in.
+COPY --chown=appuser:appuser src/fabric_forecast ./src/fabric_forecast
 COPY --chown=appuser:appuser scripts/dashboard.py ./scripts/dashboard.py
 COPY --chown=appuser:appuser .streamlit/config.toml ./.streamlit/config.toml
 
 USER appuser
 ENV PATH="/app/.venv/bin:${PATH}" \
+    PYTHONPATH="/app/src" \
     HOME="/home/appuser"
 
 EXPOSE 8501

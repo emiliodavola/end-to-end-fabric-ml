@@ -147,7 +147,7 @@ scripts/       # bootstrap, deploy, manifest, window_config, ingest_helpers, qua
                # dashboard, evaluate_intervals, check_conventions
                # planned: ingest
 app/           # external Streamlit dashboard over the SQL endpoint
-Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group from uv.lock
+Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group + shared package
 .dockerignore  # excludes secrets, generated configs and non-runtime files
 render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)

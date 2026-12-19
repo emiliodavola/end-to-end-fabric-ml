@@ -260,7 +260,7 @@ intervals (`origin_bootstrap_v1`, 2026-12-16), the live Render dashboard
 Python 3.12/3.13 CI matrix and Ubuntu justfile validation, and the enforced GitHub security gates
 (secret scanning, push protection, Dependabot alerts/security updates and the ruleset requiring
 `Lint, type-check and test` plus `Secret scan`, verified 2026-12-18). The Render deploy workflow is
-CI-gated and remains `disabled_manually` (captured 2026-12-18).
+CI-gated and active (re-enabled 2026-12-18).
 
 ## 5. How this diagram was derived (code references)
 
