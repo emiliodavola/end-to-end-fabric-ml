@@ -118,7 +118,8 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-18 | Analytics pushdown + tested orchestration live (#181/#119/#127) | Republished `Forecast_Environment` with the new `fabric_forecast.orchestration` wheel (411.6s) then the 5 analytics notebooks from `feat/analytics-epic-181`; bootstrap was not needed (no new items/parameterization); status analytics still reports workspace/items/serving summary. No jobs executed. |
 | 2026-12-18 | CI, security and release gates (#183/#159/#158/#143) | `justfile` is portable (`sh` on Unix, `pwsh` on Windows) with an Ubuntu recipe-validation CI job; CI tests run on Python 3.12 and 3.13; `deploy-render.yml` is gated on a successful `CI` `workflow_run`; GitHub secret scanning, push protection, Dependabot alerts/security updates and the `main: require CI` ruleset requiring `Lint, type-check and test` plus `Secret scan` were verified read-only via API. |
 | 2026-12-18 | Render workflow reactivated + image package fix (#194) | Re-enabled `deploy-render.yml` after #193; the Render image now copies `src/fabric_forecast` onto `PYTHONPATH=/app/src` because `scripts/dashboard.py` imports `fabric_forecast.intervals`; the workflow resumes its CI-gated automatic deploy. |
-| 2026-12-18 | Notebooks minimal + shared logic (#191) | Moved all 168 notebook-local `def`/`class` declarations from the 15 Fabric notebooks into `src/fabric_forecast`; added `Dataplatform_Environment` and attached `Forecast_Environment` to all five analytics notebooks; `check_conventions.py` now rejects notebook-local definitions. Live Environment/notebook publish remains pending. |
+| 2026-12-18 | Notebooks minimal + shared logic (#191) | Moved all 168 notebook-local `def`/`class` declarations from the 15 Fabric notebooks into `src/fabric_forecast`; added `Dataplatform_Environment` and attached `Forecast_Environment` to all five analytics notebooks; `check_conventions.py` now rejects notebook-local definitions. |
+| 2026-12-19 | #191 live Fabric rollout + smoke | Bootstrapped both profiles; published `Dataplatform_Environment` (Full, 413.3s) and `Forecast_Environment` with the updated wheel (Full, 531.5s); republished all 10 data-platform and 5 analytics notebooks; `Enable_Bronze_CDF` and `Analytics_Smoke` Fabric jobs completed. |
 
 ## Environment layout (current)
 
@@ -378,8 +379,10 @@ The Environment item is `fabric/analytics/ml/Forecast_Environment.Environment/`:
 `fabric/dataplatform/ops/Dataplatform_Environment.Environment/` (Runtime 2.0, minimal shared
 pandas/numpy public pins, same built `fabric_forecast` wheel). All ten data-platform notebooks
 attach it; all five analytics notebooks attach `Forecast_Environment` through
-`environment_items`. `Dataplatform_Environment` is committed and configured, but its live
-Environment publish is still pending (see the #191 row in Current state).
+`environment_items`. `Dataplatform_Environment` was published in Full mode on 2026-12-19 (413.3s);
+`Forecast_Environment` was republished with the updated shared wheel the same day (531.5s). The
+`Enable_Bronze_CDF` (Data Platform) and `Analytics_Smoke` Fabric jobs completed against the
+published notebooks.
 
 Publish the Environment (Full mode through the staging/publish API; can take 20+ minutes):
 
@@ -1360,7 +1363,7 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
 - [x] Security gates verified via read-only API: secret scanning + push protection enabled, Dependabot alerts + security updates enabled, ruleset requires both checks (2026-12-18)
 - [x] CI runs tests on Python 3.12 and 3.13 and validates the portable justfile on Ubuntu; Render deploy workflow gated on CI success and re-enabled (2026-12-18)
 - [x] `Forecast_Environment` published on Runtime 2.0 with the `fabric_forecast` wheel (2026-12-06)
-- [x] #191 notebook functions refactor: all 15 notebooks have zero `def`/`class`; `fabric_forecast` is attached via `Dataplatform_Environment` and `Forecast_Environment`; `check_conventions.py` rejects notebook-local definitions; offline tests/checks pass; live Environment/notebook publish pending
+- [x] #191 notebook functions refactor: all 15 notebooks have zero `def`/`class`; `fabric_forecast` is attached via `Dataplatform_Environment` and `Forecast_Environment`; `check_conventions.py` rejects notebook-local definitions; offline tests/checks and the live Environment/notebook rollout with `Enable_Bronze_CDF` + `Analytics_Smoke` smoke jobs pass
 - [x] `Train_Forecast` smoke/calibration: `B_postcovid`/`xgb` v4, `forecast_calibration` 5,376 rows; experiment/model in `ml/registry` (2026-12-06)
 - [x] `Train_Forecast` full-budget (`SMOKE=False`): `B_postcovid`/`lgb` v6, `calibration_rows` 5,376, `status=ok` (2026-12-07)
 - [x] `Serve_Forecast`: 880 rows, `forecast_watermark` issued, idempotent rerun skipped, `lh_gold` shortcut and hourly schedule (2026-12-06)

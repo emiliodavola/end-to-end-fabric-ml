@@ -49,7 +49,7 @@ flowchart TB
   subgraph IP["Item plane"]
     NB["Notebooks (Fabric Git format)"]:::done
     ENV["Forecast_Environment: Runtime 2.0 + pinned Nixtla + wheel"]:::done
-    DPENV["Dataplatform_Environment: Runtime 2.0 + wheel (publish pending)"]:::partial
+    DPENV["Dataplatform_Environment: Runtime 2.0 + wheel"]:::done
   end
 
   CAP --> WS
