@@ -54,16 +54,18 @@ def test_failure_log_row_persists_status_and_reason() -> None:
         ingest_helpers.row_as_dict(row[:-1])
 
 
-def test_ingest_notebook_batches_log_and_records_failures() -> None:
-    """The notebook keeps bounded reads, one batched log write and failure rows."""
+def test_ingest_notebook_delegates_batching_and_failures_to_shared_adapter() -> None:
+    """The notebook delegates batched log writes and failure rows to shared code."""
     text: str = (
         ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
-    assert "def write_log_rows()" in text
-    assert "log_rows: list[tuple[object, ...]] = []" in text
-    assert "write_log_rows()" in text
-    assert ".limit(1).count() > 0" in text
-    assert ".limit(src_count + 1).count()" in text
-    assert "reason string" in text
-    assert '"failed"' in text
-    assert text.count("saveAsTable(LOG_TABLE)") == 1
+    adapter_text: str = (ROOT / "src/fabric_forecast/ingest_spark.py").read_text(encoding="utf-8")
+    assert "run_bronze_ingest" in text
+    assert "select_manifest" in text
+    assert "manifest coverage is incomplete" in text
+    assert "def " not in text
+    assert "LOG_SCHEMA" in adapter_text
+    assert "failure_log_row" in adapter_text
+    assert ".limit(1).count() > 0" in adapter_text
+    assert ".limit(src_count + 1)" in adapter_text
+    assert adapter_text.count("saveAsTable(log_table)") == 1

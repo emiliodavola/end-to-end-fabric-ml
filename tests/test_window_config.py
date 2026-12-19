@@ -12,6 +12,8 @@ import manifest
 import pytest
 import window_config
 
+from fabric_forecast import gold_common, gold_validate, validation
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 
 
@@ -96,3 +98,32 @@ def test_manifest_refuses_missing_rows_unless_overridden(
     assert manifest.main(["--out", str(output), "--allow-missing"]) == 1
     assert "missing" in output.read_text(encoding="utf-8")
     assert "missing=1" in capsys.readouterr().out
+
+
+def test_shared_gold_builder_reads_window_json_without_gold_json_months(
+    tmp_path: Path,
+) -> None:
+    """The migrated gold builder validates months from window.json, not gold.json.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    window_path: Path = tmp_path / "window.json"
+    window_path.write_text('{"start_month": "2024-01", "end_month": "2024-02"}\n', encoding="utf-8")
+    loaded: dict[str, Any] = gold_common.load_ingestion_window(str(window_path))
+    normalized: dict[str, Any] = validation.validate_gold_config({}, loaded)
+    assert (normalized["start_month"], normalized["end_month"]) == ("2024-01", "2024-02")
+    gold: dict[str, Any] = json.loads((ROOT / "conf" / "gold.json").read_text(encoding="utf-8"))
+    assert "start_month" not in gold
+    assert "end_month" not in gold
+
+
+def test_validate_gold_preserves_gold_json_window_fallback() -> None:
+    """Validate_Gold keeps its historical gold.json fallback rather than window.json."""
+    window: window_config.IngestionWindow = window_config.load_window()
+    gold: dict[str, Any] = json.loads((ROOT / "conf" / "gold.json").read_text(encoding="utf-8"))
+    resolved: dict[str, Any] = gold_validate.resolve_validation_config(gold)
+    assert (resolved["start_month"], resolved["end_month"]) == (
+        window.start_month,
+        window.end_month,
+    )

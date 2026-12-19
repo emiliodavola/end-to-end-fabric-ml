@@ -26,12 +26,13 @@ from typing import Any, Protocol
 
 import pandas as pd
 
-from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget
+from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
 from fabric_forecast.monitoring import (
     AlertPolicy,
     PromotionDecision,
     PromotionPolicy,
     aggregate_r_k,
+    attach_lag7_baseline,
     bootstrap_promotion_guard,
     build_monitoring_table,
     calibration_r0,
@@ -47,6 +48,7 @@ from fabric_forecast.reconcile import SERVICES, cross_sectional_frame
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import evaluate_reconciliation_levels, selection_ranking
 from fabric_forecast.series import (
+    assert_missing_hours,
     build_model_series,
     filter_for_metrics,
     impute_missing_hours,
@@ -2180,6 +2182,360 @@ def write_monitoring_table(
     )
 
 
+def run_train_forecast(
+    spark: SparkLike,
+    *,
+    config_path: str,
+    result_dir: str,
+    hourly_table: str,
+    experiment: str,
+    registered_model: str,
+    champion_alias: str,
+    baseline_table: str,
+    calibration_table: str,
+    interval_residuals_table: str,
+    smoke: bool,
+    logger: MlflowLogger,
+    client: MlflowClientLike,
+    flavor: ModelFlavor,
+    display_fn: Callable[[Any], None] | None = None,
+    now: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Run the hourly training notebook end to end and persist its summary.
+
+    Args:
+        spark: Spark session adapter.
+        config_path: Path to the forecast configuration JSON.
+        result_dir: Directory for ``summary.json``.
+        hourly_table: Gold hourly demand table.
+        experiment: MLflow experiment name.
+        registered_model: Registered model name.
+        champion_alias: Champion alias name.
+        baseline_table: Monitoring baseline table.
+        calibration_table: Legacy calibration table.
+        interval_residuals_table: Interval residual table.
+        smoke: Whether this is a smoke run.
+        logger: MLflow logging adapter.
+        client: MLflow registry client adapter.
+        flavor: MLforecast flavor adapter.
+        display_fn: Optional display callback for the selection report.
+        now: Optional decision timestamp override for tests.
+        finished_at: Optional finish timestamp override for tests.
+
+    Returns:
+        The training summary mapping.
+
+    Raises:
+        Exception: Re-raises the failure after persisting the failure summary.
+    """
+    summary_path: str = f"{result_dir}/summary.json"
+    try:
+        config: ForecastConfig = load_forecast_config(config_path)
+        budget: TuningBudget = config.tuning["smoke" if smoke else "full"]
+        gold: pd.DataFrame = (
+            spark.read.table(hourly_table).select("service", "pickup_hour", "trips").toPandas()
+        )
+        raw_series: pd.DataFrame = build_model_series(gold)
+        missing_counts: dict[str, int] = assert_missing_hours(
+            raw_series, max_missing_hours=config.max_missing_hours
+        )
+        print(f"missing hours by series: {missing_counts}")
+        history: pd.DataFrame = filter_for_metrics(raw_series)
+        history = cross_sectional_frame(
+            history.loc[:, ["unique_id", "ds", "y"]], value_cols=("y",)
+        ).rename(columns={"unique_id": "series"})
+        baseline_source: pd.DataFrame = attach_lag7_baseline(history)
+        selection: SelectionResult = run_selection(
+            config,
+            raw_series,
+            budget,
+            logger=logger,
+            experiment=experiment,
+            smoke=smoke,
+        )
+        if display_fn is not None:
+            display_fn(selection.report)
+        best: dict[str, Any] = selection.best
+        best_scheme_name: str = selection.best_scheme_name
+        best_family: str = selection.best_family
+        best_reconciliation: str = selection.best_reconciliation
+        best_selected: dict[str, Any] = selection.best_selected
+        fitted: ChampionFit = fit_champion(
+            raw_series,
+            config,
+            budget,
+            best=best,
+            best_selected=best_selected,
+        )
+        champion: Any = fitted.champion
+        champion_name: str = fitted.champion_name
+        weekly: bool = fitted.weekly
+        candidate_used: bool = fitted.candidate_used
+        train_and_val: pd.DataFrame = fitted.train_and_val
+        registration: RegistrationResult = register_champion(
+            champion,
+            train_and_val,
+            config,
+            champion_name=champion_name,
+            best=best,
+            best_scheme_name=best_scheme_name,
+            best_family=best_family,
+            best_reconciliation=best_reconciliation,
+            best_selected=best_selected,
+            weekly=weekly,
+            candidate_used=candidate_used,
+            smoke=smoke,
+            logger=logger,
+            flavor=flavor,
+            client=client,
+            registered_model=registered_model,
+        )
+        version: int | str = registration.version
+        candidate_uri: str = registration.candidate_uri
+        calibration: pd.DataFrame = registration.calibration
+        load_check_rows: int = registration.load_check_rows
+        run_id: str = registration.run_id
+        baseline: BaselineResult = build_baseline_rows(
+            raw_series,
+            baseline_source,
+            config,
+            scheme_name=best_scheme_name,
+            val_predictions=selection.val_predictions[(best_scheme_name, best_family)],
+            reconciliation=best_reconciliation,
+            version=version,
+            candidate_uri=candidate_uri,
+            run_id=run_id,
+        )
+        baseline_rows: pd.DataFrame = baseline.baseline_rows
+        write_baseline_table(spark, baseline_rows, table=baseline_table)
+        previous_summary: dict[str, Any] = load_summary_json(summary_path)
+        serving_block: dict[str, Any] = dict(previous_summary.get("champion") or {})
+        holdout: HoldoutResult = evaluate_august_holdout(
+            raw_series,
+            train_and_val,
+            baseline_source,
+            config,
+            champion,
+            champion_name=champion_name,
+            scheme_name=best_scheme_name,
+            best_scheme_name=best_scheme_name,
+            best_family=best_family,
+            candidate_uri=candidate_uri,
+            serving_block=serving_block,
+            version=version,
+            logger=logger,
+            client=client,
+            flavor=flavor,
+            registered_model=registered_model,
+        )
+        interval: IntervalCalibration = build_interval_calibration(
+            champion,
+            train_and_val,
+            config,
+            model_name=champion_name,
+            model_version=str(version),
+            run_id=run_id,
+            smoke=smoke,
+        )
+        if interval.gates is not None:
+            print(f"interval calibration gates: {json.dumps(interval.gates, default=str)}")
+        decision_time: datetime = now if now is not None else datetime.now(UTC)
+        candidate_block: dict[str, Any] = {
+            "scheme": best_scheme_name,
+            "family": best_family,
+            "reconciliation": best_reconciliation,
+            "selected_configuration": best_selected,
+            "final_refit_source": "selected_configuration",
+            "model": champion_name,
+            "weekly_lag": weekly,
+            "candidate_used": candidate_used,
+            "model_uri": candidate_uri,
+            "registered_version": version,
+            "run_id": run_id,
+            "val_r": baseline.candidate_r,
+        }
+        promotion: PromotionOutcome = apply_promotion_guard(
+            previous_summary=previous_summary,
+            candidate_block=candidate_block,
+            candidate_uri=candidate_uri,
+            challenger_r=holdout.challenger_r,
+            champion_r=holdout.champion_r,
+            dm_pvalue=holdout.dm_pvalue,
+            interval_gates=interval.gates,
+            version=version,
+            smoke=smoke,
+            holdout_available=holdout.holdout_available,
+            now=decision_time,
+            client=client,
+            registered_model=registered_model,
+            alias_name=champion_alias,
+        )
+        artifacts: IntervalArtifactsResult = persist_interval_artifacts(
+            spark,
+            calibration=calibration,
+            calibration_table=calibration_table,
+            promoted=promotion.decision.action == "promote",
+            interval=interval,
+            model_version=str(version),
+            result_dir=result_dir,
+            residuals_table=interval_residuals_table,
+        )
+        completed_at: datetime = finished_at if finished_at is not None else datetime.now(UTC)
+        summary: dict[str, Any] = build_training_summary(
+            config=config,
+            smoke=smoke,
+            best=best,
+            selected_configuration=best_selected,
+            best_reconciliation=best_reconciliation,
+            report=selection.report,
+            champion_block=promotion.champion_block,
+            candidate_block=candidate_block,
+            champion_prev=promotion.champion_prev,
+            promotion=promotion.promotion,
+            august_metrics=holdout.august_metrics,
+            load_check_rows=load_check_rows,
+            missing_counts=missing_counts,
+            calibration_rows=len(calibration),
+            calibration_written=artifacts.calibration_written,
+            baseline_rows=len(baseline_rows),
+            interval=interval,
+            artifacts=artifacts,
+            finished_at=completed_at,
+        )
+        write_summary_json(summary_path, summary)
+        print(json.dumps(summary, indent=2, default=str))
+        return summary
+    except Exception as exc:
+        failed_at: datetime = finished_at if finished_at is not None else datetime.now(UTC)
+        failure: dict[str, Any] = build_failure_summary(exc, finished_at=failed_at)
+        write_summary_json(summary_path, failure)
+        print(json.dumps(failure, indent=2, default=str))
+        raise
+
+
+def run_monitor_forecast(
+    spark: SparkLike,
+    *,
+    monitoring_schema: Any,
+    lookback_days: int,
+    delta: float,
+    consecutive: int,
+    hourly_table: str,
+    predictions_table: str,
+    monitoring_table: str,
+    baseline_table: str,
+    train_summary_path: str,
+    result_dir: str,
+    now: datetime | None = None,
+    run_id: str | None = None,
+    finished_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Run the hourly monitoring notebook end to end and persist its summary.
+
+    Args:
+        spark: Spark session adapter.
+        monitoring_schema: Spark schema for the empty first monitoring write.
+        lookback_days: Lookback window in days.
+        delta: Alert relative-error threshold.
+        consecutive: Consecutive breaches required for an alert.
+        hourly_table: Gold hourly demand table.
+        predictions_table: Serving predictions table.
+        monitoring_table: Monitoring output table.
+        baseline_table: Monitoring baseline table.
+        train_summary_path: Training summary path used for serving identity.
+        result_dir: Directory for ``summary.json``.
+        now: Optional evaluation timestamp override for tests.
+        run_id: Optional run identifier override for tests.
+        finished_at: Optional finish timestamp override for tests.
+
+    Returns:
+        The monitoring summary mapping.
+
+    Raises:
+        Exception: Re-raises the failure after persisting the failure summary.
+    """
+    summary_path: str = f"{result_dir}/summary.json"
+    try:
+        current: datetime = now if now is not None else datetime.now(UTC)
+        monitor_run_id: str = run_id if run_id is not None else str(uuid.uuid4())
+        identity: ServingIdentity = load_serving_identity(train_summary_path)
+        version: str = identity.registered_version
+        model_uri: str = identity.model_uri
+        loaded_predictions: LoadedPredictions = load_monitoring_predictions(
+            spark, table=predictions_table, lookback_days=lookback_days
+        )
+        predictions: pd.DataFrame = loaded_predictions.predictions
+        actuals: pd.DataFrame = load_monitoring_actuals(
+            spark, table=hourly_table, cutoff=loaded_predictions.cutoff
+        )
+        if actuals.empty:
+            raise ValueError("gold_demand_hourly has no finalized rows")
+        baseline_source: pd.DataFrame = attach_lag7_baseline(actuals)
+        if predictions.empty:
+            no_predictions: dict[str, Any] = build_monitoring_no_predictions_summary(
+                version=version,
+                model_uri=model_uri,
+                run_id=monitor_run_id,
+                now=current,
+            )
+            write_summary_json(summary_path, no_predictions)
+            print(json.dumps(no_predictions, indent=2, default=str))
+            return no_predictions
+        baseline: pd.DataFrame = load_monitoring_baseline(
+            spark, table=baseline_table, version=version
+        )
+        evaluation: MonitoringEvaluation = evaluate_monitoring_run(
+            predictions,
+            actuals,
+            baseline_source,
+            baseline,
+            lookback_days=lookback_days,
+            policy=AlertPolicy(delta=delta, consecutive=consecutive),
+            model_uri=model_uri,
+            run_id=monitor_run_id,
+            created_at=current,
+        )
+        write_monitoring_table(
+            spark,
+            evaluation.table,
+            schema=monitoring_schema,
+            table_name=monitoring_table,
+        )
+        table_exists: bool = bool(spark.catalog.tableExists(monitoring_table))
+        if evaluation.table.empty:
+            empty: dict[str, Any] = build_monitoring_no_windows_summary(
+                version=version,
+                model_uri=model_uri,
+                run_id=monitor_run_id,
+                predictions=evaluation.predictions,
+                actuals=actuals,
+                monitoring_table=table_exists,
+                finished_at=finished_at,
+            )
+            write_summary_json(summary_path, empty)
+            print(json.dumps(empty, indent=2, default=str))
+            return empty
+        summary: dict[str, Any] = build_monitoring_summary(
+            version=version,
+            model_uri=model_uri,
+            run_id=monitor_run_id,
+            evaluation=evaluation,
+            baseline=baseline,
+            monitoring_table=table_exists,
+            finished_at=finished_at,
+        )
+        write_summary_json(summary_path, summary)
+        print(json.dumps(summary, indent=2, default=str))
+        return summary
+    except Exception as exc:
+        failed_at: datetime = finished_at if finished_at is not None else datetime.now(UTC)
+        failure: dict[str, Any] = build_failure_summary(exc, finished_at=failed_at)
+        write_summary_json(summary_path, failure)
+        print(json.dumps(failure, indent=2, default=str))
+        raise
+
+
 __all__: list[str] = [
     "INTERVAL_RESIDUAL_SERVING_COLUMNS",
     "BaselineResult",
@@ -2220,7 +2576,9 @@ __all__: list[str] = [
     "persist_interval_artifacts",
     "production_model_exists",
     "register_champion",
+    "run_monitor_forecast",
     "run_selection",
+    "run_train_forecast",
     "select_serving_configuration",
     "serving_identity",
     "set_stage",

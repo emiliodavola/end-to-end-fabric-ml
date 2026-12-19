@@ -6,9 +6,15 @@
       "sku": "FTL64",
       "state": "Active"
     },
-    "environment": {
-      "name": "Forecast_Environment",
-      "runtime_version": "2.0"
+    "environments": {
+      "Dataplatform_Environment": {
+        "profile": "dataplatform",
+        "runtime_version": "2.0"
+      },
+      "Forecast_Environment": {
+        "profile": "analytics",
+        "runtime_version": "2.0"
+      }
     },
     "mlflow": "Fabric-managed (not exposed by the runtime settings)",
     "rest_api": "v1",

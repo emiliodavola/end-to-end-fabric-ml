@@ -11,6 +11,10 @@
 # META       "default_lakehouse": "00000000-0000-0000-0000-000000000000",
 # META       "default_lakehouse_name": "lh_bronze",
 # META       "default_lakehouse_workspace_id": "00000000-0000-0000-0000-000000000000"
+# META     },
+# META     "environment": {
+# META       "environmentId": "00000000-0000-0000-0000-000000000000",
+# META       "workspaceId": "00000000-0000-0000-0000-000000000000"
 # META     }
 # META   }
 # META }
@@ -32,55 +36,15 @@ import json
 
 from notebookutils import mssparkutils
 
+from fabric_forecast.cdf_spark import run_enable_bronze_cdf
+
 SCHEMA: str = "dbo"
 # Optional comma-separated extra tables (same lakehouse) to enable CDF on.
 EXTRA_TABLES: str = ""
 
-
-def bronze_tables() -> list[str]:
-    """Return the bronze_* tables present in the configured schema.
-
-    Returns:
-        The sorted, fully qualified table names, including EXTRA_TABLES.
-    """
-    names: list[str] = []
-    for table in spark.catalog.listTables(SCHEMA):
-        if table.name.startswith("bronze_"):
-            names.append(f"{SCHEMA}.{table.name}")
-    extras: list[str] = [name.strip() for name in EXTRA_TABLES.split(",") if name.strip()]
-    return sorted(set(names) | set(extras))
-
-
-def enable_cdf(table: str) -> bool:
-    """Enable CDF on one existing table and return whether it is now enabled.
-
-    Args:
-        table: Fully qualified table name.
-
-    Returns:
-        True when the table exists and its CDF table property reads as enabled.
-    """
-    if not spark.catalog.tableExists(table):
-        return False
-    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
-    rows = spark.sql(f"SHOW TBLPROPERTIES {table}").collect()
-    props: dict[str, str] = {row["key"]: row["value"] for row in rows}
-    return str(props.get("delta.enableChangeDataFeed", "")).lower() == "true"
-
-
-targets: list[str] = bronze_tables()
-if not targets:
-    raise RuntimeError(f"no bronze_* tables found in schema {SCHEMA}")
-
-results: dict[str, bool] = {table: enable_cdf(table) for table in targets}
-for table in targets:
-    print(f"{'OK  ' if results[table] else 'FAIL'} {table} CDF={results[table]}")
-
-missing: list[str] = [table for table in targets if not results[table]]
-if missing:
-    raise RuntimeError(f"CDF not enabled on: {missing}")
-report: dict[str, str] = {table: str(results[table]).lower() for table in targets}
-mssparkutils.notebook.exit(json.dumps({"delta.enableChangeDataFeed": report}, indent=2))
+mssparkutils.notebook.exit(
+    json.dumps(run_enable_bronze_cdf(spark, SCHEMA, EXTRA_TABLES), indent=2)
+)
 
 
 # METADATA ********************

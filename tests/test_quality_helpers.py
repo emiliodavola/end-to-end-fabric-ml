@@ -102,7 +102,7 @@ def test_cast_null_drift_uses_source_non_null_denominator() -> None:
 
 
 def test_notebooks_wire_the_configured_gates() -> None:
-    """The notebooks mirror the configured thresholds and remove sample literals."""
+    """The notebooks delegate configured thresholds and quality gates to shared code."""
     ingest_text: str = (
         ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
@@ -112,15 +112,28 @@ def test_notebooks_wire_the_configured_gates() -> None:
     validate_text: str = (
         ROOT / "fabric/dataplatform/ops/Validate_Silver.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
+    shared_ingest_spark: str = (ROOT / "src/fabric_forecast/ingest_spark.py").read_text(
+        encoding="utf-8"
+    )
+    shared_silver_spark: str = (ROOT / "src/fabric_forecast/silver_spark.py").read_text(
+        encoding="utf-8"
+    )
+    shared_silver: str = (ROOT / "src/fabric_forecast/silver.py").read_text(encoding="utf-8")
+    shared_quality: str = (ROOT / "src/fabric_forecast/quality.py").read_text(encoding="utf-8")
+    assert "parse_ingest_config" in ingest_text
+    assert "run_bronze_ingest" in ingest_text
     assert "max_cast_null_drift" in ingest_text
-    assert "cast-null drift" in ingest_text
-    assert "min_valid_rate" in silver_text
-    assert "max_unknown_zone_rate" in silver_text
-    assert "silver quality gate failed" in silver_text
+    assert "cast-null drift" in shared_ingest_spark
+    assert "parse_silver_build_config" in silver_text
+    assert "run_silver_build" in silver_text
+    assert "min_valid_rate" in shared_quality
+    assert "max_unknown_zone_rate" in shared_quality
+    assert "silver quality gate failed" in shared_quality
     assert 'SAMPLE_MONTH = "2026-07"' not in validate_text
     assert 'DUPLICATE_SERVICE = "green"' not in validate_text
-    assert 'validation.get("sample_month"' in validate_text
-    assert "duplicate_service" in validate_text
-    assert "validity_ok" in validate_text
-    assert "zone_quality_ok" in validate_text
-    assert "duplicates_ok" in validate_text
+    assert "parse_silver_validation_config" in validate_text
+    assert "run_silver_validation" in validate_text
+    assert "duplicate_service" in shared_silver
+    assert "duplicate_service" in shared_silver_spark
+    for check_name in ("validity_ok", "zone_quality_ok", "duplicates_ok"):
+        assert check_name in shared_silver

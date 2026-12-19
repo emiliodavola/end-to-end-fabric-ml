@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -61,17 +62,19 @@ def test_resolve_capacity_rejects_ambiguity_and_accepts_a_pin() -> None:
     assert versions.resolve_capacity(capacities, override="Paid")["sku"] == "F64"
 
 
-def test_environment_runtime_location_is_derived_from_profile_config() -> None:
-    """The Environment path comes from the configured profile environment name."""
+def test_environment_runtime_locations_cover_both_profiles() -> None:
+    """Every configured Environment is located from its profile config."""
     profiles: dict[str, Any] = {
         profile: versions.load_toml(ROOT / "conf" / f"{profile}.toml")
         for profile in versions.fabric_config.profile_names()
     }
-    path: Path
-    name: str
-    path, name = versions.environment_runtime_location(profiles)
-    assert name == "Forecast_Environment"
-    assert path == (
+    locations: dict[str, tuple[Path, str]] = versions.environment_runtime_locations(profiles)
+    assert sorted(locations) == ["Dataplatform_Environment", "Forecast_Environment"]
+    forecast_path: Path
+    forecast_profile: str
+    forecast_path, forecast_profile = locations["Forecast_Environment"]
+    assert forecast_profile == "analytics"
+    assert forecast_path == (
         ROOT
         / "fabric"
         / "analytics"
@@ -80,6 +83,76 @@ def test_environment_runtime_location_is_derived_from_profile_config() -> None:
         / "Setting"
         / "Sparkcompute.yml"
     )
+    dataplatform_path: Path
+    dataplatform_profile: str
+    dataplatform_path, dataplatform_profile = locations["Dataplatform_Environment"]
+    assert dataplatform_profile == "dataplatform"
+    assert dataplatform_path == (
+        ROOT
+        / "fabric"
+        / "dataplatform"
+        / "ops"
+        / "Dataplatform_Environment.Environment"
+        / "Setting"
+        / "Sparkcompute.yml"
+    )
+
+
+def test_environment_runtime_locations_reject_missing_environment(tmp_path: Path) -> None:
+    """A configured Environment without a Sparkcompute file is an error.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    fabric_root: Path = tmp_path / "fabric"
+    (fabric_root / "analytics").mkdir(parents=True)
+    profiles: dict[str, Any] = {
+        "analytics": {"parameterization": {"environment_name": "Forecast_Environment"}}
+    }
+    with pytest.raises(SystemExit, match=r"Environment Sparkcompute\.yml"):
+        versions.environment_runtime_locations(profiles, fabric_root)
+
+
+def test_environment_runtime_locations_reject_missing_second_profile(tmp_path: Path) -> None:
+    """A profile whose configured Environment is absent fails instead of being dropped.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    fabric_root: Path = tmp_path / "fabric"
+    setting: Path = (
+        fabric_root / "analytics" / "ml" / "Forecast_Environment.Environment" / "Setting"
+    )
+    setting.mkdir(parents=True)
+    (setting / "Sparkcompute.yml").write_text("runtime_version: 2.0\n", encoding="utf-8")
+    profiles: dict[str, Any] = {
+        "analytics": {"parameterization": {"environment_name": "Forecast_Environment"}},
+        "dataplatform": {"parameterization": {"environment_name": "Missing_Environment"}},
+    }
+    with pytest.raises(SystemExit, match=r"Missing_Environment|Sparkcompute"):
+        versions.environment_runtime_locations(profiles, fabric_root)
+
+
+def test_environment_runtime_locations_reject_duplicate_names(tmp_path: Path) -> None:
+    """Two profiles configuring the same Environment name are rejected.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    fabric_root: Path = tmp_path / "fabric"
+    for relative in (
+        Path("analytics") / "ml" / "Shared.Environment" / "Setting",
+        Path("dataplatform") / "ops" / "Shared.Environment" / "Setting",
+    ):
+        setting: Path = fabric_root / relative
+        setting.mkdir(parents=True)
+        (setting / "Sparkcompute.yml").write_text("runtime_version: 2.0\n", encoding="utf-8")
+    profiles: dict[str, Any] = {
+        "analytics": {"parameterization": {"environment_name": "Shared"}},
+        "dataplatform": {"parameterization": {"environment_name": "Shared"}},
+    }
+    with pytest.raises(SystemExit, match="duplicate Environment"):
+        versions.environment_runtime_locations(profiles, fabric_root)
 
 
 def test_main_returns_nonzero_on_fabric_error(
@@ -125,9 +198,15 @@ def test_render_markdown_has_the_fabric_sections() -> None:
                     "max_executors": "9",
                 }
             },
-            "environment": {
-                "name": "Forecast_Environment",
-                "runtime_version": "2.0",
+            "environments": {
+                "Dataplatform_Environment": {
+                    "profile": "dataplatform",
+                    "runtime_version": "2.0",
+                },
+                "Forecast_Environment": {
+                    "profile": "analytics",
+                    "runtime_version": "2.0",
+                },
             },
             "runtime_components": versions.RUNTIME_COMPONENTS["2.0"],
             "mlflow": "Fabric-managed (not exposed by the runtime settings)",
@@ -139,9 +218,29 @@ def test_render_markdown_has_the_fabric_sections() -> None:
     assert "# Fabric platform versions" in text
     assert "FTL64" in text
     assert "Runtime components" in text
+    assert "## Environments" in text
+    assert "Dataplatform_Environment" in text
     assert "Forecast_Environment" in text
     assert "Fabric-managed" in text
     assert "environment.yml" in text
+
+
+def test_committed_manifest_lists_both_environments() -> None:
+    """The committed version snapshot documents both configured Environments."""
+    manifest: Any = json.loads((ROOT / "conf" / "fabric-versions.json").read_text(encoding="utf-8"))
+    environments: dict[str, Any] = manifest["fabric"]["environments"]
+    assert sorted(environments) == ["Dataplatform_Environment", "Forecast_Environment"]
+    assert environments["Dataplatform_Environment"] == {
+        "profile": "dataplatform",
+        "runtime_version": "2.0",
+    }
+    assert environments["Forecast_Environment"] == {
+        "profile": "analytics",
+        "runtime_version": "2.0",
+    }
+    markdown: str = (ROOT / "docs" / "fabric-versions.md").read_text(encoding="utf-8")
+    assert "Dataplatform_Environment" in markdown
+    assert "Forecast_Environment" in markdown
 
 
 def test_comparable_ignores_volatile_fields() -> None:

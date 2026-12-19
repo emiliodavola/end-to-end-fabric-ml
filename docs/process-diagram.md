@@ -23,7 +23,7 @@ Read from `scripts/bootstrap.py` and `scripts/deploy.py`. Bootstrap is idempoten
 provisions workspace → folders → schema-enabled lakehouses → `Files/_config` (+
 `Files/reference` in gold) → generated `parameter.yml` → ML registry. Deploy is
 `fabric-cicd` create-or-update from `fabric/<profile>/`, and stages the `fabric_forecast`
-wheel into the Environment.
+wheel into each profile's Environment.
 
 ```mermaid
 flowchart TB
@@ -49,6 +49,7 @@ flowchart TB
   subgraph IP["Item plane"]
     NB["Notebooks (Fabric Git format)"]:::done
     ENV["Forecast_Environment: Runtime 2.0 + pinned Nixtla + wheel"]:::done
+    DPENV["Dataplatform_Environment: Runtime 2.0 + wheel (publish pending)"]:::partial
   end
 
   CAP --> WS
@@ -63,7 +64,9 @@ flowchart TB
   PAR --> DEP
   DEP --> NB
   DEP --> ENV
+  DEP --> DPENV
   ENV --> NB
+  DPENV --> NB
   MAN --> NB
   REF --> NB
 
@@ -273,5 +276,5 @@ CI-gated and active (re-enabled 2026-12-18).
 | Train / Serve / Monitor | `fabric/analytics/ml/{Train_Forecast,Serve_Forecast,Monitor_Forecast}.Notebook/notebook-content.py` |
 | Scheduling | `scripts/schedule_forecast.py` |
 | Consumption | `scripts/dashboard.py`, `scripts/evaluate_intervals.py`, `app/streamlit_app.py` |
-| Environment | `fabric/analytics/ml/Forecast_Environment.Environment/{Setting/Sparkcompute.yml,Libraries/PublicLibraries/environment.yml}` |
+| Environment | `fabric/analytics/ml/Forecast_Environment.Environment/{Setting/Sparkcompute.yml,Libraries/PublicLibraries/environment.yml}`, `fabric/dataplatform/ops/Dataplatform_Environment.Environment/{Setting/Sparkcompute.yml,Libraries/PublicLibraries/environment.yml}` |
 | Ops | `scripts/status.py`, `scripts/destroy.py`, `justfile` |

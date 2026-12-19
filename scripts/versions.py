@@ -2,7 +2,7 @@
 
 The script queries the live control plane (capacity SKU/region and each
 workspace's Spark runtime) and combines it with the declared Fabric runtime of
-the ``Forecast_Environment`` item. It writes a machine-readable
+the configured Environment items. It writes a machine-readable
 ``conf/fabric-versions.json`` and a human-readable ``docs/fabric-versions.md``.
 
 It intentionally focuses on **Fabric platform** versions. Repository pins
@@ -220,24 +220,25 @@ def workspace_runtimes(
     return result
 
 
-def environment_runtime_location(
+def environment_runtime_locations(
     profiles: Mapping[str, Mapping[str, Any]],
     fabric_root: Path | None = None,
-) -> tuple[Path, str]:
-    """Locate the configured Environment runtime file from profile configs.
+) -> dict[str, tuple[Path, str]]:
+    """Locate every configured Environment runtime file from profile configs.
 
     Args:
         profiles: Loaded profile configurations.
         fabric_root: Optional Fabric item-definition root.
 
     Returns:
-        ``(sparkcompute_path, environment_name)``.
+        Mapping from Environment name to ``(sparkcompute_path, profile)``.
 
     Raises:
-        SystemExit: If zero or multiple matching Environment items are found.
+        SystemExit: If no configured Environment item is found or two profiles
+            configure the same Environment name.
     """
     root: Path = fabric_config.FABRIC_ROOT if fabric_root is None else fabric_root
-    matches: list[tuple[Path, str]] = []
+    locations: dict[str, tuple[Path, str]] = {}
     for profile, config in profiles.items():
         parameterization: Any = config.get("parameterization", {})
         if not isinstance(parameterization, Mapping):
@@ -246,19 +247,28 @@ def environment_runtime_location(
         if not environment_name:
             continue
         profile_dir: Path = fabric_config.profile_root(profile, root)
-        if not profile_dir.is_dir():
-            continue
-        for environment_dir in sorted(profile_dir.rglob(f"{environment_name}.Environment")):
-            sparkcompute: Path = environment_dir / "Setting" / "Sparkcompute.yml"
-            if environment_dir.is_dir() and sparkcompute.is_file():
-                matches.append((sparkcompute, environment_name))
-    if len(matches) != 1:
-        found: str = ", ".join(str(path) for path, _ in matches) or "none"
-        raise SystemExit(
-            "expected exactly one configured Environment Sparkcompute.yml, "
-            f"found {len(matches)}: {found}"
-        )
-    return matches[0]
+        matches: list[tuple[Path, Path]] = []
+        if profile_dir.is_dir():
+            for environment_dir in sorted(profile_dir.rglob(f"{environment_name}.Environment")):
+                sparkcompute: Path = environment_dir / "Setting" / "Sparkcompute.yml"
+                if environment_dir.is_dir() and sparkcompute.is_file():
+                    matches.append((sparkcompute, environment_dir))
+        if not matches:
+            raise SystemExit(
+                f"configured Environment {environment_name!r} for profile {profile!r} "
+                "has no Environment Sparkcompute.yml"
+            )
+        resolved_path: Path = matches[0][0]
+        if environment_name in locations:
+            previous_profile: str = locations[environment_name][1]
+            raise SystemExit(
+                f"duplicate Environment {environment_name!r} configured by profiles "
+                f"{previous_profile!r} and {profile!r}"
+            )
+        locations[environment_name] = (resolved_path, str(profile))
+    if not locations:
+        raise SystemExit("expected at least one configured Environment Sparkcompute.yml, found 0")
+    return locations
 
 
 def build_manifest() -> dict[str, Any]:
@@ -277,20 +287,26 @@ def build_manifest() -> dict[str, Any]:
         override=os.environ.get("FABRIC_CAPACITY"),
     )
     runtimes: dict[str, dict[str, str]] = workspace_runtimes(profiles)
-    environment_path: Path
-    environment_name: str
-    environment_path, environment_name = environment_runtime_location(profiles)
-    environment_runtime: str = parse_runtime_version(environment_path)
+    locations: dict[str, tuple[Path, str]] = environment_runtime_locations(profiles)
+    environments: dict[str, dict[str, str]] = {
+        name: {
+            "profile": profile,
+            "runtime_version": parse_runtime_version(path),
+        }
+        for name, (path, profile) in sorted(locations.items())
+    }
+    environment_runtimes: set[str] = {info["runtime_version"] for info in environments.values()}
+    environment_runtime: str = (
+        next(iter(environment_runtimes)) if len(environment_runtimes) == 1 else ""
+    )
+    runtime_components: dict[str, str] = RUNTIME_COMPONENTS.get(environment_runtime, {})
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "fabric": {
             "capacity": capacity,
             "workspaces": runtimes,
-            "environment": {
-                "name": environment_name,
-                "runtime_version": environment_runtime,
-            },
-            "runtime_components": RUNTIME_COMPONENTS.get(environment_runtime, {}),
+            "environments": environments,
+            "runtime_components": runtime_components,
             "mlflow": "Fabric-managed (not exposed by the runtime settings)",
             "rest_api": "v1",
         },
@@ -313,7 +329,7 @@ def render_markdown(manifest: Mapping[str, Any]) -> str:
     fabric: Mapping[str, Any] = manifest.get("fabric", {})
     capacity: Mapping[str, Any] = fabric.get("capacity", {})
     runtimes: Mapping[str, Any] = fabric.get("workspaces", {})
-    environment: Mapping[str, Any] = fabric.get("environment", {})
+    environments: Mapping[str, Any] = fabric.get("environments", {})
     components: Mapping[str, Any] = fabric.get("runtime_components", {})
     lines: list[str] = [
         "# Fabric platform versions",
@@ -349,21 +365,29 @@ def render_markdown(manifest: Mapping[str, Any]) -> str:
             "",
             "Source: [Fabric runtime](https://learn.microsoft.com/en-us/fabric/data-engineering/runtime).",
             "",
-            "## Forecast Environment",
+            "## Environments",
             "",
-            "| Field | Value |",
-            "|---|---|",
-            f"| Name | `{environment.get('name', '')}` |",
-            f"| Spark runtime | `{environment.get('runtime_version', '')}` |",
+            "| Environment | Profile | Spark runtime |",
+            "|---|---|---|",
+        ]
+    )
+    for name, info in sorted(environments.items()):
+        lines.append(
+            f"| `{name}` | `{info.get('profile', '')}` | `{info.get('runtime_version', '')}` |"
+        )
+    lines.extend(
+        [
             "",
             f"- MLflow: {fabric.get('mlflow', '')}",
             f"- Fabric REST API: `{fabric.get('rest_api', '')}`",
             "",
             "## Repository pins (not duplicated here)",
             "",
-            "The forecast library pins are declared in the Forecast Environment item's",
-            "`Libraries/PublicLibraries/environment.yml`;",
-            "the local toolchain and wheel version are declared in `pyproject.toml`/`uv.lock`.",
+            "The Environment library pins are declared in each Environment item's",
+            "`Libraries/PublicLibraries/environment.yml`: `Forecast_Environment` pins the",
+            "full closure in `conf/forecast-requirements.lock`, while",
+            "`Dataplatform_Environment` pins only the shared numpy/pandas runtime. The",
+            "local toolchain and wheel version are declared in `pyproject.toml`/`uv.lock`.",
             "",
             "## Sources",
             "",

@@ -1,0 +1,12 @@
+{
+    "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+    "metadata": {
+        "type": "Environment",
+        "displayName": "Dataplatform_Environment",
+        "description": "Shared fabric_forecast wheel and Runtime 2.0 for the Data Platform notebooks."
+    },
+    "config": {
+        "version": "2.0",
+        "logicalId": "6c2f8e41-9a73-4d5b-b1e4-3f7a2c9d8e50"
+    }
+}

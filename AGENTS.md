@@ -19,7 +19,7 @@ A proof of concept for an **end-to-end supervised machine learning system on Mic
 7. **Never commit to `main`.** All changes go through a pull request — no direct pushes to `main`, even for "small" changes.
 8. **Docstrings are mandatory.** Every module, class, and function (public or private) has a docstring describing its purpose, arguments, and return value. This applies to scripts, tests, and the Python code inside Fabric notebook definitions (`notebook-content.py` / `notebook-content.ipynb`).
 9. **Annotate at declaration: `name: type = value`.** Every assigned name — module constant, class attribute, parameter, local — carries an explicit type, with the default value where one applies. Every function declares its return type. This applies to scripts, tests, and notebook code.
-   Rules 8-9 are enforced by `scripts/check_conventions.py` in pre-commit and CI; notebook local-variable annotations are a documented tooling gap (see `docs/runbook.md#quality-tooling`).
+   Rules 8-9 and 15 are enforced by `scripts/check_conventions.py` in pre-commit and CI. Fabric notebooks are minimal entrypoints (no local `def`/`class`); see `docs/runbook.md#quality-tooling`.
 10. **Every issue and pull request has an assignee.** Do not open an issue or a PR without one.
 11. **Non-trivial changes start with an issue.** Open an issue first and reference it from the pull request with `Closes #N`, but only when the PR actually completes the issue: GitHub parses the phrase even inside a negative sentence (a body that says "this PR does not close #35" closes #35). Trivial changes (typos, formatting, docs wording, dependency bumps) may open a pull request directly.
 12. **Documentation stays aligned with state.** Any change that affects the current state, a command, a resource, a verified milestone, the item/deployment format, or a decision must update the matching document in the same pull request: `docs/runbook.md` (current state, verified commands, gotchas, next steps), `README.md` (user-facing status), `docs/architecture-decisions.md` (decisions and target layout), and `docs/fabric-item-deployment.md`
@@ -35,11 +35,7 @@ or the Forecast Environment runtime changes, rerun `uv run python scripts/versio
 14. **Keep the command surface in sync.** When a script, command or recipe is added, removed or
     renamed, update the `justfile` and the documented commands in the same pull request;
     `tests/test_justfile.py` guards that every wrapped script exists.
-15. **No functions or classes in Fabric notebooks.** Keep `fabric/**/notebook-content.py` as thin
-    parameters, imports and top-level entrypoints; shared helpers, business logic and adapters
-    belong in `src/fabric_forecast` (or another shared wheel), not in the notebook. Do not add
-    `def` or `class` declarations to a notebook. Existing notebook-local definitions are tracked
-    for migration in #191; `scripts/check_conventions.py` enforcement will land with that refactor.
+15. **Minimal notebooks; reusable code in `src/`.** Fabric notebooks (`fabric/**/notebook-content.py`) must stay minimalist: parameters, imports, configuration and top-level calls that execute shared code. All reusable helpers, business logic, validation and adapters belong in `src/fabric_forecast` (or another shared wheel), never as `def` or `class` declarations in a notebook. `scripts/check_conventions.py` rejects notebook-local definitions with no exceptions.
 
 ## Git workflow
 
@@ -133,7 +129,8 @@ LICENSE        # MIT
 SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
                # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
-               # dataplatform/ops: Validate_Gold, Prepare_Replay, Replay_Month
+               # dataplatform/ops: Validate_Gold, Prepare_Replay, Replay_Month,
+               #                   Dataplatform_Environment.Environment
                # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
                #               Monitor_Forecast, Forecast_Environment.Environment, ml/registry
                #               (demand.MLExperiment / demand.MLModel)
@@ -151,12 +148,12 @@ Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group + shared p
 .dockerignore  # excludes secrets, generated configs and non-runtime files
 render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
-src/fabric_forecast/  # shared forecast library, built into the pure-Python wheel
+src/fabric_forecast/  # shared forecast and data-platform library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
                # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
                # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
                # hourly-forecast, interval-calibration, monitoring, render-deployment,
-               # shared-tooling
+               # shared-tooling, notebook-functions-refactor
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
 docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
 justfile       # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint

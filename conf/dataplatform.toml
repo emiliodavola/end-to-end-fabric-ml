@@ -26,6 +26,19 @@ lh_gold = "gold"
 [parameterization]
 workspace_name_source = "ws_dataplatform_dev"
 workspace_name_items = ["Build_Silver", "Validate_Silver", "Build_Gold", "Validate_Gold", "Replay_Month", "Validate_Replay", "Maintenance"]
+environment_name = "Dataplatform_Environment"
+environment_items = [
+  "Ingest_Bronze",
+  "Build_Silver",
+  "Validate_Silver",
+  "Enable_Bronze_CDF",
+  "Build_Gold",
+  "Validate_Gold",
+  "Prepare_Replay",
+  "Replay_Month",
+  "Validate_Replay",
+  "Maintenance",
+]
 
 [parameterization.lakehouse_items]
 lh_bronze = ["Ingest_Bronze", "Enable_Bronze_CDF", "Prepare_Replay", "Replay_Month", "Validate_Replay"]

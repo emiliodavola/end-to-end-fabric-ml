@@ -1,0 +1,4 @@
+dependencies:
+  - pip:
+      - numpy==2.5.5
+      - pandas==2.3.3

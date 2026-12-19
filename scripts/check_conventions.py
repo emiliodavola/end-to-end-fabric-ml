@@ -1,20 +1,20 @@
-"""Check the repository against AGENTS.md rules 8-9.
+"""Check the repository against AGENTS.md rules 8-9 and 15.
 
 Rule 8 requires a docstring for every module, class and function (public or
 private), including ``Args`` and ``Returns`` sections when applicable. Rule 9
 requires type annotations for every assigned name and every function return.
+Rule 15 requires Fabric notebooks to be minimal entrypoints: parameters,
+imports, configuration and top-level calls, with no function or class
+definitions.
 
 The checker parses Python source with :mod:`ast` and reports violations as
 ``path:line: message``. It covers ``scripts/``, ``src/``, ``tests/``, ``app/``
 and Fabric notebook definitions (``fabric/**/notebook-content.py``).
 
-Fabric notebook definitions are excluded from local-variable annotation checks:
-the serialized files are not importable modules, mypy excludes ``fabric/`` and
-the notebook source cannot be type-checked end to end yet. Function
-signatures, return types and docstrings are checked for notebooks; the local
-variable gap is tracked for a future notebook-aware type-checking workflow.
-Lambda parameters cannot carry annotations in Python syntax and are out of
-scope.
+Fabric notebook definitions are checked for annotated top-level assignments
+and rejected if they declare any function, async function or class. Function
+signature/docstring checks apply to regular Python modules. Lambda parameters
+cannot carry annotations in Python syntax and are out of scope.
 """
 
 from __future__ import annotations
@@ -239,7 +239,20 @@ def check_file(path: Path, root: Path = ROOT) -> list[str]:
     except SyntaxError as exc:
         return [f"{relative}:{exc.lineno or 1}: syntax error: {exc.msg}"]
     notebook: bool = _is_notebook(path)
-    if not notebook and not ast.get_docstring(tree):
+    if notebook:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                errors.append(
+                    f"{relative}:{node.lineno}: notebook must not define function {node.name}"
+                )
+            elif isinstance(node, ast.ClassDef):
+                errors.append(
+                    f"{relative}:{node.lineno}: notebook must not define class {node.name}"
+                )
+            if isinstance(node, SCOPE_NODES):
+                _check_assignments(node, relative, errors, check_locals=False)
+        return sorted(errors)
+    if not ast.get_docstring(tree):
         errors.append(f"{relative}:1: module has no docstring")
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
@@ -248,7 +261,7 @@ def check_file(path: Path, root: Path = ROOT) -> list[str]:
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_function(node, relative, errors)
         if isinstance(node, SCOPE_NODES):
-            _check_assignments(node, relative, errors, check_locals=not notebook)
+            _check_assignments(node, relative, errors, check_locals=True)
     return errors
 
 
@@ -277,7 +290,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         Parsed arguments.
     """
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
-        description="Check AGENTS.md rules 8-9 docstrings and annotations."
+        description="Check AGENTS.md rules 8-9 docstrings/annotations and rule 15 notebooks."
     )
     parser.add_argument(
         "paths",
