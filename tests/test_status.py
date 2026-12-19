@@ -445,3 +445,21 @@ def test_main_json_prints_the_report(
     assert status.main(["--profile", "dataplatform", "--json"]) == 0
     captured: Any = capsys.readouterr()
     assert '"workspace": "ws_dataplatform_dev"' in captured.out
+
+
+def test_status_rejects_profile_traversal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Profile traversal is rejected before reading configuration or calling Fabric.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    monkeypatch.setattr(
+        status.fabric_cli, "exists", lambda *args, **kwargs: pytest.fail("fabric called")
+    )
+    with pytest.raises(ValueError, match="invalid profile"):
+        status.load_workspace("../evil")
+    assert status.main(["--profile", "../evil", "--json"]) == 1
+    assert "invalid profile" in capsys.readouterr().err

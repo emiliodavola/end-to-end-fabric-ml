@@ -26,7 +26,6 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -72,10 +71,12 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
 
     Returns:
         The parsed configuration mapping.
+
+    Raises:
+        ValueError: If the profile name is invalid.
+        OSError: If the profile TOML cannot be read.
     """
-    path: Path = CONFIG_DIR / f"{profile}.toml"
-    with path.open("rb") as fh:
-        return tomllib.load(fh)
+    return fabric_config.load_config(profile, CONFIG_DIR)
 
 
 def azure_cli_dirs() -> list[Path]:
@@ -387,8 +388,11 @@ def main(argv: list[str] | None = None) -> int:
     """
     args: argparse.Namespace = parse_args(argv)
     profile: str = str(args.profile)
-    fabric_dir: Path = profile_root(profile)
-    config: dict[str, Any] = load_config(profile)
+    try:
+        fabric_dir: Path = profile_root(profile)
+        config: dict[str, Any] = load_config(profile)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
     configured_workspace: str = str(config.get("workspace", "")).strip()
     workspace_override: str = str(args.workspace).strip()
     if workspace_override and workspace_override != configured_workspace:

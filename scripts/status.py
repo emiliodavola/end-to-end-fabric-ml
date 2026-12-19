@@ -13,7 +13,6 @@ import io
 import json
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +37,10 @@ def load_workspace(profile: str) -> str:
 
     Raises:
         SystemExit: If the profile TOML has no workspace.
+        ValueError: If the profile name is invalid.
+        OSError: If the profile TOML cannot be read.
     """
-    with (CONFIG_DIR / f"{profile}.toml").open("rb") as handle:
-        config: dict[str, Any] = tomllib.load(handle)
+    config: dict[str, Any] = fabric_config.load_config(profile, CONFIG_DIR)
     workspace: str = str(config.get("workspace", "")).strip()
     if not workspace:
         raise SystemExit(f"conf/{profile}.toml has no `workspace`")
@@ -554,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace = parse_args(argv)
     try:
         report: dict[str, Any] = collect(str(args.profile))
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     if args.json:

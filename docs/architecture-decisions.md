@@ -935,23 +935,33 @@ hour-of-day, ISO weekday, month, ISO year/week, weekend and the DST fold flag.
 ### D37 - CI on GitHub Actions `[decided]`
 
 `ruff`, `mypy` and `pytest` run on every pull request targeting `main` and every push to `main`
-through `.github/workflows/ci.yml`. The workflow uses the committed `uv.lock` and Python 3.12 from
-`.python-version`, and needs no Azure, Fabric, or repository secret because the unit tests are
+through `.github/workflows/ci.yml`. The required `Lint, type-check and test` check uses the
+committed `uv.lock` and Python 3.12 from `.python-version`; a `Test (Python 3.12)` /
+`Test (Python 3.13)` matrix (job `tests`, `UV_PYTHON` per matrix entry) and a `Justfile recipes
+(Ubuntu)` job validate the 3.13 suite and the portable `justfile` (POSIX `sh` on Unix, `pwsh` on
+Windows). The workflow needs no Azure, Fabric, or repository secret because the unit tests are
 offline. It is a validation gate only: it never deploys items, runs notebooks, touches a lakehouse,
 or calls `bootstrap.py` / `deploy.py`.
 
 Security posture: `permissions: contents: read`, no `pull_request_target`, and the third-party
 actions pinned to full commit SHAs (`actions/checkout` v7.0.1, `astral-sh/setup-uv` v10.4.2,
-`gitleaks/gitleaks-action` v3.0.0). A separate `Secret scan` job scans the full history, and the
-`checks` job runs `pip-audit` (D38). The job runs on `ubuntu-latest`; the suite is OS-independent,
-and the Windows Azure CLI path in `scripts/deploy.py` is only a hint that the tests monkeypatch.
+`gitleaks/gitleaks-action` v3.0.0, `extractions/setup-just` v4.0.0). A separate `Secret scan` job
+scans the full history, and the `checks` job runs `pip-audit` (D38). The jobs run on
+`ubuntu-latest`; the suite is OS-independent, and the Windows Azure CLI path in `scripts/deploy.py`
+is only a hint that the tests monkeypatch.
 
-A repository ruleset (`main: require CI`, id 28824092) makes the `Lint, type-check and test` check
-required on `main`. It has no bypass actors and requires no pull-request approvals, so a single
-maintainer can still merge after CI passes; force-push and deletion rules are not part of it.
+A repository ruleset (`main: require CI`, id 28824092) requires both the `Lint, type-check and test`
+and `Secret scan` checks on `main`. It has no bypass actors and requires no pull-request approvals,
+so a single maintainer can still merge after CI passes; force-push and deletion rules are not part
+of it.
 
 CD is deliberately separate: Fabric authentication, `parameter.yml` generation in the runner, and
-`fabric-cicd` publication remain out of scope until their own decision and issue.
+`fabric-cicd` publication remain out of scope until their own decision and issue. The Render
+dashboard deploy workflow (`.github/workflows/deploy-render.yml`) is gated on CI success:
+automatic runs use a completed `CI` `workflow_run` for `main` pushes (checking `conclusion ==
+success`, `event == push`, `head_branch == main` and the deployable changed paths), and manual
+dispatches require a completed successful `CI` push run for the exact commit. It remains
+`disabled_manually` (captured 2026-12-18); re-enabling it is a separate human decision.
 
 ### D38 - Public release security posture `[decided]`
 
@@ -968,12 +978,15 @@ issue.
   lakehouse ids belong to a Fabric trial that expires and is deprovisioned automatically; keeping
   them makes the runbook and item definitions reproducible.
 - **Dependency auditing.** `pip-audit` runs in CI over the `uv` environment and the Fabric runtime
-  lock (`conf/forecast-requirements.lock`); Dependabot opens **monthly** `uv` and `github-actions`
-  updates (`.github/dependabot.yml`).
-- **GitHub-native controls** (secret scanning, push protection, Dependabot alerts and security
-  updates) are repository settings enabled manually in the GitHub UI; they are not expressed in Git.
-- **Ruleset.** The `Secret scan` check is not part of the `main: require CI` ruleset yet; a
-  maintainer adds it after the first green run.
+  lock (`conf/forecast-requirements.lock`); Dependabot opens **monthly** `uv`, `github-actions` and
+  `docker` updates (`.github/dependabot.yml`).
+- **GitHub-native controls** are enabled and were verified read-only via API on 2026-12-18: secret
+  scanning with push protection, Dependabot alerts (`vulnerability-alerts` HTTP 204) and Dependabot
+  security updates (`automated-security-fixes` enabled). They are repository settings and are not
+  expressed in Git.
+- **Ruleset.** `main: require CI` (id 28824092, enforcement `active`) requires both
+  `Lint, type-check and test` and `Secret scan`; the ruleset has no bypass actors and requires no
+  pull-request approvals.
 
 ### D39 - 2011–2019 backfill descoped `[decided]`
 
@@ -1111,10 +1124,10 @@ scripts/maintenance.py    # start the Maintenance notebook
 scripts/maintenance_helpers.py  # maintenance SQL/retention + replay day-batch helpers
 scripts/month_utils.py  # strict YYYY-MM parser/range/previous-month helpers
 scripts/capacity_utils.py  # deterministic Fabric capacity selection
-justfile                # implemented: bootstrap | deploy | status | status-all | destroy | destroy-all | versions | test | lint
+justfile                # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
+odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```

@@ -65,6 +65,10 @@ def test_invalid_profiles_and_missing_status_config_are_rejected(tmp_path: Path)
     """
     with pytest.raises(ValueError):
         fabric_config.profile_root("../evil")
+    with pytest.raises(ValueError):
+        fabric_config.load_config("../evil")
+    with pytest.raises(ValueError):
+        fabric_config.parameter_file("a/b")
     (tmp_path / "broken.toml").write_text(
         'workspace = "ws"\n[status]\nserving_item = "ml.Folder/Serve.Notebook"\n',
         encoding="utf-8",

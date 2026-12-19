@@ -40,7 +40,6 @@ import argparse
 import json
 import os
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -515,10 +514,12 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
 
     Returns:
         The parsed configuration mapping.
+
+    Raises:
+        ValueError: If the profile name is invalid.
+        OSError: If the profile TOML cannot be read.
     """
-    path: Path = CONFIG_DIR / f"{profile}.toml"
-    with path.open("rb") as fh:
-        return tomllib.load(fh)
+    return fabric_config.load_config(profile, CONFIG_DIR)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -597,13 +598,13 @@ def main(argv: list[str] | None = None) -> int:
         argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
 
     Returns:
-        ``0`` when provisioning succeeds, ``1`` on a Fabric CLI failure.
+        ``0`` when provisioning succeeds, ``1`` on a profile or Fabric CLI failure.
     """
     args: argparse.Namespace = parse_args(argv)
     profile: str = str(args.profile)
     try:
         return _bootstrap_profile(profile)
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
 

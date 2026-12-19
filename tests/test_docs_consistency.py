@@ -160,6 +160,27 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
             assert phrase not in text, f"{relative} still contains {phrase!r}"
 
 
+def test_security_gate_docs_record_enforced_state_without_pending_todos() -> None:
+    """Security docs record the enforced gates and no pending UI TODO."""
+    runbook: str = _normalized(_read("docs/runbook.md"))
+    adr: str = _normalized(_read("docs/architecture-decisions.md"))
+    agents: str = _normalized(_read("AGENTS.md"))
+    for text in (runbook, adr, agents):
+        assert "Secret scan" in text
+        assert "Lint, type-check and test" in text
+    assert "28824092" in runbook
+    assert "secret_scanning_push_protection" in runbook
+    stale: tuple[str, ...] = (
+        "not part of the `main: require CI` ruleset yet",
+        "must be enabled once",
+        "enable secret scanning + push protection and Dependabot alerts/security updates, and add",
+        "Public-release security settings (manual, GitHub UI)",
+    )
+    for phrase in stale:
+        assert phrase not in runbook, phrase
+        assert phrase not in adr, phrase
+
+
 def test_stale_odd_task_statuses_are_closed() -> None:
     """Replay, monitoring and Render task docs no longer claim old pending states."""
     replay_doc: str = _read("odd/tasks/august-replay.md")

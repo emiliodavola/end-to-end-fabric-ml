@@ -175,6 +175,23 @@ def test_main_reports_missing_fab() -> None:
     assert result == 1
 
 
+def test_load_config_and_main_reject_profile_traversal() -> None:
+    """A traversal profile is rejected before reading configuration."""
+    with pytest.raises(ValueError, match="invalid profile"):
+        schedule_forecast.load_config("../evil")
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "../evil",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ]
+    )
+    assert result == 1
+
+
 def test_schedule_payload_uses_new_york_timezone() -> None:
     """The schedule asks Fabric for Eastern Standard Time, not a fixed offset."""
     payload: Any = schedule_forecast.schedule_payload(

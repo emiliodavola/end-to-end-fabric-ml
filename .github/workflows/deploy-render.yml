@@ -1,4 +1,4 @@
-# Build and deploy the Streamlit forecast dashboard to Render on pushes to main.
+# Build and deploy the Streamlit forecast dashboard to Render on CI success.
 #
 # Required GitHub repository secrets:
 #   RENDER_API_KEY       Render API key (scoped to Deploys: Run is enough)
@@ -8,23 +8,23 @@
 # render.yaml. Secret env values are entered during the one-time Blueprint
 # approval (sync: false), not in this workflow.
 #
+# CI gate: automatic deploys start only after the `CI` workflow completes
+# successfully for a push to `main` (`workflow_run`, branch/event constrained),
+# and the gate verifies the same deployable changed paths as the old `push`
+# path filter. Manual dispatches on `main` must also find a completed
+# successful `CI` push run for the exact commit (`actions: read` API check).
+# The workflow was captured `disabled_manually` on 2026-12-18; re-enabling it
+# remains a separate human decision.
+#
 # Trigger manually with:
 #   gh workflow run deploy-render.yml --ref main
 name: Deploy dashboard to Render
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-    paths:
-      - "app/**"
-      - "scripts/dashboard.py"
-      - "Dockerfile"
-      - ".dockerignore"
-      - "render.yaml"
-      - ".streamlit/config.toml"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/deploy-render.yml"
   workflow_dispatch:
 
 permissions:
@@ -39,14 +39,110 @@ env:
   RENDER_OUTPUT: json
 
 jobs:
-  deploy:
+  gate:
+    name: Require successful CI and deployable paths
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      allowed: ${{ steps.decide.outputs.allowed }}
+      commit: ${{ steps.target.outputs.commit }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Resolve target commit
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            commit="$WORKFLOW_RUN_SHA"
+          else
+            commit="$DISPATCH_SHA"
+          fi
+          if [ -z "$commit" ]; then
+            echo "::error::could not resolve the target commit"
+            exit 1
+          fi
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether this commit may deploy
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ steps.target.outputs.commit }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          allowed=false
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            if [ "$RUN_CONCLUSION" != "success" ]; then
+              echo "::notice::CI concluded ${RUN_CONCLUSION:-unknown} for ${SHA}; skipping deploy"
+              echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$RUN_EVENT" != "push" ] || [ "$RUN_BRANCH" != "main" ] || [ "$RUN_HEAD_REPOSITORY" != "$REPOSITORY" ]; then
+              echo "::error::unexpected CI event/branch/repository for ${SHA}"
+              exit 1
+            fi
+            base="$(git rev-parse "${SHA}^1" 2>/dev/null || true)"
+            if [ -n "$base" ]; then
+              changed="$(git diff --name-only "$base" "$SHA")"
+            else
+              changed="$(git diff-tree --no-commit-id --name-only -r "$SHA")"
+            fi
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              case "$file" in
+                app/*|scripts/dashboard.py|Dockerfile|.dockerignore|render.yaml|.streamlit/config.toml|pyproject.toml|uv.lock|.github/workflows/deploy-render.yml)
+                  allowed=true ;;
+              esac
+            done <<< "$changed"
+          else
+            runs="$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100")"
+            latest="$(printf '%s' "$runs" | jq -c --arg sha "$SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last // empty')"
+            if [ -z "$latest" ]; then
+              echo "::error::no CI push run found on main for ${SHA}"
+              exit 1
+            fi
+            status="$(printf '%s' "$latest" | jq -r '.status')"
+            conclusion="$(printf '%s' "$latest" | jq -r '.conclusion // ""')"
+            if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
+              echo "::error::CI for ${SHA} is ${status}/${conclusion:-none}; refusing deploy"
+              exit 1
+            fi
+            allowed=true
+          fi
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+          echo "deploy_allowed=${allowed} commit=${SHA}"
+
+  deploy:
+    name: Deploy to Render
+    needs: gate
+    if: github.ref == 'refs/heads/main' && needs.gate.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.commit }}
           persist-credentials: false
 
       - name: Install the Render CLI (pinned with checksum)
@@ -69,7 +165,7 @@ jobs:
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SRV: ${{ secrets.RENDER_SERVICE_ID }}
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
         run: |
           set -euo pipefail
           render deploys create "$SRV" --wait --confirm --commit "$COMMIT" > /tmp/render-deploy.json

@@ -251,13 +251,16 @@ flowchart LR
 | 3 | Optional full-month T4 across all four services | `Validate_Replay` | optional long run |
 | 4 | Interval calibration tuning follow-up | `docs/interval-calibration.md` | optional (yellow day/week over-cover) |
 | 5 | Scheduler overlap / Phase-0 verification | `scripts/replay.py` lease, `conf` cadence | open decision |
-| 6 | GitHub UI security toggles (secret scanning, Dependabot, ruleset) | manual | manual |
 
 Already done and not on this list: the three-lakehouse medallion, the analytics consumer, the
 August replay (11,952/11,952), the 672-hour retrain and live serving (`demand` v3), the August
 evaluation and guarded promotion, the hourly `Monitor_Forecast` schedule, the origin-bootstrap
 intervals (`origin_bootstrap_v1`, 2026-12-16), the live Render dashboard
-(<https://fabric-forecast-dashboard.onrender.com>), and the status/destroy/versions tooling.
+(<https://fabric-forecast-dashboard.onrender.com>), the status/destroy/versions tooling, the
+Python 3.12/3.13 CI matrix and Ubuntu justfile validation, and the enforced GitHub security gates
+(secret scanning, push protection, Dependabot alerts/security updates and the ruleset requiring
+`Lint, type-check and test` plus `Secret scan`, verified 2026-12-18). The Render deploy workflow is
+CI-gated and remains `disabled_manually` (captured 2026-12-18).
 
 ## 5. How this diagram was derived (code references)
 
