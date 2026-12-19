@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 ITEM: Path = ROOT / "fabric" / "analytics" / "ml" / "Train_Forecast.Notebook"
+DEFINITION_PATTERN: re.Pattern[str] = re.compile(r"(?m)^\s*(?:async\s+)?(?:def|class)\s+\w+")
 
 
 def test_train_notebook_platform() -> None:
@@ -18,15 +20,19 @@ def test_train_notebook_platform() -> None:
     assert platform["config"]["logicalId"]
 
 
-def test_train_notebook_uses_the_library_and_the_gold_table() -> None:
-    """The notebook calls the orchestration library for selection and promotion."""
+def test_train_notebook_has_no_local_definitions() -> None:
+    """The notebook is a minimal entrypoint over the shared training runner."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "from fabric_forecast" in text
+    assert DEFINITION_PATTERN.search(text) is None
+
+
+def test_train_notebook_uses_the_library_and_the_gold_table() -> None:
+    """The notebook calls the orchestration runner for selection and promotion."""
+    text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
+    assert "from fabric_forecast.orchestration import run_train_forecast" in text
     assert "gold_demand_hourly" in text
-    assert "run_selection" in text
-    assert "register_champion" in text
-    assert "apply_promotion_guard" in text
-    assert '"champion"' in text
+    assert "run_train_forecast(" in text
+    assert "HOURLY_TABLE: str" in text
 
 
 def test_train_notebook_declares_the_environment_block() -> None:
@@ -40,43 +46,41 @@ def test_train_notebook_delegates_calibration_persistence() -> None:
     """The notebook delegates the schema-overwriting calibration write to the library."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_calibration" in text
-    assert "CALIBRATION_TABLE" in text
-    assert "persist_interval_artifacts" in text
+    assert "CALIBRATION_TABLE: str" in text
+    assert "calibration_table=CALIBRATION_TABLE" in text
+    assert "persist_interval_artifacts" not in text
 
 
 def test_train_notebook_writes_interval_residuals_and_report() -> None:
     """The notebook delegates the interval backtest, report and gate wiring."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_interval_residuals" in text
-    assert "build_interval_calibration" in text
-    assert "persist_interval_artifacts" in text
-    assert "interval.gates" in text
-    assert "apply_promotion_guard" in text
+    assert "INTERVAL_RESIDUALS_TABLE: str" in text
+    assert "interval_residuals_table=INTERVAL_RESIDUALS_TABLE" in text
+    assert "build_interval_calibration" not in text
+    assert "run_train_forecast(" in text
 
 
 def test_train_notebook_records_selection_winner_and_refit_source() -> None:
-    """The training candidate block persists the selected configuration and refit source."""
+    """The notebook wires the selection experiment, registry and smoke switch."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "run_selection" in text
-    assert "fit_champion" in text
-    assert '"reconciliation": best_reconciliation' in text
-    assert '"selected_configuration": best_selected' in text
-    assert '"final_refit_source": "selected_configuration"' in text
+    assert "run_train_forecast(" in text
+    assert "experiment=EXPERIMENT" in text
+    assert "registered_model=REGISTERED_MODEL" in text
+    assert "smoke=SMOKE" in text
 
 
 def test_train_notebook_persists_the_baseline_and_guards_promotion() -> None:
-    """The notebook stores the val baseline and delegates the D22 guards."""
+    """The notebook stores the baseline and delegates the D22 guards."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
     assert "forecast_monitoring_baseline" in text
-    assert "build_baseline_rows" in text
-    assert "write_baseline_table" in text
-    assert "apply_promotion_guard" in text
-    assert "champion_prev=promotion.champion_prev" in text
-    assert "calibration_written=artifacts.calibration_written" in text
+    assert "baseline_table=BASELINE_TABLE" in text
+    assert "champion_alias=CHAMPION_ALIAS" in text
+    assert "apply_promotion_guard" not in text
 
 
 def test_train_notebook_load_check_uses_the_configured_horizon() -> None:
     """The load check is delegated to the library with the configured horizon."""
     text: str = (ITEM / "notebook-content.py").read_text(encoding="utf-8")
-    assert "register_champion" in text
+    assert "run_train_forecast(" in text
     assert "loaded.predict(171)" not in text

@@ -45,6 +45,8 @@ def test_analytics_lakehouse_and_parameterization() -> None:
     ]
     assert parameterization["environment_name"] == "Forecast_Environment"
     assert parameterization["environment_items"] == [
+        "Analytics_Smoke",
+        "Validate_Analytics",
         "Train_Forecast",
         "Serve_Forecast",
         "Monitor_Forecast",

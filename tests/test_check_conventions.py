@@ -136,30 +136,46 @@ class Mode(StrEnum):
     assert errors == []
 
 
-def test_notebook_skips_local_annotations_but_checks_signatures(tmp_path: Path) -> None:
-    """Notebook local variables are a documented gap; signatures stay checked.
+def test_notebook_allows_minimal_imports_and_reports_definitions(tmp_path: Path) -> None:
+    """Minimal notebooks pass; function, async and class definitions are rejected.
 
     Args:
         tmp_path: Temporary repository directory.
     """
-    clean_source: str = '''def main() -> None:
-    """Run the notebook."""
-    value = 1
-    print(value)
+    clean_source: str = '''"""Run the notebook."""
+
+from fabric_forecast.validation import validate_table_name
+
+TABLE: str = validate_table_name("silver_trips")
+value: int = 1
 '''
     clean: Path = _write_source(
         tmp_path, "fabric/Sample.Notebook/notebook-content.py", clean_source
     )
     assert check_conventions.check_file(clean, tmp_path) == []
 
-    broken_source: str = '''def run(value: int) -> int:
-    """One-line summary."""
-    return value
+    broken_source: str = '''def helper() -> None:
+    """Not allowed in a notebook."""
+    value: int = 1
+    print(value)
+
+
+async def async_helper() -> None:
+    """Not allowed in a notebook."""
+
+
+class LocalThing:
+    """Not allowed in a notebook."""
+
+    def nested(self) -> None:
+        """Also rejected."""
 '''
     broken: Path = _write_source(
         tmp_path, "fabric/Other.Notebook/notebook-content.py", broken_source
     )
     errors: list[str] = check_conventions.check_file(broken, tmp_path)
     joined: str = "\n".join(errors)
-    assert "function run docstring lacks Args section" in joined
-    assert "function run docstring lacks Returns section" in joined
+    assert "notebook must not define function helper" in joined
+    assert "notebook must not define function async_helper" in joined
+    assert "notebook must not define class LocalThing" in joined
+    assert "notebook must not define function nested" in joined

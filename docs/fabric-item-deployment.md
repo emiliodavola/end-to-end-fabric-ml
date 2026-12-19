@@ -25,7 +25,9 @@ and calls the Fabric REST API to create or update each item.
 
 A Git-integrated Fabric notebook is **not** an importable Python module and **not** a jupytext
 `# %%` script. It is a serialization of the notebook: a header, one marker block per cell, and a
-metadata block per cell.
+metadata block per cell. Notebooks are minimal entrypoints — parameters, imports, configuration and
+top-level calls to shared `src/fabric_forecast` code — and must not declare functions or classes
+(AGENTS.md rule 15, enforced by `scripts/check_conventions.py`).
 
 ```text
 # Fabric notebook source
@@ -251,6 +253,7 @@ get subtly wrong. Let Fabric produce the first copy.
   - `fabric/dataplatform/ops/Replay_Month.Notebook/`
   - `fabric/dataplatform/ops/Validate_Replay.Notebook/`
   - `fabric/dataplatform/ops/Maintenance.Notebook/`
+  - `fabric/dataplatform/ops/Dataplatform_Environment.Environment/`
 - `fabric/analytics/` is the consumer profile root, deployed with
   `scripts/deploy.py --profile analytics`:
   - `fabric/analytics/ml/Analytics_Smoke.Notebook/`
@@ -336,11 +339,21 @@ the cache or compile with `PYTHONPYCACHEPREFIX` outside the repository. `scripts
 `__pycache__` and `*.pyc` under the profile root before publishing, and `tests/test_fabric_notebooks.py`
 guards the tree.
 
-## 10. Environment item (forecast stack)
+## 10. Environment items (shared wheel)
 
-The Environment is a Git item like any other, with this layout:
+Each profile has one Environment item that publishes the `fabric_forecast` wheel as a custom
+library. Both are Git items like any other, with this layout:
 
 ```text
+Dataplatform_Environment.Environment/
+├── .platform                          # metadata.type = "Environment"
+├── Setting/
+│   └── Sparkcompute.yml               # runtime_version: 2.0
+└── Libraries/
+    ├── PublicLibraries/
+    │   └── environment.yml            # minimal pandas/numpy pins (pip section)
+    └── CustomLibraries/
+        └── fabric_forecast-0.1.0-py3-none-any.whl   # built, gitignored
 Forecast_Environment.Environment/
 ├── .platform                          # metadata.type = "Environment"
 ├── Setting/
@@ -353,19 +366,20 @@ Forecast_Environment.Environment/
 ```
 
 `environment.yml` is Fabric's public-library YAML; Python packages go under the `pip:` list.
-It pins the full resolved closure of `conf/forecast-requirements.lock` at the same versions
-(`tests/test_environment_item.py` fails if a locked package is missing, differently pinned, or
-unexpectedly added):
+The forecast Environment pins the full resolved closure of `conf/forecast-requirements.lock` at
+the same versions (`tests/test_environment_item.py` fails if a locked package is missing,
+differently pinned, or unexpectedly added). The dataplatform Environment stays lightweight and
+pins only the shared pandas/numpy runtime (`tests/test_dataplatform_environment.py` guards it):
 
 ```yaml
 dependencies:
   - pip:
-      - mlforecast==1.1.0
-      - hierarchicalforecast==1.5.3
+      - numpy==2.5.5
+      - pandas==2.3.3
 ```
 
-`Setting/Sparkcompute.yml` selects the runtime and compute. `ws_analytics_dev` is on Runtime 2.0
-(Python 3.13), so the item pins `runtime_version: 2.0`. The wheel is pure Python, so its tag is
+`Setting/Sparkcompute.yml` selects the runtime and compute. Both workspaces are on Runtime 2.0
+(Python 3.13), so both items pin `runtime_version: 2.0`. The wheel is pure Python, so its tag is
 `py3-none-any` and it runs on the notebook interpreter.
 
 Publishing is a two-phase operation handled by `fabric-cicd`: it uploads the definition to the
@@ -378,12 +392,18 @@ custom wheel must stay under the 200 MB upload limit and the 150 MB Git commit l
 it.
 
 `scripts/deploy.py` builds the wheel with `uv build` and stages it into every `*.Environment/`
-folder before publishing, removing old versions of the same distribution.
+folder under the profile root before publishing, removing old versions of the same distribution.
+Publish each profile's Environment separately:
+
+```powershell
+uv run python scripts/deploy.py --profile dataplatform --types Environment
+uv run python scripts/deploy.py --profile analytics --types Environment
+```
 
 ### Attaching the Environment to notebooks
 
-A notebook that must run on the forecast stack carries an `environment` block in its serialized
-metadata:
+A notebook that must run on the shared `fabric_forecast` stack carries an `environment` block in
+its serialized metadata:
 
 ```text
 # META     "environment": {
@@ -396,14 +416,16 @@ The generated `parameter.yml` rewrites those placeholder GUIDs. `bootstrap.py` r
 `environment_name` and `environment_items` from the profile's `[parameterization]` block and emits
 two scoped rules:
 
-- `"environmentId": "<guid>"` → `$items.Environment.Forecast_Environment.$id`;
+- `"environmentId": "<guid>"` → `$items.Environment.<environment_name>.$id`;
 - `"workspaceId": "<guid>"` → `$workspace.$id`.
 
 The Environment must exist before the notebook is published, because `$items` resolves repository
 items at publish time. Publish with `--types Environment` first, then `--types Notebook`. The rule
 is scoped to `environment_items`, so it never rewrites the lakehouse workspace id.
-`conf/analytics.toml` scopes the environment rule to `Train_Forecast`, `Serve_Forecast` and
-`Monitor_Forecast` (and the workspace/lakehouse rules to all five analytics notebooks).
+`conf/analytics.toml` scopes the environment rule to all five analytics notebooks
+(`Analytics_Smoke`, `Validate_Analytics`, `Train_Forecast`, `Serve_Forecast`,
+`Monitor_Forecast`); `conf/dataplatform.toml` scopes it to all ten dataplatform notebooks and
+points at `Dataplatform_Environment`.
 
 `lh_gold` exposes `gold_predictions` through a one-time OneLake shortcut
 (`Tables/dbo/gold_predictions.Shortcut`), so the consumer workspace reads

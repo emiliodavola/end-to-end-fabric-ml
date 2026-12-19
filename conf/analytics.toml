@@ -29,7 +29,13 @@ workspace_name_items = [
     "Monitor_Forecast",
 ]
 environment_name = "Forecast_Environment"
-environment_items = ["Train_Forecast", "Serve_Forecast", "Monitor_Forecast"]
+environment_items = [
+    "Analytics_Smoke",
+    "Validate_Analytics",
+    "Train_Forecast",
+    "Serve_Forecast",
+    "Monitor_Forecast",
+]
 
 [parameterization.lakehouse_items]
 lh_analytics = [

@@ -61,27 +61,30 @@ def test_maintenance_notebook_and_replay_wiring() -> None:
     maintenance_text: str = (
         ROOT / "fabric/dataplatform/ops/Maintenance.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
+    maintenance_adapter: str = (ROOT / "src/fabric_forecast/maintenance_spark.py").read_text(
+        encoding="utf-8"
+    )
+    maintenance_helpers_source: str = (ROOT / "src/fabric_forecast/maintenance.py").read_text(
+        encoding="utf-8"
+    )
+    assert "run_maintenance" in maintenance_text
+    assert "RETENTION_HOURS: int = 168" in maintenance_text
     for token in (
-        "OPTIMIZE {table_name}",
-        "VACUUM {table_name} RETAIN {retention_hours} HOURS",
-        "RETENTION_HOURS: int = 168",
         "DESCRIBE DETAIL",
         "numFiles",
         "sizeInBytes",
         "summary.json",
     ):
-        assert token in maintenance_text, token
-    prepare_text: str = (
-        ROOT / "fabric/dataplatform/ops/Prepare_Replay.Notebook/notebook-content.py"
-    ).read_text(encoding="utf-8")
+        assert token in maintenance_adapter, token
+    assert "OPTIMIZE " in maintenance_helpers_source
+    assert "VACUUM " in maintenance_helpers_source
+    assert "RETAIN " in maintenance_helpers_source
+    prepare_text: str = (ROOT / "src/fabric_forecast/replay_prepare.py").read_text(encoding="utf-8")
     assert 'partitionBy("slice_day")' in prepare_text
     assert 'repartition(F.col("slice_day"))' in prepare_text
-    replay_text: str = (
-        ROOT / "fabric/dataplatform/ops/Replay_Month.Notebook/notebook-content.py"
-    ).read_text(encoding="utf-8")
+    replay_text: str = (ROOT / "src/fabric_forecast/replay_month.py").read_text(encoding="utf-8")
     assert "slice_day" in replay_text
-    assert 'frame.where(F.col("slice_label") == label)' in replay_text
-    assert "canonical_frame(frame, service).coalesce(1)" in replay_text
+    assert "canonical_frame(frame, service_name).coalesce(1)" in replay_text
     assert ".coalesce(1)" in replay_text
     assert "def command(workspace: str" in (ROOT / "scripts/maintenance.py").read_text(
         encoding="utf-8"

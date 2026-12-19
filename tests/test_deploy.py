@@ -475,6 +475,66 @@ def test_main_stages_the_wheel_for_the_environment_type(
     assert was_staged == [wheel]
 
 
+def test_main_stages_the_wheel_for_the_dataplatform_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--profile dataplatform --types Environment`` stages the dataplatform wheel.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    captured: dict[str, Any] = {}
+    was_staged: list[Path] = []
+
+    class FakeWorkspace:
+        """Capture the keyword arguments passed to ``FabricWorkspace``."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            """Initialize the test double.
+
+            Args:
+                **kwargs: Value passed as ``kwargs``.
+            """
+            captured.update(kwargs)
+
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    fabric_dir.mkdir(parents=True)
+    (fabric_dir / "ops" / "Dataplatform_Environment.Environment").mkdir(parents=True)
+    (fabric_dir / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+    wheel: Path = tmp_path / "end_to_end_fabric_ml-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_dataplatform_dev"})
+    monkeypatch.setattr(deploy, "FabricWorkspace", FakeWorkspace)
+    monkeypatch.setattr(deploy, "publish_all_items", lambda _: None)
+    monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: "cred")
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+    monkeypatch.setattr(deploy, "clean_generated_caches", lambda _: 0)
+    monkeypatch.setattr(deploy, "build_project_wheel", lambda: wheel)
+
+    def fake_stage(_root: Path, staged_wheel: Path) -> list[Path]:
+        """Record the wheel passed to the staging step.
+
+        Args:
+            _root: Path for ``_root``.
+            staged_wheel: Path for ``staged_wheel``.
+
+        Returns:
+            Result of ``fake_stage``.
+        """
+        was_staged.append(staged_wheel)
+        return []
+
+    monkeypatch.setattr(deploy, "stage_environment_wheels", fake_stage)
+
+    assert deploy.main(["--profile", "dataplatform", "--types", "Environment"]) == 0
+    assert captured["workspace_name"] == "ws_dataplatform_dev"
+    assert captured["item_type_in_scope"] == ["Environment"]
+    assert was_staged == [wheel]
+
+
 def test_main_rejects_environment_type_without_environment_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

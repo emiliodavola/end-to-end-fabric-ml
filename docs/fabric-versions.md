@@ -32,22 +32,23 @@
 
 Source: [Fabric runtime](https://learn.microsoft.com/en-us/fabric/data-engineering/runtime).
 
-## Forecast Environment
+## Environments
 
-| Field | Value |
-|---|---|
-| Name | `Forecast_Environment` |
-| Spark runtime | `2.0` |
+| Environment | Profile | Spark runtime |
+|---|---|---|
+| `Dataplatform_Environment` | `dataplatform` | `2.0` |
+| `Forecast_Environment` | `analytics` | `2.0` |
 
 - MLflow: Fabric-managed (not exposed by the runtime settings)
 - Fabric REST API: `v1`
 
 ## Repository pins (not duplicated here)
 
-The forecast library pins are declared in
-`fabric/analytics/ml/Forecast_Environment.Environment/Libraries/PublicLibraries/environment.yml`
-(which pins the full closure of `conf/forecast-requirements.lock`; a parity test guards it);
-the local toolchain and wheel version are declared in `pyproject.toml`/`uv.lock`.
+The Environment library pins are declared in each Environment item's
+`Libraries/PublicLibraries/environment.yml`: `Forecast_Environment` pins the full closure in
+`conf/forecast-requirements.lock`, while `Dataplatform_Environment` pins only the shared
+numpy/pandas runtime. The local toolchain and wheel version are declared in
+`pyproject.toml`/`uv.lock`.
 
 ## Sources
 

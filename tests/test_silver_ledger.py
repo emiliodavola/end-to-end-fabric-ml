@@ -114,18 +114,22 @@ def test_committed_silver_config_enables_ledger_and_reset_months() -> None:
 
 
 def test_build_silver_notebook_wires_the_ledger() -> None:
-    """The notebook mirrors the ledger helpers and uses reset_months."""
-    text: str = (
+    """The notebook delegates ledger wiring and skip decisions to shared code."""
+    notebook_text: str = (
         ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
+    adapter_text: str = (ROOT / "src/fabric_forecast/silver_spark.py").read_text(encoding="utf-8")
+    shared_text: str = (ROOT / "src/fabric_forecast/silver.py").read_text(encoding="utf-8")
+    assert "parse_silver_build_config" in notebook_text
+    assert "run_silver_build" in notebook_text
     for needle in (
         "silver_build_ledger",
         "reset_months",
         "source_fingerprint",
-        "ledger_can_skip",
+        "can_skip_month",
         "ledger_dirty",
         "persist_ledger",
         "SKIP {month}",
         "status",
     ):
-        assert needle in text, needle
+        assert needle in adapter_text or needle in shared_text, needle

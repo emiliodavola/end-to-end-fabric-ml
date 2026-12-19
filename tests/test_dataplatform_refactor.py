@@ -1,0 +1,789 @@
+"""Offline behavioral tests for the Data Platform notebook refactor."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import ingest_helpers
+import maintenance_helpers
+import pandas as pd
+import pytest
+import quality_helpers
+import silver_ledger
+
+from fabric_forecast import (
+    cdf,
+    cdf_spark,
+    ingest,
+    maintenance,
+    maintenance_spark,
+    quality,
+    silver,
+    validation,
+)
+
+ROOT: Path = Path(__file__).resolve().parents[1]
+NOTEBOOKS: dict[str, Path] = {
+    "Ingest_Bronze": ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py",
+    "Build_Silver": ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py",
+    "Validate_Silver": ROOT
+    / "fabric/dataplatform/ops/Validate_Silver.Notebook/notebook-content.py",
+    "Enable_Bronze_CDF": ROOT
+    / "fabric/dataplatform/ops/Enable_Bronze_CDF.Notebook/notebook-content.py",
+    "Maintenance": ROOT / "fabric/dataplatform/ops/Maintenance.Notebook/notebook-content.py",
+}
+
+
+class _FakeRows:
+    """Minimal Spark result double exposing ``collect`` and ``first``."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        """Store result rows.
+
+        Args:
+            rows: Row mappings returned to the caller.
+        """
+        self.rows: list[dict[str, object]] = rows
+
+    def collect(self) -> list[dict[str, object]]:
+        """Return every stored row.
+
+        Returns:
+            The stored rows.
+        """
+        return list(self.rows)
+
+    def first(self) -> dict[str, object]:
+        """Return the first stored row.
+
+        Returns:
+            The first row mapping.
+        """
+        return self.rows[0]
+
+
+class _MaintenanceSpark:
+    """Spark double recording maintenance SQL and returning detail rows."""
+
+    def __init__(self, details: list[dict[str, object]]) -> None:
+        """Store sequential ``DESCRIBE DETAIL`` rows.
+
+        Args:
+            details: Detail mappings returned in call order.
+        """
+        self.details: list[dict[str, object]] = details
+        self.statements: list[str] = []
+        self._detail_index: int = 0
+
+    def sql(self, statement: str) -> _FakeRows:
+        """Record a SQL statement and emulate ``DESCRIBE DETAIL``.
+
+        Args:
+            statement: SQL text executed by the runner.
+
+        Returns:
+            A result double with the next detail row for ``DESCRIBE DETAIL``.
+        """
+        self.statements.append(statement)
+        if statement.startswith("DESCRIBE DETAIL "):
+            row: dict[str, object] = self.details[self._detail_index]
+            self._detail_index += 1
+            return _FakeRows([row])
+        return _FakeRows([])
+
+
+class _FakeCatalog:
+    """Minimal Spark catalog double for CDF tests."""
+
+    def __init__(self, names: list[str], existing: set[str]) -> None:
+        """Store raw table names and existing qualified names.
+
+        Args:
+            names: Raw table names returned by ``listTables``.
+            existing: Fully qualified names considered present by ``tableExists``.
+        """
+        self._names: list[str] = names
+        self._existing: set[str] = existing
+
+    def listTables(self, schema: str) -> list[Any]:
+        """Return table objects whose ``name`` is the configured raw name.
+
+        Args:
+            schema: Schema name requested by the notebook adapter.
+
+        Returns:
+            Table doubles with a ``name`` attribute.
+        """
+        return [SimpleNamespace(name=name) for name in self._names]
+
+    def tableExists(self, table: str) -> bool:
+        """Return whether a table is configured as present.
+
+        Args:
+            table: Fully qualified table name.
+
+        Returns:
+            True when the table is in the configured existing set.
+        """
+        return table in self._existing
+
+
+class _CdfSpark:
+    """Spark double recording CDF statements and table properties."""
+
+    def __init__(
+        self,
+        names: list[str],
+        existing: set[str],
+        properties: dict[str, str] | None = None,
+    ) -> None:
+        """Configure catalog names, existing tables and table properties.
+
+        Args:
+            names: Raw catalog table names.
+            existing: Existing fully qualified table names.
+            properties: ``SHOW TBLPROPERTIES`` key/value pairs.
+        """
+        self.catalog: _FakeCatalog = _FakeCatalog(names, existing)
+        self.statements: list[str] = []
+        self._properties: dict[str, str] = (
+            properties if properties is not None else {"delta.enableChangeDataFeed": "true"}
+        )
+
+    def sql(self, statement: str) -> _FakeRows:
+        """Record a SQL statement and emulate ``SHOW TBLPROPERTIES``.
+
+        Args:
+            statement: SQL text executed by the adapter.
+
+        Returns:
+            A result double with the configured properties for ``SHOW``.
+        """
+        self.statements.append(statement)
+        if statement.startswith("SHOW TBLPROPERTIES "):
+            rows: list[dict[str, object]] = [
+                {"key": key, "value": value} for key, value in self._properties.items()
+            ]
+            return _FakeRows(rows)
+        return _FakeRows([])
+
+
+def test_shared_dataplatform_modules_import_without_pyspark() -> None:
+    """The new Data Platform modules import in an interpreter without PySpark."""
+    script: str = (
+        "import sys; "
+        "import fabric_forecast.ingest, fabric_forecast.ingest_spark, "
+        "fabric_forecast.quality, fabric_forecast.silver, fabric_forecast.silver_spark, "
+        "fabric_forecast.maintenance, fabric_forecast.maintenance_spark, "
+        "fabric_forecast.cdf, fabric_forecast.cdf_spark; "
+        "assert 'pyspark' not in sys.modules"
+    )
+    result: subprocess.CompletedProcess[str] = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_script_shims_reexport_shared_dataplatform_contracts() -> None:
+    """Script shims keep their public API backed by the shared implementations."""
+    assert ingest_helpers.LOG_COLUMNS is ingest.LOG_COLUMNS
+    assert ingest_helpers.LOG_SCHEMA is ingest.LOG_SCHEMA
+    assert ingest_helpers.success_log_row is ingest.success_log_row
+    assert ingest_helpers.failure_log_row is ingest.failure_log_row
+    assert ingest_helpers.keys_replaced_by is ingest.keys_replaced_by
+    assert ingest_helpers.row_as_dict is ingest.row_as_dict
+    assert quality_helpers.QualityThresholds is quality.QualityThresholds
+    assert quality_helpers.ValidationSettings is quality.ValidationSettings
+    assert quality_helpers.load_validation_settings is quality.load_validation_settings
+    assert quality_helpers.cast_null_drift_rate is quality.cast_null_drift_rate
+    assert quality_helpers.cast_null_drift_ok is quality.cast_null_drift_ok
+    assert silver_ledger.LedgerEntry is silver.LedgerEntry
+    assert silver_ledger.source_fingerprint is silver.source_fingerprint
+    assert silver_ledger.can_skip_service is silver.can_skip_service
+    assert silver_ledger.can_skip_month is silver.can_skip_month
+    assert maintenance_helpers.validate_table_name is validation.validate_table_name
+    assert maintenance_helpers.TABLE_NAME_PATTERN is validation.TABLE_NAME_PATTERN
+    assert maintenance_helpers.SLICE_LABEL_PATTERN is validation.SLICE_LABEL_PATTERN
+    assert maintenance_helpers.validate_retention_hours is maintenance.validate_retention_hours
+    assert maintenance_helpers.parse_tables is maintenance.parse_tables
+    assert maintenance_helpers.maintenance_plan is maintenance.maintenance_plan
+    assert maintenance_helpers.optimize_sql is maintenance.optimize_sql
+    assert maintenance_helpers.vacuum_sql is maintenance.vacuum_sql
+    assert maintenance_helpers.replay_slice_day is maintenance.replay_slice_day
+    assert maintenance_helpers.DEFAULT_MAINTENANCE_TABLES is maintenance.DEFAULT_MAINTENANCE_TABLES
+
+
+def test_target_notebooks_are_minimal_and_keep_serialized_parameters() -> None:
+    """The five notebooks are entrypoints with no def/class and shared imports."""
+    for name, path in NOTEBOOKS.items():
+        text: str = path.read_text(encoding="utf-8")
+        tree: ast.Module = ast.parse(text, filename=str(path))
+        declarations: list[ast.AST] = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        assert declarations == [], name
+        assert '"environmentId": "00000000-0000-0000-0000-000000000000"' in text, name
+        assert '"workspaceId": "00000000-0000-0000-0000-000000000000"' in text, name
+
+    ingest_text: str = NOTEBOOKS["Ingest_Bronze"].read_text(encoding="utf-8")
+    assert "run_bronze_ingest" in ingest_text
+    assert "select_manifest" in ingest_text
+    assert "validate_reset_table" in ingest_text
+    assert "manifest coverage is incomplete" in ingest_text
+    assert 'CONFIG_PATH: str = "/lakehouse/default/Files/_config/ingest.json"' in ingest_text
+    assert 'LOG_TABLE: str = "bronze_ingest_log"' in ingest_text
+
+    silver_build_text: str = NOTEBOOKS["Build_Silver"].read_text(encoding="utf-8")
+    assert "run_silver_build" in silver_build_text
+    assert 'validate_table_name(str(config.get("target_table"' in silver_build_text
+    assert "DROP TABLE IF EXISTS {target_table}" in silver_build_text
+    assert "missing bronze rows for" in silver_build_text
+    assert 'BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"' in silver_build_text
+    assert "D_MAX_SECONDS: int = 2 * 60 * 60" in silver_build_text
+
+    validate_silver_text: str = NOTEBOOKS["Validate_Silver"].read_text(encoding="utf-8")
+    assert "run_silver_validation" in validate_silver_text
+    assert "expected_coverage_ok" in validate_silver_text
+    assert "left_anti" in validate_silver_text
+    assert 'BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"' in validate_silver_text
+    assert "FH_HV_TOTAL_TOLERANCE: float = 1.0" in validate_silver_text
+
+    cdf_text: str = NOTEBOOKS["Enable_Bronze_CDF"].read_text(encoding="utf-8")
+    assert "mssparkutils.notebook.exit" in cdf_text
+    assert "run_enable_bronze_cdf" in cdf_text
+    assert 'SCHEMA: str = "dbo"' in cdf_text
+    assert 'EXTRA_TABLES: str = ""' in cdf_text
+
+    maintenance_text: str = NOTEBOOKS["Maintenance"].read_text(encoding="utf-8")
+    assert "# PARAMETERS CELL ********************" in maintenance_text
+    assert "RETENTION_HOURS: int = 168" in maintenance_text
+    assert "RUN_VACUUM: bool = True" in maintenance_text
+    assert "DRY_RUN: bool = False" in maintenance_text
+    assert "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly" in maintenance_text
+    assert "run_maintenance" in maintenance_text
+
+
+def test_ingest_config_and_manifest_contracts() -> None:
+    """Ingest settings, manifest coverage and payload builders stay deterministic."""
+    settings: ingest.IngestSettings = ingest.parse_ingest_config(
+        {"quality": {"max_cast_null_drift": 0.05}, "keep_landing": True}
+    )
+    assert settings.services == ("yellow", "green", "fhv", "fhvhv")
+    assert settings.keep_landing is True
+    assert settings.max_cast_null_drift == 0.05
+    custom: ingest.IngestSettings = ingest.parse_ingest_config(
+        {"quality": {"max_cast_null_drift": "0.01"}, "services": [" yellow ", "", "green"]}
+    )
+    assert custom.services == ("yellow", "green")
+    with pytest.raises(ValueError, match="unknown services"):
+        ingest.parse_ingest_config({"quality": {"max_cast_null_drift": 0.01}, "services": ["tram"]})
+    with pytest.raises(ValueError, match=r"ingest\.json quality must be an object"):
+        ingest.parse_ingest_config({"quality": []})
+    with pytest.raises(ValueError, match=r"ingest\.json quality requires max_cast_null_drift"):
+        ingest.parse_ingest_config({"quality": {}})
+    with pytest.raises(ValueError, match="max_cast_null_drift must be between 0 and 1"):
+        ingest.parse_ingest_config({"quality": {"max_cast_null_drift": 1.5}})
+
+    manifest: pd.DataFrame = pd.DataFrame(
+        [
+            {"service": "yellow", "year_month": "2026-06", "status": "present"},
+            {"service": "yellow", "year_month": "2026-07", "status": "present"},
+            {"service": "green", "year_month": "2026-07", "status": "missing"},
+            {"service": "fhv", "year_month": "2026-08", "status": "present"},
+            {"service": "other", "year_month": "2026-07", "status": "present"},
+        ]
+    )
+    selection: ingest.ManifestSelection = ingest.select_manifest(
+        manifest, {"start_month": "2026-07", "end_month": "2026-07"}, ["yellow", "green"]
+    )
+    assert selection.missing_pairs == []
+    assert selection.not_present == [("green", "2026-07", "missing")]
+    assert list(selection.manifest["service"]) == ["yellow"]
+    assert list(selection.manifest["year_month"]) == ["2026-07"]
+    incomplete: ingest.ManifestSelection = ingest.select_manifest(
+        manifest, {"start_month": "2026-06", "end_month": "2026-07"}, ["yellow", "green", "fhv"]
+    )
+    assert incomplete.missing_pairs == [
+        ("fhv", "2026-06"),
+        ("fhv", "2026-07"),
+        ("green", "2026-06"),
+    ]
+    assert incomplete.not_present == [("green", "2026-07", "missing")]
+    with pytest.raises(ValueError, match="manifest is missing columns"):
+        ingest.select_manifest(
+            pd.DataFrame([{"service": "yellow"}]),
+            {"start_month": "2026-07", "end_month": "2026-07"},
+            ["yellow"],
+        )
+    with pytest.raises(ValueError, match=r"window\.json requires start_month and end_month"):
+        ingest.select_manifest(manifest, {"start_month": ""}, ["yellow"])
+
+    progress: dict[str, object] = ingest.build_progress_payload(
+        processed=1,
+        skipped=2,
+        failed=[{"service": "green", "year_month": "2026-07", "error": "boom"}],
+        current="yellow 2026-07",
+        per_service={"yellow": 1},
+        updated_at="2026-12-19T00:00:00+00:00",
+    )
+    assert list(progress) == [
+        "processed",
+        "skipped",
+        "failed",
+        "last_error",
+        "current",
+        "per_service",
+        "updated_at",
+    ]
+    assert progress["failed"] == 1
+    assert progress["last_error"] == {"service": "green", "year_month": "2026-07", "error": "boom"}
+    summary: dict[str, object] = ingest.build_ingest_summary(
+        manifest_rows=3,
+        processed=1,
+        skipped=2,
+        failed=[],
+        per_service={"yellow": 1},
+        config={"services": []},
+        finished_at="2026-12-19T00:00:00+00:00",
+    )
+    assert list(summary) == [
+        "manifest_rows",
+        "processed",
+        "skipped",
+        "failed",
+        "per_service",
+        "config",
+        "finished_at",
+    ]
+
+
+def test_quality_month_gate_and_validation_gates() -> None:
+    """Quality gates report the exact messages and boolean checks."""
+    rows: list[dict[str, Any]] = [
+        {
+            "service": "yellow",
+            "rows": 100,
+            "valid_rows": 90,
+            "pu_zone_unknown_rate": 0.2,
+            "do_zone_unknown_rate": 0.25,
+        }
+    ]
+    violations: list[str] = quality.silver_month_quality_violations(
+        rows, min_valid_rate=0.95, max_unknown_zone_rate=0.1
+    )
+    assert violations == [
+        "yellow validity 0.9000 < 0.95",
+        "yellow pu_zone_unknown_rate 0.2000 > 0.1",
+        "yellow do_zone_unknown_rate 0.2500 > 0.1",
+    ]
+    with pytest.raises(ValueError, match="silver quality gate failed for 2026-07"):
+        quality.assert_silver_month_quality(
+            "2026-07", rows, min_valid_rate=0.95, max_unknown_zone_rate=0.1
+        )
+    empty_rows: list[dict[str, Any]] = [{"service": "yellow", "rows": 0, "valid_rows": 0}]
+    assert quality.silver_month_quality_violations(
+        empty_rows, min_valid_rate=0.95, max_unknown_zone_rate=0.1
+    ) == ["yellow validity 0.0000 < 0.95"]
+    assert quality.validity_gate_ok([{"rows": 10, "valid_for_count": 9}], 0.9)
+    assert not quality.validity_gate_ok([], 0.9)
+    assert not quality.validity_gate_ok([{"rows": 10, "valid_for_count": 8}], 0.9)
+    assert not quality.validity_gate_ok([{"rows": 0, "valid_for_count": 0}], 0.9)
+    assert quality.zone_quality_gate_ok(
+        [{"pu_zone_unknown_rate": 0.1, "do_zone_unknown_rate": 0.05}], 0.1
+    )
+    assert not quality.zone_quality_gate_ok(
+        [{"pu_zone_unknown_rate": 0.11, "do_zone_unknown_rate": 0.05}], 0.1
+    )
+    assert not quality.zone_quality_gate_ok([], 0.1)
+    assert quality.duplicates_gate_ok(0.001, 0.001)
+    assert not quality.duplicates_gate_ok(0.002, 0.001)
+    assert quality.duplicate_rate(0, 0) == 0.0
+    assert quality.duplicate_rate(100, 99) == 0.01
+
+
+def test_silver_mapping_canonical_columns_and_config_parsing() -> None:
+    """Silver mappings, canonical columns and parsed config preserve contracts."""
+    assert silver.D_MAX_SECONDS == 2 * 60 * 60
+    assert silver.FH_HV_TOTAL_COMPONENTS == (
+        "base_passenger_fare",
+        "tolls",
+        "bcf",
+        "sales_tax",
+        "congestion_surcharge",
+        "airport_fee",
+        "tips",
+        "cbd_congestion_fee",
+    )
+    assert silver.CANONICAL_COLUMNS[0:3] == ["service", "year_month", "pickup_ts"]
+    assert silver.CANONICAL_COLUMNS[-4:] == [
+        "_source_url",
+        "_etag",
+        "_ingested_at",
+        "_batch_id",
+    ]
+    assert len(silver.CANONICAL_COLUMNS) == 27
+    assert frozenset(silver.CANONICAL_COLUMNS) == silver.CANONICAL_COLUMN_SET
+
+    yellow_mapping: silver.ServiceMapping = silver.service_mapping("yellow")
+    assert yellow_mapping.pickup == "tpep_pickup_datetime"
+    assert yellow_mapping.dropoff == "tpep_dropoff_datetime"
+    assert yellow_mapping.fields["airport_fee"].candidates == ("Airport_fee", "airport_fee")
+    assert yellow_mapping.fields["airport_fee"].data_type == "double"
+    assert yellow_mapping.fields["request_ts"].candidates == ()
+    assert yellow_mapping.fields["request_ts"].data_type == "timestamp"
+    assert yellow_mapping.fields["trip_type"].candidates == ()
+    assert yellow_mapping.fields["trip_type"].data_type == "int"
+    assert yellow_mapping.total_components == ()
+
+    green_mapping: silver.ServiceMapping = silver.service_mapping("green")
+    assert green_mapping.pickup == "lpep_pickup_datetime"
+    assert green_mapping.fields["trip_type"].candidates == ("trip_type",)
+    assert green_mapping.fields["airport_fee"].candidates == ()
+
+    fhv_mapping: silver.ServiceMapping = silver.service_mapping("fhv")
+    assert fhv_mapping.pickup == "pickup_datetime"
+    assert fhv_mapping.dropoff == "dropOff_datetime"
+    assert fhv_mapping.fields["pu_zone"].candidates == ("PUlocationID",)
+    assert fhv_mapping.fields["do_zone"].candidates == ("DOlocationID",)
+    assert fhv_mapping.fields["sr_flag"].candidates == ("SR_Flag",)
+
+    fhvhv_mapping: silver.ServiceMapping = silver.service_mapping("fhvhv")
+    assert fhvhv_mapping.fields["request_ts"].candidates == ("request_datetime",)
+    assert fhvhv_mapping.fields["on_scene_ts"].candidates == ("on_scene_datetime",)
+    assert fhvhv_mapping.fields["fare_amount"].candidates == ("base_passenger_fare",)
+    assert fhvhv_mapping.fields["total_amount"].candidates == ()
+    assert fhvhv_mapping.fields["total_amount"].data_type == "double"
+    assert fhvhv_mapping.total_components == silver.FH_HV_TOTAL_COMPONENTS
+    with pytest.raises(ValueError, match="unknown service: tram"):
+        silver.service_mapping("tram")
+
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    build_settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        config, window, target_table="silver_trips"
+    )
+    assert build_settings.services == ["yellow", "green", "fhv", "fhvhv"]
+    assert build_settings.target_table == "silver_trips"
+    assert build_settings.start_month == "2019-02"
+    assert build_settings.end_month == "2026-07"
+    assert build_settings.months[0] == "2019-02"
+    assert build_settings.months[-1] == "2026-07"
+    assert build_settings.thresholds.min_valid_rate == 0.95
+    assert build_settings.thresholds.max_unknown_zone_rate == 0.1
+    assert build_settings.ledger_table == "silver_build_ledger"
+    assert build_settings.skip_unchanged is True
+    assert build_settings.reset_table is False
+    assert build_settings.reset_months == set()
+    invalid_reset: dict[str, Any] = dict(config)
+    invalid_reset["reset_months"] = ["2026-7"]
+    with pytest.raises(ValueError, match="invalid reset_months value"):
+        silver.parse_silver_build_config(invalid_reset, window, target_table="silver_trips")
+    validation_settings: silver.SilverValidationSettings = silver.parse_silver_validation_config(
+        config, window
+    )
+    assert validation_settings.target_table == "silver_trips"
+    assert validation_settings.services == ["yellow", "green", "fhv", "fhvhv"]
+    assert validation_settings.sample_month == "2026-07"
+    assert validation_settings.duplicate_service == "green"
+    assert validation_settings.expected_months[0] == "2019-02"
+    assert validation_settings.expected_months[-1] == "2026-07"
+
+    entry: silver.LedgerEntry = silver.ledger_entry_from_mapping(
+        {"service": "yellow", "year_month": "2026-07", "status": "done", "row_count": "5"}
+    )
+    assert entry == silver.LedgerEntry(
+        service="yellow",
+        year_month="2026-07",
+        source_fingerprint="",
+        row_count=5,
+        status="done",
+        updated_at="",
+    )
+    assert silver.ledger_rows({("yellow", "2026-07"): entry}) == [
+        ("yellow", "2026-07", "", 5, "done", "")
+    ]
+
+
+def test_silver_validation_checks_and_result_contract() -> None:
+    """Validation checks and the result mapping keep their documented shape."""
+    valid_checks: dict[str, bool] = silver.build_validation_checks(
+        schema_ok=True,
+        mismatch_count=0,
+        missing_bronze=0,
+        missing_silver=0,
+        validity_rows=[{"rows": 10, "valid_for_count": 10}],
+        zone_rows=[{"pu_zone_unknown_rate": 0.0, "do_zone_unknown_rate": 0.0}],
+        duplicate_rate=0.0,
+        cdf_enabled=True,
+        total_difference=0.5,
+        tolerance=1.0,
+        min_valid_rate=0.95,
+        max_unknown_zone_rate=0.1,
+        max_duplicate_rate=0.001,
+    )
+    assert valid_checks == {
+        "table_exists": True,
+        "schema_ok": True,
+        "row_counts_match": True,
+        "expected_coverage_ok": True,
+        "validity_ok": True,
+        "zone_quality_ok": True,
+        "duplicates_ok": True,
+        "cdf_enabled": True,
+        "fhvhv_total_formula_ok": True,
+    }
+    assert silver.validation_status(valid_checks) == "passed"
+    bad_checks: dict[str, bool] = silver.build_validation_checks(
+        schema_ok=False,
+        mismatch_count=2,
+        missing_bronze=1,
+        missing_silver=0,
+        validity_rows=[],
+        zone_rows=[],
+        duplicate_rate=0.5,
+        cdf_enabled=False,
+        total_difference=2.0,
+        tolerance=1.0,
+        min_valid_rate=0.95,
+        max_unknown_zone_rate=0.1,
+        max_duplicate_rate=0.001,
+    )
+    assert bad_checks["expected_coverage_ok"] is False
+    assert bad_checks["row_counts_match"] is False
+    assert bad_checks["validity_ok"] is False
+    assert bad_checks["zone_quality_ok"] is False
+    assert bad_checks["duplicates_ok"] is False
+    assert bad_checks["cdf_enabled"] is False
+    assert bad_checks["fhvhv_total_formula_ok"] is False
+    assert silver.validation_status(bad_checks) == "failed"
+
+    result: dict[str, Any] = silver.build_validation_result(
+        target_table="silver_trips",
+        checked_at="2026-12-19T00:00:00+00:00",
+        checks=valid_checks,
+        schema_missing=[],
+        schema_extra=[],
+        mismatch_count=0,
+        missing_bronze=0,
+        missing_silver=0,
+        mismatch_rows=[],
+        validity_rows=[{"rows": 10, "valid_for_count": 10}],
+        reason_rows=[],
+        zone_rows=[],
+        min_valid_rate=0.95,
+        max_unknown_zone_rate=0.1,
+        max_duplicate_rate=0.001,
+        duplicate_service="green",
+        sample_month="2026-07",
+        duplicate_rows=10,
+        distinct_rows=10,
+        duplicate_rate=0.0,
+        expected_total=5.0,
+        actual_total=5.0,
+        total_difference=0.0,
+        tolerance=1.0,
+    )
+    assert list(result) == [
+        "status",
+        "target_table",
+        "checked_at",
+        "checks",
+        "schema",
+        "row_counts",
+        "validity",
+        "rejections",
+        "zone_quality",
+        "thresholds",
+        "duplicates",
+        "fhvhv_total",
+    ]
+    assert result["status"] == "passed"
+    assert list(result["schema"]) == ["missing", "extra"]
+    assert list(result["row_counts"]) == [
+        "mismatch_count",
+        "expected_bronze_missing",
+        "expected_silver_missing",
+        "sample",
+    ]
+    assert list(result["thresholds"]) == [
+        "min_valid_rate",
+        "max_unknown_zone_rate",
+        "max_duplicate_rate",
+    ]
+    assert list(result["duplicates"]) == [
+        "service",
+        "year_month",
+        "rows",
+        "distinct_rows",
+        "duplicate_rate",
+    ]
+    assert list(result["fhvhv_total"]) == [
+        "year_month",
+        "expected_total",
+        "actual_total",
+        "difference",
+        "tolerance",
+    ]
+
+
+def test_maintenance_runner_executes_ordered_sql_and_writes_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Maintenance runs DESCRIBE, OPTIMIZE and VACUUM per table and writes JSON.
+
+    Args:
+        tmp_path: Temporary directory for the summary file.
+        capsys: Pytest capture fixture for printed detail lines.
+    """
+    spark: _MaintenanceSpark = _MaintenanceSpark(
+        [
+            {"numFiles": 3, "sizeInBytes": 100},
+            {"numFiles": 1, "sizeInBytes": 50},
+            {"numFiles": 2, "sizeInBytes": 200},
+            {"numFiles": 1, "sizeInBytes": 75},
+        ]
+    )
+    summary: dict[str, Any] = maintenance_spark.run_maintenance(
+        spark,
+        "silver_trips, gold_demand_hourly",
+        168,
+        run_vacuum=True,
+        dry_run=False,
+        result_dir=str(tmp_path),
+    )
+    assert spark.statements == [
+        "DESCRIBE DETAIL silver_trips",
+        "OPTIMIZE silver_trips",
+        "VACUUM silver_trips RETAIN 168 HOURS",
+        "DESCRIBE DETAIL silver_trips",
+        "DESCRIBE DETAIL gold_demand_hourly",
+        "OPTIMIZE gold_demand_hourly",
+        "VACUUM gold_demand_hourly RETAIN 168 HOURS",
+        "DESCRIBE DETAIL gold_demand_hourly",
+    ]
+    assert summary["retention_hours"] == 168
+    assert summary["run_vacuum"] is True
+    assert summary["dry_run"] is False
+    assert [entry["table"] for entry in summary["tables"]] == [
+        "silver_trips",
+        "gold_demand_hourly",
+    ]
+    assert summary["tables"][0]["statements"] == [
+        "OPTIMIZE silver_trips",
+        "VACUUM silver_trips RETAIN 168 HOURS",
+    ]
+    assert summary["tables"][0]["before"] == {"numFiles": 3, "sizeInBytes": 100}
+    assert summary["tables"][0]["after"] == {"numFiles": 1, "sizeInBytes": 50}
+    saved: dict[str, Any] = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert saved == summary
+    assert "OPTIMIZE silver_trips" in capsys.readouterr().out
+    with pytest.raises(ValueError):
+        maintenance_spark.run_maintenance(spark, "silver_trips", 24, result_dir=str(tmp_path))
+
+
+def test_maintenance_dry_run_and_no_vacuum_skip_execution(tmp_path: Path) -> None:
+    """Dry-run skips DDL and ``run_vacuum=False`` omits VACUUM from the plan.
+
+    Args:
+        tmp_path: Temporary directory for the summary file.
+    """
+    spark: _MaintenanceSpark = _MaintenanceSpark(
+        [
+            {"numFiles": 1, "sizeInBytes": 10},
+            {"numFiles": 1, "sizeInBytes": 10},
+        ]
+    )
+    summary: dict[str, Any] = maintenance_spark.run_maintenance(
+        spark,
+        "silver_trips",
+        720,
+        run_vacuum=False,
+        dry_run=True,
+        result_dir=str(tmp_path),
+    )
+    assert spark.statements == [
+        "DESCRIBE DETAIL silver_trips",
+        "DESCRIBE DETAIL silver_trips",
+    ]
+    assert summary["tables"][0]["statements"] == ["OPTIMIZE silver_trips"]
+    assert summary["dry_run"] is True
+    assert summary["retention_hours"] == 720
+
+
+def test_cdf_helpers_and_adapter_keep_report_shape() -> None:
+    """CDF table discovery, report payload and adapter statements are stable."""
+    assert cdf.bronze_table_names(
+        ["bronze_green", "bronze_yellow", "other"], "dbo", " dbo.custom , dbo.bronze_yellow"
+    ) == ["dbo.bronze_green", "dbo.bronze_yellow", "dbo.custom"]
+    results: dict[str, bool] = {"dbo.bronze_yellow": True, "dbo.bronze_green": False}
+    assert cdf.cdf_report(results) == {
+        "dbo.bronze_yellow": "true",
+        "dbo.bronze_green": "false",
+    }
+    assert cdf.cdf_exit_payload(results) == {
+        "delta.enableChangeDataFeed": {
+            "dbo.bronze_yellow": "true",
+            "dbo.bronze_green": "false",
+        }
+    }
+    assert cdf.failed_cdf_tables(results) == ["dbo.bronze_green"]
+    assert cdf.cdf_property_enabled([{"key": "delta.enableChangeDataFeed", "value": "TRUE"}])
+    assert not cdf.cdf_property_enabled([{"key": "other", "value": "true"}])
+
+    existing: set[str] = {"dbo.bronze_yellow", "dbo.bronze_green"}
+    spark: _CdfSpark = _CdfSpark(["bronze_yellow", "bronze_green", "dim_other"], existing)
+    payload: dict[str, dict[str, str]] = cdf_spark.run_enable_bronze_cdf(spark, "dbo", "")
+    assert payload == {
+        "delta.enableChangeDataFeed": {
+            "dbo.bronze_green": "true",
+            "dbo.bronze_yellow": "true",
+        }
+    }
+    assert spark.statements == [
+        "ALTER TABLE dbo.bronze_green SET TBLPROPERTIES (delta.enableChangeDataFeed = true)",
+        "SHOW TBLPROPERTIES dbo.bronze_green",
+        "ALTER TABLE dbo.bronze_yellow SET TBLPROPERTIES (delta.enableChangeDataFeed = true)",
+        "SHOW TBLPROPERTIES dbo.bronze_yellow",
+    ]
+
+    missing_spark: _CdfSpark = _CdfSpark(["dim_other"], set())
+    with pytest.raises(RuntimeError, match="no bronze_\\* tables found in schema dbo"):
+        cdf_spark.run_enable_bronze_cdf(missing_spark, "dbo", "")
+
+    failed_spark: _CdfSpark = _CdfSpark(
+        ["bronze_yellow"],
+        {"dbo.bronze_yellow"},
+        properties={"delta.enableChangeDataFeed": "false"},
+    )
+    with pytest.raises(RuntimeError, match="CDF not enabled on"):
+        cdf_spark.run_enable_bronze_cdf(failed_spark, "dbo", "")
+
+    disabled_spark: _CdfSpark = _CdfSpark(["dim_other"], set())
+    assert cdf_spark.enable_cdf(disabled_spark, "dbo.dim_other") is False
+    assert cdf_spark.enable_cdf(spark, "dbo.bronze_yellow") is True
+
+    tracker_spark: _CdfSpark = _CdfSpark(["bronze_yellow"], {"dbo.bronze_yellow"})
+    enabled: set[str] = set()
+    cdf_spark.ensure_cdf_once(tracker_spark, "dbo.bronze_yellow", enabled)
+    cdf_spark.ensure_cdf_once(tracker_spark, "dbo.bronze_yellow", enabled)
+    assert enabled == {"dbo.bronze_yellow"}
+    assert tracker_spark.statements == [
+        "ALTER TABLE dbo.bronze_yellow SET TBLPROPERTIES (delta.enableChangeDataFeed = true)"
+    ]
+    build_spark: _CdfSpark = _CdfSpark(["bronze_yellow"], {"dbo.bronze_yellow"})
+    cdf_spark.ensure_cdf(build_spark, "dbo.bronze_yellow")
+    cdf_spark.ensure_cdf(build_spark, "dbo.missing")
+    assert build_spark.statements == [
+        "ALTER TABLE dbo.bronze_yellow SET TBLPROPERTIES (delta.enableChangeDataFeed = true)"
+    ]

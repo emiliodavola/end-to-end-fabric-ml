@@ -92,19 +92,23 @@ def test_notebook_identifiers_are_validated_before_destructive_statements() -> N
         replay.index("SILVER_TABLE: str =")
     )
     assert replay.index("REPLAY_ROOT: str = validate_relative_path(REPLAY_ROOT)") < (
-        replay.index("def read_slice")
+        replay.index("CONFIG: ReplayConfig = ReplayConfig(")
     )
-    assert (
-        replay.index("def silver_delete_sql")
-        < replay.index("service = validate_service(service)")
-        < replay.index("DELETE FROM {SILVER_TABLE}")
-    )
+    replay_month: str = (ROOT / "src/fabric_forecast/replay_month.py").read_text(encoding="utf-8")
+    assert "def read_slice(" in replay_month
+    replay_silver: str = (ROOT / "src/fabric_forecast/replay_silver.py").read_text(encoding="utf-8")
+    assert "def silver_delete_sql(" in replay_silver
+    assert replay_silver.index("def silver_delete_sql(") < replay_silver.index("DELETE FROM")
     prepare: str = (
         ROOT / "fabric/dataplatform/ops/Prepare_Replay.Notebook/notebook-content.py"
     ).read_text(encoding="utf-8")
-    assert prepare.index("REPLAY_ROOT = validate_relative_path(REPLAY_ROOT)") < prepare.index(
-        "provenance_path"
+    assert prepare.index("REPLAY_ROOT: str = validate_relative_path(REPLAY_ROOT)") < (
+        prepare.index("run_prepare(")
     )
+    replay_prepare: str = (ROOT / "src/fabric_forecast/replay_prepare.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def provenance_path(" in replay_prepare
 
 
 def test_dataplatform_validation_completeness_and_coverage_gates() -> None:

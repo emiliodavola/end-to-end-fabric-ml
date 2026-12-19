@@ -28,13 +28,8 @@ CONSECUTIVE: int = 3
 # CELL ********************
 
 # Forecast monitoring: R_k on 24-hour windows, alerts and gold_monitoring.
-import json
 import os
-import uuid
-from datetime import datetime, timezone
-from typing import Any
 
-import pandas as pd
 from pyspark.sql.types import (
     BooleanType,
     DoubleType,
@@ -45,20 +40,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-from fabric_forecast.monitoring import AlertPolicy, attach_lag7_baseline
-from fabric_forecast.orchestration import (
-    build_failure_summary,
-    build_monitoring_no_predictions_summary,
-    build_monitoring_no_windows_summary,
-    build_monitoring_summary,
-    evaluate_monitoring_run,
-    load_monitoring_actuals,
-    load_monitoring_baseline,
-    load_monitoring_predictions,
-    load_serving_identity,
-    write_monitoring_table,
-    write_summary_json,
-)
+from fabric_forecast.orchestration import run_monitor_forecast
 
 SOURCE_WORKSPACE: str = "ws_dataplatform_dev"
 GOLD_LAKEHOUSE: str = "lh_gold"
@@ -97,107 +79,19 @@ MONITORING_SCHEMA: StructType = StructType(
     ]
 )
 
-
-def write_summary(payload: dict[str, Any]) -> None:
-    """Write the monitoring summary JSON to the analytics lakehouse Files area.
-
-    Args:
-        payload: Summary payload.
-    """
-    write_summary_json(f"{RESULT_DIR}/summary.json", payload)
-
-
-def read_serving_version() -> tuple[str, str]:
-    """Read the serving champion version and model URI from the training summary.
-
-    Returns:
-        The registered version (as a string) and the physical model URI; empty
-        strings when the summary is missing or has no champion.
-    """
-    identity = load_serving_identity(TRAIN_SUMMARY_PATH)
-    return identity.registered_version, identity.model_uri
-
-
-def main() -> dict[str, Any]:
-    """Compute the rolling windows, persist them and summarize the alert state.
-
-    Returns:
-        The monitoring summary.
-    """
-    now: datetime = datetime.now(timezone.utc)
-    run_id: str = str(uuid.uuid4())
-    version, model_uri = read_serving_version()
-    loaded_predictions = load_monitoring_predictions(
-        spark, table=PREDICTIONS_TABLE, lookback_days=LOOKBACK_DAYS
-    )
-    predictions: pd.DataFrame = loaded_predictions.predictions
-    actuals: pd.DataFrame = load_monitoring_actuals(
-        spark, table=HOURLY_TABLE, cutoff=loaded_predictions.cutoff
-    )
-    if actuals.empty:
-        raise ValueError("gold_demand_hourly has no finalized rows")
-    baseline_source: pd.DataFrame = attach_lag7_baseline(actuals)
-    if predictions.empty:
-        summary: dict[str, Any] = build_monitoring_no_predictions_summary(
-            version=version,
-            model_uri=model_uri,
-            run_id=run_id,
-            now=now,
-        )
-        write_summary(summary)
-        return summary
-    baseline: pd.DataFrame = load_monitoring_baseline(
-        spark, table=BASELINE_TABLE, version=version
-    )
-    evaluation = evaluate_monitoring_run(
-        predictions,
-        actuals,
-        baseline_source,
-        baseline,
-        lookback_days=LOOKBACK_DAYS,
-        policy=AlertPolicy(delta=DELTA, consecutive=CONSECUTIVE),
-        model_uri=model_uri,
-        run_id=run_id,
-        created_at=now,
-    )
-    write_monitoring_table(
-        spark,
-        evaluation.table,
-        schema=MONITORING_SCHEMA,
-        table_name=MONITORING_TABLE,
-    )
-    table_exists: bool = bool(spark.catalog.tableExists(MONITORING_TABLE))
-    if evaluation.table.empty:
-        empty: dict[str, Any] = build_monitoring_no_windows_summary(
-            version=version,
-            model_uri=model_uri,
-            run_id=run_id,
-            predictions=evaluation.predictions,
-            actuals=actuals,
-            monitoring_table=table_exists,
-        )
-        write_summary(empty)
-        return empty
-    summary = build_monitoring_summary(
-        version=version,
-        model_uri=model_uri,
-        run_id=run_id,
-        evaluation=evaluation,
-        baseline=baseline,
-        monitoring_table=table_exists,
-    )
-    write_summary(summary)
-    return summary
-
-
-try:
-    result: dict[str, Any] = main()
-    print(json.dumps(result, indent=2, default=str))
-except Exception as exc:
-    failure: dict[str, Any] = build_failure_summary(exc)
-    write_summary(failure)
-    print(json.dumps(failure, indent=2, default=str))
-    raise
+run_monitor_forecast(
+    spark=spark,
+    monitoring_schema=MONITORING_SCHEMA,
+    lookback_days=LOOKBACK_DAYS,
+    delta=DELTA,
+    consecutive=CONSECUTIVE,
+    hourly_table=HOURLY_TABLE,
+    predictions_table=PREDICTIONS_TABLE,
+    monitoring_table=MONITORING_TABLE,
+    baseline_table=BASELINE_TABLE,
+    train_summary_path=TRAIN_SUMMARY_PATH,
+    result_dir=RESULT_DIR,
+)
 
 
 # METADATA ********************

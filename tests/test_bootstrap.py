@@ -137,7 +137,13 @@ def _analytics_config() -> dict[str, Any]:
                 "Monitor_Forecast",
             ],
             "environment_name": "Forecast_Environment",
-            "environment_items": ["Train_Forecast", "Serve_Forecast", "Monitor_Forecast"],
+            "environment_items": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+                "Serve_Forecast",
+                "Monitor_Forecast",
+            ],
             "lakehouse_items": {
                 "lh_analytics": [
                     "Analytics_Smoke",
@@ -183,8 +189,8 @@ def _rule_key(rule: dict[str, Any]) -> tuple[str, str, tuple[str, ...], str, str
     )
 
 
-def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
-    """The dataplatform rules stay semantically identical to the old output."""
+def test_render_parameter_yaml_dataplatform_rules() -> None:
+    """The dataplatform rules scope lakehouses, workspace and Environment ids."""
     text: str = bootstrap.render_parameter_yaml(
         _dataplatform_config(),
         "workspace-id",
@@ -233,6 +239,42 @@ def test_render_parameter_yaml_dataplatform_is_unchanged() -> None:
                 "Validate_Silver",
                 "Build_Gold",
                 "Validate_Gold",
+                "Replay_Month",
+                "Validate_Replay",
+                "Maintenance",
+            ],
+        },
+        {
+            "find_value": bootstrap.ENVIRONMENT_ID_PATTERN,
+            "replace_value": {"DEV": "$items.Environment.Dataplatform_Environment.$id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": [
+                "Ingest_Bronze",
+                "Build_Silver",
+                "Validate_Silver",
+                "Enable_Bronze_CDF",
+                "Build_Gold",
+                "Validate_Gold",
+                "Prepare_Replay",
+                "Replay_Month",
+                "Validate_Replay",
+                "Maintenance",
+            ],
+        },
+        {
+            "find_value": bootstrap.ENVIRONMENT_WORKSPACE_ID_PATTERN,
+            "replace_value": {"DEV": "$workspace.$id"},
+            "is_regex": "true",
+            "item_type": "Notebook",
+            "item_name": [
+                "Ingest_Bronze",
+                "Build_Silver",
+                "Validate_Silver",
+                "Enable_Bronze_CDF",
+                "Build_Gold",
+                "Validate_Gold",
+                "Prepare_Replay",
                 "Replay_Month",
                 "Validate_Replay",
                 "Maintenance",
@@ -288,14 +330,26 @@ def test_render_parameter_yaml_analytics_fixture() -> None:
             "replace_value": {"DEV": "$items.Environment.Forecast_Environment.$id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Train_Forecast", "Serve_Forecast", "Monitor_Forecast"],
+            "item_name": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+                "Serve_Forecast",
+                "Monitor_Forecast",
+            ],
         },
         {
             "find_value": bootstrap.ENVIRONMENT_WORKSPACE_ID_PATTERN,
             "replace_value": {"DEV": "$workspace.$id"},
             "is_regex": "true",
             "item_type": "Notebook",
-            "item_name": ["Train_Forecast", "Serve_Forecast", "Monitor_Forecast"],
+            "item_name": [
+                "Analytics_Smoke",
+                "Validate_Analytics",
+                "Train_Forecast",
+                "Serve_Forecast",
+                "Monitor_Forecast",
+            ],
         },
     ]
     assert sorted(_rule_key(rule) for rule in _rules(text)) == sorted(
