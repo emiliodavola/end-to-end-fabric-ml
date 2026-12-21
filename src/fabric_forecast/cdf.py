@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from fabric_forecast.validation import validate_identifier, validate_table_name
+
 CDF_PROPERTY: str = "delta.enableChangeDataFeed"
 
 
@@ -23,12 +25,19 @@ def bronze_table_names(tables: Iterable[str], schema: str, extra_tables: str) ->
 
     Returns:
         Sorted unique fully qualified table names.
+
+    Raises:
+        ValueError: If the schema, a bronze table name or an extra table is unsafe.
     """
+    schema_name: str = validate_identifier(schema, kind="schema")
     names: list[str] = []
     for table_name in tables:
         if table_name.startswith("bronze_"):
-            names.append(f"{schema}.{table_name}")
-    extras: list[str] = [name.strip() for name in extra_tables.split(",") if name.strip()]
+            qualified: str = validate_identifier(table_name, kind="table")
+            names.append(f"{schema_name}.{qualified}")
+    extras: list[str] = [
+        validate_table_name(name) for name in extra_tables.split(",") if name.strip()
+    ]
     return sorted(set(names) | set(extras))
 
 

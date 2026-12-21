@@ -14,6 +14,7 @@ from datetime import datetime
 from fabric_forecast.replay_gold import DEFAULT_D_MAX_HOURS
 from fabric_forecast.replay_split import DEFAULT_SLICE_MINUTES, slice_bounds
 from fabric_forecast.timegrid import YEAR_MONTH_PATTERN
+from fabric_forecast.validation import validate_service, validate_table_name
 
 D_MAX_SECONDS: int = DEFAULT_D_MAX_HOURS * 60 * 60
 CANONICAL_COLUMNS: list[str] = [
@@ -70,6 +71,19 @@ def is_valid_for_count(duration_seconds: float | None) -> bool:
     return 0.0 < float(duration_seconds) <= D_MAX_SECONDS
 
 
+def _sql_literal(value: str) -> str:
+    """Render a value as a single-quoted SQL string literal.
+
+    Args:
+        value: Literal text to escape.
+
+    Returns:
+        The quoted literal with embedded single quotes doubled.
+    """
+    escaped: str = str(value).replace("'", "''")
+    return f"'{escaped}'"
+
+
 def silver_delete_sql(
     table: str,
     service: str,
@@ -96,12 +110,11 @@ def silver_delete_sql(
         ``year_month IN (...)`` predicate.
 
     Raises:
-        ValueError: If the service is empty, the label is invalid, the list is
-            empty, or a month is not ``YYYY-MM``.
+        ValueError: If the table or service identifier is invalid, the label is
+            invalid, the list is empty, or a month is not ``YYYY-MM``.
     """
-    name: str = str(service).strip()
-    if not name:
-        raise ValueError("service must not be empty")
+    table_name: str = validate_table_name(table)
+    name: str = validate_service(service)
     months: list[str] = sorted({str(month).strip() for month in year_months})
     if not months:
         raise ValueError("year_months must not be empty")
@@ -113,9 +126,9 @@ def silver_delete_sql(
     start, end = slice_bounds(label, slice_minutes=slice_minutes)
     start_sql: str = start.strftime("%Y-%m-%d %H:%M:%S")
     end_sql: str = end.strftime("%Y-%m-%d %H:%M:%S")
-    literals: str = ", ".join(f"'{month}'" for month in months)
+    literals: str = ", ".join(_sql_literal(month) for month in months)
     return (
-        f"DELETE FROM {table} WHERE service = '{name}' "
+        f"DELETE FROM {table_name} WHERE service = {_sql_literal(name)} "
         f"AND year_month IN ({literals}) "
         f"AND pickup_ts >= TIMESTAMP '{start_sql}' "
         f"AND pickup_ts < TIMESTAMP '{end_sql}'"

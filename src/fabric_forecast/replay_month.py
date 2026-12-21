@@ -70,9 +70,11 @@ from fabric_forecast.replay_split import (
 )
 from fabric_forecast.timegrid import is_dst_fold
 from fabric_forecast.validation import (
+    validate_identifier,
     validate_relative_path,
     validate_service,
     validate_slice_label,
+    validate_table_name,
     validate_table_suffix,
 )
 
@@ -105,6 +107,7 @@ CLOCK_FIELDS: tuple[tuple[str, str], ...] = (
     ("updated_at", "timestamp"),
     ("run_id", "string"),
 )
+_MERGE_SOURCE_SQL: str = "MERGE INTO {table} AS target USING {view} AS source "
 
 __all__: list[str] = [
     "CANONICAL_COLUMNS",
@@ -223,10 +226,11 @@ class ReplayConfig:
     requeue_quarantined: bool = False
 
     def __post_init__(self) -> None:
-        """Reject blank workspace-qualified table names.
+        """Reject blank or unsafe workspace-qualified table names.
 
         Raises:
-            ValueError: If any required replay table name is empty.
+            ValueError: If any required replay table name is empty or not a
+                valid table identifier.
         """
         required_tables: tuple[tuple[str, str], ...] = (
             ("silver_table", self.silver_table),
@@ -241,6 +245,11 @@ class ReplayConfig:
             raise ValueError(
                 "ReplayConfig requires explicit table names; missing: " + ", ".join(missing)
             )
+        for name, value in required_tables:
+            try:
+                validate_table_name(value)
+            except ValueError as error:
+                raise ValueError(f"invalid {name}: {value!r}") from error
 
 
 def ledger_schema() -> Any:
@@ -307,6 +316,25 @@ def clock_schema() -> Any:
     )
 
 
+def _validated_lease_minutes(lease_minutes: int) -> int:
+    """Validate a replay lease lifetime before SQL interpolation.
+
+    Args:
+        lease_minutes: Candidate lease lifetime in minutes.
+
+    Returns:
+        The unchanged non-negative integer lifetime.
+
+    Raises:
+        ValueError: If the lifetime is not a non-negative integer.
+    """
+    if isinstance(lease_minutes, bool) or not isinstance(lease_minutes, int):
+        raise ValueError(f"invalid lease_minutes: {lease_minutes!r}")
+    if lease_minutes < 0:
+        raise ValueError(f"invalid lease_minutes: {lease_minutes!r}")
+    return lease_minutes
+
+
 def ledger_write_sql(table: str, view: str) -> str:
     """Return the ownership-guarded ledger upsert MERGE.
 
@@ -316,9 +344,13 @@ def ledger_write_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.slice_id = source.slice_id "
         "AND target.service = source.service "
         "WHEN MATCHED AND target.run_id = source.run_id THEN UPDATE SET * "
@@ -338,9 +370,13 @@ def ledger_renew_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.slice_id = source.slice_id "
         "AND target.service = source.service "
         "WHEN MATCHED AND target.status = 'running' "
@@ -361,9 +397,13 @@ def ledger_requeue_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.slice_id = source.slice_id "
         "AND target.service = source.service "
         "WHEN MATCHED AND target.status = 'quarantined' THEN UPDATE SET *"
@@ -380,14 +420,19 @@ def ledger_claim_sql(table: str, view: str, lease_minutes: int) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name, view identifier or lease lifetime is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    lease: int = _validated_lease_minutes(lease_minutes)
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.slice_id = source.slice_id "
         "AND target.service = source.service "
         "WHEN MATCHED AND (target.status <> 'done' "
         "AND (target.status <> 'running' OR target.started_at IS NULL "
-        f"OR target.started_at < source.started_at - INTERVAL {lease_minutes} MINUTES)) "
+        f"OR target.started_at < source.started_at - INTERVAL {lease} MINUTES)) "
         "THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
@@ -402,9 +447,13 @@ def watermark_merge_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.service = source.service "
         "WHEN MATCHED AND source.last_hour >= target.last_hour AND ("
         "(target.run_id = source.run_id) OR (source.updated_at > target.updated_at)) "
@@ -422,9 +471,13 @@ def clock_merge_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.mode = source.mode "
         "WHEN MATCHED AND source.simulated_now >= target.simulated_now AND ("
         "(target.run_id = source.run_id) OR (source.updated_at > target.updated_at)) "
@@ -442,9 +495,13 @@ def daily_merge_sql(table: str, view: str) -> str:
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
-    return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
+    return _MERGE_SOURCE_SQL.format(table=table_name, view=view_name) + (
         "ON target.service = source.service AND target.date = source.date "
         "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
     )
@@ -642,16 +699,20 @@ def write_silver(
 
     Returns:
         The number of canonical rows written.
+
+    Raises:
+        ValueError: If the service, label or table name is invalid.
     """
     service_name: str = validate_service(service)
     label_text: str = validate_slice_label(label)
+    silver_name: str = validate_table_name(silver_table)
     canonical: DataFrame = canonical_frame(frame, service_name).coalesce(1)
     count: int = canonical.count()
     if assert_owned is not None:
         assert_owned()
-    if not spark.catalog.tableExists(silver_table):
+    if not spark.catalog.tableExists(silver_name):
         canonical.write.partitionBy("service", "year_month").format("delta").saveAsTable(
-            silver_table
+            silver_name
         )
         return count
     year_months: list[str] = sorted(
@@ -662,7 +723,7 @@ def write_silver(
     if year_months:
         spark.sql(
             silver_delete_sql(
-                silver_table,
+                silver_name,
                 service_name,
                 label_text,
                 year_months,
@@ -671,7 +732,7 @@ def write_silver(
         )
     if assert_owned is not None:
         assert_owned()
-    canonical.write.mode("append").format("delta").saveAsTable(silver_table)
+    canonical.write.mode("append").format("delta").saveAsTable(silver_name)
     return count
 
 
@@ -694,10 +755,15 @@ def write_gold(
 
     Returns:
         The number of hour rows merged.
+
+    Raises:
+        ValueError: If the service or a table name is invalid.
     """
+    service_name: str = validate_service(service)
+    silver_name: str = validate_table_name(silver_table)
+    gold_name: str = validate_table_name(gold_table)
     from pyspark.sql import functions as F
 
-    service_name: str = validate_service(service)
     if not hours:
         return 0
     hours_frame: DataFrame = spark.createDataFrame(
@@ -706,7 +772,7 @@ def write_gold(
     window_start: datetime = hours[0]
     window_end: datetime = hours[-1] + timedelta(hours=1)
     silver: DataFrame = (
-        spark.read.table(silver_table)
+        spark.read.table(silver_name)
         .where(F.col("service") == service_name)
         .where(F.col("valid_for_count"))
         .where(F.col("pickup_ts") >= F.lit(window_start))
@@ -735,11 +801,11 @@ def write_gold(
         .select(*GOLD_COLUMNS)
         .coalesce(1)
     )
-    if not spark.catalog.tableExists(gold_table):
-        gold.write.format("delta").saveAsTable(gold_table)
+    if not spark.catalog.tableExists(gold_name):
+        gold.write.format("delta").saveAsTable(gold_name)
         return len(hours)
     gold.createOrReplaceTempView("_replay_hourly")
-    spark.sql(hourly_merge_sql(gold_table, "_replay_hourly"))
+    spark.sql(hourly_merge_sql(gold_name, "_replay_hourly"))
     return len(hours)
 
 
@@ -783,11 +849,15 @@ def load_ledger(
 
     Returns:
         One row per plan key.
+
+    Raises:
+        ValueError: If the ledger table name is invalid.
     """
-    if not spark.catalog.tableExists(ledger_table):
+    ledger_name: str = validate_table_name(ledger_table)
+    if not spark.catalog.tableExists(ledger_name):
         return initial_ledger(plan)
     existing: list[LedgerRow] = []
-    for record in spark.read.table(ledger_table).collect():
+    for record in spark.read.table(ledger_name).collect():
         row: LedgerRow = ledger_row_from_record(record)
         if row.status is ReplayStatus.FAILED and row.attempts >= retry_cap:
             row = quarantine(row)
@@ -815,14 +885,18 @@ def requeue_quarantined(
 
     Returns:
         The requeued keys, each ``{"slice_id": ISO-8601 UTC, "service": name}``.
+
+    Raises:
+        ValueError: If the ledger table name or service is invalid.
     """
-    if not spark.catalog.tableExists(ledger_table):
+    ledger_name: str = validate_table_name(ledger_table)
+    if not spark.catalog.tableExists(ledger_name):
         return []
     service_name: str = service.strip().lower()
     if service_name:
         service_name = validate_service(service_name)
     staged_rows: list[LedgerRow] = []
-    for record in spark.read.table(ledger_table).collect():
+    for record in spark.read.table(ledger_name).collect():
         row: LedgerRow = ledger_row_from_record(record)
         if row.status is not ReplayStatus.QUARANTINED:
             continue
@@ -835,7 +909,7 @@ def requeue_quarantined(
     frame: DataFrame = spark.createDataFrame(payload, schema=ledger_schema())
     view: str = f"_replay_requeue_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(ledger_requeue_sql(ledger_table, view))
+    spark.sql(ledger_requeue_sql(ledger_name, view))
     return [
         {"slice_id": as_utc(row.slice_id).isoformat(), "service": row.service}
         for row in staged_rows
@@ -849,14 +923,18 @@ def write_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> None:
         spark: Active Spark session.
         row: Ledger row.
         ledger_table: Replay ledger table name.
+
+    Raises:
+        ValueError: If the ledger table name is invalid.
     """
+    ledger_name: str = validate_table_name(ledger_table)
     frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=ledger_schema())
-    if not spark.catalog.tableExists(ledger_table):
-        frame.write.format("delta").saveAsTable(ledger_table)
+    if not spark.catalog.tableExists(ledger_name):
+        frame.write.format("delta").saveAsTable(ledger_name)
         return
     view: str = f"_replay_ledger_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(ledger_write_sql(ledger_table, view))
+    spark.sql(ledger_write_sql(ledger_name, view))
 
 
 def _ledger_owned_by(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
@@ -869,11 +947,15 @@ def _ledger_owned_by(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
 
     Returns:
         ``True`` only when the stored row is ``running`` for ``row.run_id``.
+
+    Raises:
+        ValueError: If the ledger table name is invalid.
     """
+    ledger_name: str = validate_table_name(ledger_table)
     from pyspark.sql import functions as F
 
     records: list[Any] = (
-        spark.read.table(ledger_table)
+        spark.read.table(ledger_name)
         .where(F.col("service") == row.service)
         .where(F.col("slice_id") == F.lit(as_utc(row.slice_id)))
         .collect()
@@ -907,15 +989,20 @@ def claim_ledger(
 
     Returns:
         ``True`` when this run owns the row.
+
+    Raises:
+        ValueError: If the ledger table name or lease lifetime is invalid.
     """
+    ledger_name: str = validate_table_name(ledger_table)
+    lease: int = _validated_lease_minutes(lease_minutes)
     frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=ledger_schema())
-    if not spark.catalog.tableExists(ledger_table):
-        frame.write.format("delta").saveAsTable(ledger_table)
+    if not spark.catalog.tableExists(ledger_name):
+        frame.write.format("delta").saveAsTable(ledger_name)
         return True
     view: str = f"_replay_claim_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(ledger_claim_sql(ledger_table, view, lease_minutes))
-    return _ledger_owned_by(spark, row, ledger_table=ledger_table)
+    spark.sql(ledger_claim_sql(ledger_name, view, lease))
+    return _ledger_owned_by(spark, row, ledger_table=ledger_name)
 
 
 def renew_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
@@ -932,14 +1019,18 @@ def renew_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
 
     Returns:
         ``True`` only when this run still owns the running row.
+
+    Raises:
+        ValueError: If the ledger table name is invalid.
     """
-    if not spark.catalog.tableExists(ledger_table):
+    ledger_name: str = validate_table_name(ledger_table)
+    if not spark.catalog.tableExists(ledger_name):
         return False
     frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=ledger_schema())
     view: str = f"_replay_renew_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(ledger_renew_sql(ledger_table, view))
-    return _ledger_owned_by(spark, row, ledger_table=ledger_table)
+    spark.sql(ledger_renew_sql(ledger_name, view))
+    return _ledger_owned_by(spark, row, ledger_table=ledger_name)
 
 
 def read_watermark(spark: Any, service: str, *, watermark_table: str) -> datetime | None:
@@ -952,12 +1043,19 @@ def read_watermark(spark: Any, service: str, *, watermark_table: str) -> datetim
 
     Returns:
         The naive local hour, or ``None`` when the service has no watermark.
+
+    Raises:
+        ValueError: If the service or watermark table name is invalid.
     """
+    service_name: str = validate_service(service)
+    watermark_name: str = validate_table_name(watermark_table)
     from pyspark.sql import functions as F
 
-    if not spark.catalog.tableExists(watermark_table):
+    if not spark.catalog.tableExists(watermark_name):
         return None
-    rows: list[Any] = spark.read.table(watermark_table).where(F.col("service") == service).collect()
+    rows: list[Any] = (
+        spark.read.table(watermark_name).where(F.col("service") == service_name).collect()
+    )
     if not rows:
         return None
     value: Any = rows[0]["last_hour"]
@@ -984,8 +1082,12 @@ def write_watermark(
         last_hour: Last finalized hour written.
         run_id: Run that wrote it.
         watermark_table: Replay watermark table name.
+
+    Raises:
+        ValueError: If the service or watermark table name is invalid.
     """
     service_name: str = validate_service(service)
+    watermark_name: str = validate_table_name(watermark_table)
     payload: dict[str, Any] = {
         "service": service_name,
         "last_hour": last_hour,
@@ -993,12 +1095,12 @@ def write_watermark(
         "run_id": run_id,
     }
     frame: DataFrame = spark.createDataFrame([payload], schema=watermark_schema())
-    if not spark.catalog.tableExists(watermark_table):
-        frame.write.format("delta").saveAsTable(watermark_table)
+    if not spark.catalog.tableExists(watermark_name):
+        frame.write.format("delta").saveAsTable(watermark_name)
         return
     view: str = f"_replay_watermark_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(watermark_merge_sql(watermark_table, view))
+    spark.sql(watermark_merge_sql(watermark_name, view))
 
 
 def write_clock(
@@ -1015,7 +1117,11 @@ def write_clock(
         simulated_now: Slot that the replay just processed.
         run_id: Cycle run identifier.
         clock_table: Replay clock table name.
+
+    Raises:
+        ValueError: If the clock table name is invalid.
     """
+    clock_name: str = validate_table_name(clock_table)
     payload: dict[str, Any] = {
         "mode": "replay",
         "simulated_now": as_utc(simulated_now),
@@ -1023,12 +1129,12 @@ def write_clock(
         "run_id": run_id,
     }
     frame: DataFrame = spark.createDataFrame([payload], schema=clock_schema())
-    if not spark.catalog.tableExists(clock_table):
-        frame.write.format("delta").saveAsTable(clock_table)
+    if not spark.catalog.tableExists(clock_name):
+        frame.write.format("delta").saveAsTable(clock_name)
         return
     view: str = f"_replay_clock_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
-    spark.sql(clock_merge_sql(clock_table, view))
+    spark.sql(clock_merge_sql(clock_name, view))
 
 
 def write_daily(
@@ -1050,16 +1156,21 @@ def write_daily(
 
     Returns:
         The number of daily rows merged.
+
+    Raises:
+        ValueError: If the service or a table name is invalid.
     """
+    service_name: str = validate_service(service)
+    daily_name: str = validate_table_name(daily_table)
+    gold_name: str = validate_table_name(gold_table)
     from pyspark.sql import functions as F
 
-    service_name: str = validate_service(service)
     if not hours:
         return 0
     dates: list[Any] = sorted({hour.date() for hour in hours})
-    if not spark.catalog.tableExists(daily_table):
+    if not spark.catalog.tableExists(daily_name):
         return 0
-    hourly: DataFrame = spark.table(gold_table).where(F.col("service") == service_name)
+    hourly: DataFrame = spark.table(gold_name).where(F.col("service") == service_name)
     daily: DataFrame = (
         hourly.withColumn("date", F.to_date("pickup_hour"))
         .where(F.col("date").isin(dates))
@@ -1077,10 +1188,10 @@ def write_daily(
         )
         .withColumn("iso_week", F.weekofyear("date").cast("int"))
     )
-    if spark.catalog.tableExists(daily_table):
+    if spark.catalog.tableExists(daily_name):
         view: str = f"_replay_daily_{uuid.uuid4().hex}"
         daily.createOrReplaceTempView(view)
-        spark.sql(daily_merge_sql(daily_table, view))
+        spark.sql(daily_merge_sql(daily_name, view))
     return len(dates)
 
 
@@ -1102,15 +1213,20 @@ def unfinished_horizon(
     Returns:
         The floor hour of the earliest non-done slice up to the current slot,
         or ``None`` when no earlier slice is unfinished.
+
+    Raises:
+        ValueError: If the service or ledger table name is invalid.
     """
+    service_name: str = validate_service(service)
+    ledger_name: str = validate_table_name(ledger_table)
     from pyspark.sql import functions as F
 
-    if not spark.catalog.tableExists(ledger_table):
+    if not spark.catalog.tableExists(ledger_name):
         return None
     current_slot: datetime = slot_from_label(current_label)
     rows: list[Any] = (
-        spark.read.table(ledger_table)
-        .where(F.col("service") == service)
+        spark.read.table(ledger_name)
+        .where(F.col("service") == service_name)
         .where(F.col("status") != ReplayStatus.DONE.value)
         .collect()
     )
@@ -1559,11 +1675,12 @@ def validate_replay_window(
         )
     from pyspark.sql import functions as F
 
+    gold_name: str = validate_table_name(config.gold_table)
     not_before: datetime
     not_after: datetime
     not_before, not_after = replay_month_bounds(config.replay_start)
     missing: list[dict[str, Any]] = []
-    if not spark.catalog.tableExists(config.gold_table):
+    if not spark.catalog.tableExists(gold_name):
         return build_validation_result(
             [{"reason": "gold table missing"}],
             rows,
@@ -1585,7 +1702,7 @@ def validate_replay_window(
             .agg(F.count(F.lit(1)).cast("long").alias("source_trips"))
         )
         gold_rows_frame: DataFrame = (
-            spark.table(config.gold_table)
+            spark.table(gold_name)
             .where(F.col("service") == service)
             .where(F.col("pickup_hour") >= F.lit(not_before))
             .where(F.col("pickup_hour") <= F.lit(not_after))

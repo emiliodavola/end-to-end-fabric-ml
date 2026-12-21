@@ -1893,3 +1893,85 @@ def test_completed_window_validates_the_full_replay_month(
         "incomplete_hours": [],
     }
     assert summary["status"] == "partial"
+
+
+def test_replay_month_sql_builders_validate_table_and_view_identifiers() -> None:
+    """S39: every replay-month SQL builder rejects unsafe table and view names."""
+    builders: list[Callable[[str, str], str]] = [
+        shared_month.ledger_write_sql,
+        shared_month.ledger_renew_sql,
+        shared_month.ledger_requeue_sql,
+        shared_month.watermark_merge_sql,
+        shared_month.clock_merge_sql,
+        shared_month.daily_merge_sql,
+    ]
+    for builder in builders:
+        with pytest.raises(ValueError, match="invalid table name"):
+            builder("gold_replay_ledger; DROP TABLE x", "view")
+        with pytest.raises(ValueError, match="invalid view"):
+            builder("gold_replay_ledger", "view; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        shared_month.ledger_claim_sql("gold_replay_ledger; DROP TABLE x", "view", 15)
+    with pytest.raises(ValueError, match="invalid view"):
+        shared_month.ledger_claim_sql("gold_replay_ledger", "view; DROP TABLE x", 15)
+    with pytest.raises(ValueError, match="invalid lease_minutes"):
+        shared_month.ledger_claim_sql("gold_replay_ledger", "view", -1)
+    injected_lease: Any = "15; DROP TABLE x"
+    with pytest.raises(ValueError, match="invalid lease_minutes"):
+        shared_month.ledger_claim_sql("gold_replay_ledger", "view", injected_lease)
+
+
+def test_replay_config_and_adapters_validate_identifiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S39: replay config and Spark adapters reject unsafe names when called directly.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    with pytest.raises(ValueError, match="silver_table"):
+        shared_month.ReplayConfig(
+            replay_start="2026-08-01T0000",
+            replay_end="2026-08-01T0030",
+            **{**REPLAY_TABLES, "silver_table": "silver_trips; DROP TABLE x"},
+        )
+    _install_fake_pyspark(monkeypatch)
+    spark: Any = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda name: False),
+    )
+    with pytest.raises(ValueError, match="invalid table name"):
+        shared_month.read_watermark(spark, "yellow", watermark_table="watermark; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid service"):
+        shared_month.read_watermark(spark, "tram", watermark_table="gold_replay_watermark")
+    plan: Any = shared_replay.ReplayPlan(
+        replay_start=slot_to_aware("2026-08-01T0000"),
+        replay_end=slot_to_aware("2026-08-01T0000"),
+        services=("yellow",),
+    )
+    with pytest.raises(ValueError, match="invalid table name"):
+        shared_month.load_ledger(
+            spark,
+            plan,
+            ledger_table="gold_replay_ledger; DROP TABLE x",
+            retry_cap=3,
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        shared_month.unfinished_horizon(
+            spark,
+            "yellow",
+            "2026-08-01T0000",
+            ledger_table="gold_replay_ledger; DROP TABLE x",
+        )
+    monkeypatch.setattr(
+        shared_month,
+        "canonical_frame",
+        lambda frame, service: pytest.fail("canonical_frame must not run for an invalid table"),
+    )
+    with pytest.raises(ValueError, match="invalid table name"):
+        shared_month.write_silver(
+            spark,
+            "yellow",
+            "2026-08-01T0000",
+            frame=object(),
+            silver_table="silver_trips; DROP TABLE x",
+        )

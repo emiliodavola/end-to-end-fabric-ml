@@ -913,6 +913,31 @@ def test_cdf_helpers_and_adapter_keep_report_shape() -> None:
     ]
 
 
+def test_cdf_builders_and_adapters_reject_invalid_identifiers() -> None:
+    """S39: CDF discovery and SQL adapters validate schema and table identifiers."""
+    with pytest.raises(ValueError, match="invalid schema"):
+        cdf.bronze_table_names(["bronze_yellow"], "dbo; DROP TABLE x", "")
+    with pytest.raises(ValueError, match="invalid table"):
+        cdf.bronze_table_names(["bronze_yellow; DROP TABLE x"], "dbo", "")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf.bronze_table_names(["bronze_yellow"], "dbo", "dbo.custom; DROP TABLE x")
+
+    spark: _CdfSpark = _CdfSpark(["bronze_yellow"], {"dbo.bronze_yellow"})
+    enabled: set[str] = set()
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.ensure_cdf(spark, "dbo.bronze_yellow; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.ensure_cdf_once(spark, "dbo.bronze_yellow; DROP TABLE x", enabled)
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.enable_cdf(spark, "dbo.bronze_yellow; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid schema"):
+        cdf_spark.run_enable_bronze_cdf(spark, "dbo; DROP TABLE x", "")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.run_enable_bronze_cdf(spark, "dbo", "dbo.custom; DROP TABLE x")
+    assert enabled == set()
+    assert spark.statements == []
+
+
 class _FakeReplayColumn:
     """Column reference or predicate for offline replay reconciliation tests."""
 

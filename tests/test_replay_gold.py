@@ -157,6 +157,14 @@ def test_hourly_merge_sql_is_keyed_on_service_and_hour() -> None:
     assert "WHEN NOT MATCHED THEN INSERT *" in text
 
 
+def test_hourly_merge_sql_rejects_invalid_table_and_view_identifiers() -> None:
+    """S39: the hourly MERGE validates its target table and staged view."""
+    with pytest.raises(ValueError, match="invalid table name"):
+        hourly_merge_sql("gold_demand_hourly; DROP TABLE x", "_replay_hourly")
+    with pytest.raises(ValueError, match="invalid view"):
+        hourly_merge_sql("gold_demand_hourly", "_replay_hourly; DROP TABLE x")
+
+
 def test_watermark_none_writes_every_finalized_hour_in_the_month() -> None:
     """A missing watermark backfills from the month start to the finalized hour."""
     assert hours_from_watermark(
