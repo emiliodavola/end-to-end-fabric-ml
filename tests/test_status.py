@@ -145,6 +145,54 @@ def test_download_summary_raises_on_download_failure() -> None:
         status.download_summary("ws_analytics_dev", runner=_runner([], cp_code=1))
 
 
+def test_download_optional_json_reports_classified_corrupt_error() -> None:
+    """Corrupt optional JSON names the artifact and its corrupt classification."""
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve a truncated JSON payload.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result with corrupt JSON.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        Path(cmd[3]).write_text('{"status":', encoding="utf-8")
+        return _proc({})
+
+    with pytest.raises(status.fabric_cli.FabricError) as excinfo:
+        status.download_optional_json("ws_dataplatform_dev", "summary.json", runner=run)
+    message: str = str(excinfo.value)
+    assert "summary.json" in message
+    assert "corrupt" in message
+
+
+def test_download_optional_json_reports_non_object_shape() -> None:
+    """A non-object optional JSON artifact stays a clear shape error."""
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve a JSON array payload.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result with a JSON array.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        Path(cmd[3]).write_text("[1, 2]", encoding="utf-8")
+        return _proc({})
+
+    with pytest.raises(status.fabric_cli.FabricError) as excinfo:
+        status.download_optional_json("ws_dataplatform_dev", "summary.json", runner=run)
+    message: str = str(excinfo.value)
+    assert "summary.json" in message
+    assert "not a JSON object" in message
+
+
 def test_download_summary_raises_for_invalid_json() -> None:
     """Malformed JSON is a query failure, not an absent summary."""
 

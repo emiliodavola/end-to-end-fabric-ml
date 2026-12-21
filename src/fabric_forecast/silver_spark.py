@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import reduce
 from typing import Any
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.cdf import cdf_property_enabled
 from fabric_forecast.cdf_spark import ensure_cdf
 from fabric_forecast.quality import (
@@ -178,15 +179,14 @@ def fhvhv_total_expression() -> Any:
 
 
 def _write_json(path: str, payload: object, *, indent: int | None = None) -> None:
-    """Write a JSON payload to a lakehouse Files path.
+    """Write a JSON payload atomically to a lakehouse Files path.
 
     Args:
         path: Destination file path.
         payload: JSON-serializable payload.
         indent: Optional indentation width.
     """
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=indent, default=str)
+    atomic_write_json(path, payload, indent=indent)
 
 
 def _write_errors(result_dir: str, failed: list[dict[str, str]]) -> None:
@@ -196,8 +196,7 @@ def _write_errors(result_dir: str, failed: list[dict[str, str]]) -> None:
         result_dir: Directory for ``errors.json``.
         failed: Failure records.
     """
-    with open(f"{result_dir}/errors.json", "w", encoding="utf-8") as handle:
-        json.dump(failed, handle, indent=2)
+    _write_json(f"{result_dir}/errors.json", failed, indent=2)
 
 
 def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
@@ -207,8 +206,7 @@ def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
         result_dir: Directory for ``progress.json``.
         payload: Progress payload.
     """
-    with open(f"{result_dir}/progress.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
+    _write_json(f"{result_dir}/progress.json", payload)
 
 
 def _persist_ledger(
@@ -443,8 +441,7 @@ def run_silver_build(
         config=config,
         finished_at=datetime.now(UTC).isoformat(),
     )
-    with open(f"{result_dir}/summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
+    _write_json(f"{result_dir}/summary.json", summary, indent=2)
     _write_errors(result_dir, failed)
     _write_progress(
         result_dir,

@@ -228,7 +228,7 @@ render.yaml         # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # CI-gated pinned Render CLI deploy of the exact main commit
 odd/
   tasks/            # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
-                    # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
+                    # august-replay, bug-sweep, bug-sweep-2026-12, ci-security-release, dashboard-refresh,
                     # dataplatform-profile, dataplatform-reliability, docs-consistency,
                     # full-teardown, gold-layer,
                     # hourly-forecast, interval-calibration, monitoring, render-deployment,
@@ -1290,6 +1290,15 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   `/lakehouse/default/Files/reference/tlc_codes.csv` failed with an ABFS `HEAD 400` on OneLake;
   `Files/reference/tlc_codes.csv` (relative to the default lakehouse) works. Python `open` keeps
   using `/lakehouse/default/Files/...`.
+- **Runtime JSON artifacts are written atomically and validated on read.** Summaries, progress,
+  validation, maintenance, replay and gold JSON under lakehouse `Files/` use
+  `fabric_forecast.atomic_io`: a same-directory temporary file plus `os.replace`, UTF-8 with
+  `ensure_ascii=False`. Readers validate the JSON object shape and raise a classified
+  `JsonArtifactError` for truncated, corrupt or wrongly shaped files; `status` reports that as a
+  clear nonzero error. Same-directory temporary files keep the rename on the same mount so
+  `os.replace` is an atomic rename on Fabric Files (OneLake FUSE); if `os.replace` is unsupported
+  or refused, the write raises `OSError`, leaves the target untouched and removes the temporary
+  file, so rerunning is safe (never fall back to in-place truncation).
 - **Gold timestamps are already New York wall time.** `Build_Gold` and `Validate_Gold` pin
   `spark.sql.session.timeZone = UTC` so Spark does not re-convert the naive labels, and compute the
   US DST transitions with the deterministic rule. Never call `to_utc_timestamp` /

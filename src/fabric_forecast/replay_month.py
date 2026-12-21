@@ -9,7 +9,6 @@ PySpark is imported lazily so the module remains importable without PySpark.
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from contextlib import suppress
@@ -17,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.replay import (
     DEFAULT_LEASE_MINUTES,
     DEFAULT_RETRY_CAP,
@@ -430,8 +430,7 @@ def write_progress(
         "ledger": summarize(ledger),
         "updated_at": datetime.now(UTC).isoformat(),
     }
-    with open(f"{result_dir}/progress.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/progress.json", payload, indent=2)
 
 
 def write_summary(
@@ -448,12 +447,10 @@ def write_summary(
         filename: Summary file name; a blocked fire writes ``blocked.json`` so it
             does not overwrite the active batch.
     """
-    with open(f"{result_dir}/{filename}", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/{filename}", summary, indent=2)
     if summary.get("mode") == "manual":
         name: str = f"{summary['service']}_{summary['slice_label']}"
-        with open(f"{result_dir}/slice_{name}.json", "w", encoding="utf-8") as handle:
-            json.dump(summary, handle, indent=2, default=str)
+        atomic_write_json(f"{result_dir}/slice_{name}.json", summary, indent=2)
 
 
 def column_or_null(df: DataFrame, names: list[str], data_type: str) -> Column:

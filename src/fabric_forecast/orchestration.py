@@ -16,7 +16,6 @@ here, so the full orchestration can be tested offline with fake adapters.
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -26,6 +25,7 @@ from typing import Any, Protocol
 
 import pandas as pd
 
+from fabric_forecast.atomic_io import atomic_write_json, load_json_object
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
 from fabric_forecast.monitoring import (
     AlertPolicy,
@@ -631,30 +631,31 @@ def sql_timestamp(value: pd.Timestamp) -> str:
 
 
 def load_summary_json(path: str) -> dict[str, Any]:
-    """Read a JSON summary file, returning an empty mapping when absent.
+    """Read a validated JSON summary file, returning an empty mapping when absent.
 
     Args:
         path: Summary file path.
 
     Returns:
         The parsed mapping, or an empty mapping when the file is absent.
+
+    Raises:
+        JsonArtifactError: If the file is corrupt, truncated or not a JSON object.
     """
-    if not os.path.exists(path):
+    try:
+        return load_json_object(path, source=path)
+    except FileNotFoundError:
         return {}
-    with open(path, encoding="utf-8") as handle:
-        payload: dict[str, Any] = json.load(handle)
-    return payload
 
 
 def write_summary_json(path: str, payload: Mapping[str, Any]) -> None:
-    """Write a summary mapping as formatted JSON.
+    """Atomically write a summary mapping as formatted UTF-8 JSON.
 
     Args:
         path: Destination path.
         payload: Summary mapping.
     """
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(dict(payload), handle, indent=2, default=str)
+    atomic_write_json(path, dict(payload), indent=2)
 
 
 def monitoring_windows(
@@ -1459,10 +1460,11 @@ def persist_interval_artifacts(
             "gates": interval.gates,
             "rows": interval.report.to_dict(orient="records"),
         }
-        with open(
-            os.path.join(result_dir, "interval_report.json"), "w", encoding="utf-8"
-        ) as handle:
-            json.dump(report_payload, handle, indent=2, default=str)
+        atomic_write_json(
+            f"{result_dir}/interval_report.json",
+            report_payload,
+            indent=2,
+        )
     return IntervalArtifactsResult(
         calibration_written=calibration_written,
         interval_residuals_written=interval_residuals_written,

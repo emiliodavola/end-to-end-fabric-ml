@@ -10,7 +10,6 @@ in an interpreter without PySpark.
 from __future__ import annotations
 
 import csv
-import json
 import os
 import time
 import uuid
@@ -18,6 +17,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.request import Request, urlopen
 
+from fabric_forecast.atomic_io import atomic_write_json, load_json_object
 from fabric_forecast.replay import service_list
 from fabric_forecast.replay_split import (
     DEFAULT_SLICE_MINUTES,
@@ -155,8 +155,7 @@ def write_prepare_summary(summary: dict[str, Any], result_dir: str, month: str) 
         result_dir: Result directory under the lakehouse Files area.
         month: ``YYYY-MM`` replay month.
     """
-    with open(f"{result_dir}/prepare_summary_{month}.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/prepare_summary_{month}.json", summary, indent=2)
 
 
 def download(url: str, destination: str) -> dict[str, Any]:
@@ -200,8 +199,7 @@ def download(url: str, destination: str) -> dict[str, Any]:
                 "last_modified": last_modified,
                 "downloaded_at": datetime.now(UTC).isoformat(),
             }
-            with open(provenance_path(destination), "w", encoding="utf-8") as handle:
-                json.dump(provenance, handle, indent=2)
+            atomic_write_json(provenance_path(destination), provenance, indent=2)
             return provenance
         except Exception:
             if os.path.exists(temporary):
@@ -238,6 +236,8 @@ def load_month_file(
 
     Raises:
         RuntimeError: If a reused or freshly downloaded file fails validation.
+        JsonArtifactError: If an existing provenance sidecar is corrupt or not
+            a JSON object.
     """
     local_path: str = f"{landing_dir}/{service}_{month}.parquet"
     relative_dir: str = landing_dir.removeprefix("/lakehouse/default/")
@@ -246,8 +246,7 @@ def load_month_file(
     expected: dict[str, str] = manifest_expectation(service, month)
     metadata: dict[str, Any] | None = None
     if os.path.exists(meta_path):
-        with open(meta_path, encoding="utf-8") as handle:
-            metadata = json.load(handle)
+        metadata = load_json_object(meta_path, source=meta_path)
     reuse_ok: bool = False
     if (
         os.path.exists(local_path)
@@ -377,6 +376,10 @@ def prepare_service(
 
     Returns:
         The per-service summary.
+
+    Raises:
+        JsonArtifactError: If a landing provenance sidecar is corrupt or not a
+            JSON object.
     """
     from pyspark.sql import functions as F
 
@@ -392,8 +395,9 @@ def prepare_service(
     )
     reused: bool = os.path.exists(local_path) and int(os.path.getmtime(local_path)) == before_mtime
     size_bytes: int = os.path.getsize(local_path)
-    with open(provenance_path(local_path), encoding="utf-8") as handle:
-        provenance: dict[str, Any] = json.load(handle)
+    provenance: dict[str, Any] = load_json_object(
+        provenance_path(local_path), source=provenance_path(local_path)
+    )
     null_pickup: int = raw_current.where(F.col(pickup).isNull()).count()
     frames: list[DataFrame] = [
         select_month(raw_current, pickup, month, month_start, month_end, current_url)

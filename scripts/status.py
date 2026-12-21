@@ -21,6 +21,8 @@ import fabric_config
 import window_config
 from month_utils import month_range
 
+from fabric_forecast.atomic_io import JsonArtifactError, parse_json_object
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
 DEFAULT_PROFILE: str = "analytics"
@@ -115,8 +117,27 @@ def _download_text(
             raise fabric_cli.FabricError(f"failed to download {source}: {detail}")
         try:
             return destination.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise fabric_cli.FabricError(f"failed to read downloaded file {source}") from exc
+
+
+def _artifact_error(label: str, error: JsonArtifactError) -> fabric_cli.FabricError:
+    """Translate a classified JSON artifact error into a Fabric CLI failure.
+
+    Args:
+        label: Artifact label used in the message.
+        error: Classified loader error.
+
+    Returns:
+        A ``FabricError`` with a clear artifact-specific message.
+    """
+    if error.kind == "corrupt":
+        return fabric_cli.FabricError(f"{label} is not valid JSON (corrupt): {error.detail}")
+    if error.kind == "shape":
+        return fabric_cli.FabricError(
+            f"{label} is not a JSON object (invalid shape): {error.detail}"
+        )
+    return fabric_cli.FabricError(f"{label} could not be read: {error.detail}")
 
 
 def download_summary(
@@ -137,7 +158,8 @@ def download_summary(
         The summary, or ``None`` when the summary file does not exist.
 
     Raises:
-        fabric_cli.FabricError: If the existence probe, download or JSON parse fails.
+        fabric_cli.FabricError: If the existence probe, download or JSON
+            validation fails.
     """
     resolved_path: str = summary_path or ""
     if not resolved_path:
@@ -156,12 +178,9 @@ def download_summary(
     if raw is None:
         return None
     try:
-        payload: Any = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise fabric_cli.FabricError(f"serving summary {resolved_path} is not valid JSON") from exc
-    if not isinstance(payload, dict):
-        raise fabric_cli.FabricError(f"serving summary {resolved_path} is not a JSON object")
-    return dict(payload)
+        return parse_json_object(raw, source=resolved_path)
+    except JsonArtifactError as exc:
+        raise _artifact_error(f"serving summary {resolved_path}", exc) from exc
 
 
 def download_optional_json(
@@ -181,18 +200,15 @@ def download_optional_json(
         The parsed object, or ``None`` when absent.
 
     Raises:
-        fabric_cli.FabricError: If download or JSON parsing fails.
+        fabric_cli.FabricError: If download or JSON validation fails.
     """
     raw: str | None = _download_text(workspace, relative_path, runner=runner)
     if raw is None:
         return None
     try:
-        payload: Any = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise fabric_cli.FabricError(f"{relative_path} is not valid JSON") from exc
-    if not isinstance(payload, dict):
-        raise fabric_cli.FabricError(f"{relative_path} is not a JSON object")
-    return dict(payload)
+        return parse_json_object(raw, source=relative_path)
+    except JsonArtifactError as exc:
+        raise _artifact_error(relative_path, exc) from exc
 
 
 def download_optional_csv(

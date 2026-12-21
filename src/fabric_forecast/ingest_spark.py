@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.request import Request, urlopen
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.cdf_spark import ensure_cdf_once
 from fabric_forecast.ingest import (
     LOG_COLUMNS,
@@ -36,8 +37,7 @@ def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
         result_dir: Directory for ``progress.json``.
         payload: Progress payload.
     """
-    with open(f"{result_dir}/progress.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
+    atomic_write_json(f"{result_dir}/progress.json", payload, indent=None)
 
 
 def _write_log_rows(
@@ -374,10 +374,8 @@ def run_bronze_ingest(
         config=config,
         finished_at=datetime.now(UTC).isoformat(),
     )
-    with open(f"{result_dir}/bulk_summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
-    with open(f"{result_dir}/errors.json", "w", encoding="utf-8") as handle:
-        json.dump(failed, handle, indent=2)
+    atomic_write_json(f"{result_dir}/bulk_summary.json", summary, indent=2)
+    atomic_write_json(f"{result_dir}/errors.json", failed, indent=2)
     _write_progress(
         result_dir,
         build_progress_payload(

@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.replay import service_list
 from fabric_forecast.replay_gold import GOLD_COLUMNS
 
@@ -157,8 +158,6 @@ def run_validate(
     Raises:
         ValueError: If the day is malformed.
     """
-    import json
-
     day_start: datetime
     end: datetime
     day_start, end = day_bounds(day, hours)
@@ -216,6 +215,5 @@ def run_validate(
         },
         "finished_at": datetime.now(UTC).isoformat(),
     }
-    with open(f"{result_dir}/validate_summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/validate_summary.json", summary, indent=2)
     return summary
