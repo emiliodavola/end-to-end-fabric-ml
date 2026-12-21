@@ -65,6 +65,7 @@ just status-all
 just upload-configs dataplatform
 just maintenance dataplatform
 just destroy dataplatform ws_dataplatform_dev -- --yes
+just destroy-all -- --yes
 just versions
 just test
 just lint

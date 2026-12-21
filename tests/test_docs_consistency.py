@@ -47,13 +47,17 @@ def test_justfile_recipes_are_documented_and_scripts_exist() -> None:
             recipes.append(match.group(1))
     documented_recipes: list[str] = [name for name in recipes if name != "default"]
     assert documented_recipes
-    for relative in ("AGENTS.md", "docs/runbook.md"):
+    for relative in ("README.md", "AGENTS.md", "docs/runbook.md"):
         text: str = _read(relative)
         for name in documented_recipes:
             pattern: re.Pattern[str] = re.compile(
                 rf"(?<![A-Za-z0-9-]){re.escape(name)}(?![A-Za-z0-9-])"
             )
             assert pattern.search(text), f"{relative} does not mention just recipe {name}"
+    readme: str = _read("README.md")
+    invoked_recipes: set[str] = set(re.findall(r"(?m)^just ([a-z][a-z0-9-]*)", readme))
+    assert invoked_recipes
+    assert invoked_recipes <= set(recipes), sorted(invoked_recipes - set(recipes))
     scripts: set[str] = set(re.findall(r"scripts/[A-Za-z0-9_]+\.py", justfile))
     assert scripts
     for script in sorted(scripts):
