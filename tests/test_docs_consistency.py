@@ -160,6 +160,38 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
             assert phrase not in text, f"{relative} still contains {phrase!r}"
 
 
+def test_setup_docs_publish_environments_before_notebooks() -> None:
+    """Setup, from-zero and analytics docs publish each Environment before notebooks."""
+    runbook: str = _read("docs/runbook.md")
+    setup: str = runbook.split("## Setup from scratch (verified)", 1)[1].split(
+        "## Analytics consumer workspace (D33)", 1
+    )[0]
+    from_zero: str = runbook.split("## From zero to gold", 1)[1].split("### Rebuild gold only", 1)[
+        0
+    ]
+    analytics: str = runbook.split("## Analytics consumer workspace (D33)", 1)[1].split(
+        "## Forecast Environment (Runtime 2.0)", 1
+    )[0]
+    sections: tuple[tuple[str, str, str, str], ...] = (
+        ("setup", setup, "dataplatform", "Notebook"),
+        ("from zero to gold", from_zero, "dataplatform", "Notebook"),
+        ("analytics consumer", analytics, "analytics", "Notebook"),
+    )
+    for label, text, profile, notebook in sections:
+        environment_command: str = f"scripts/deploy.py --profile {profile} --types Environment"
+        notebook_command: str = f"scripts/deploy.py --profile {profile} --types {notebook}"
+        assert environment_command in text, f"{label} omits {environment_command}"
+        assert notebook_command in text, f"{label} omits {notebook_command}"
+        assert text.index(environment_command) < text.index(notebook_command), label
+    agents: str = _normalized(_read("AGENTS.md"))
+    for profile in ("dataplatform", "analytics"):
+        assert f"scripts/deploy.py --profile {profile} --types Environment" in agents
+    readme: str = _normalized(_read("README.md"))
+    assert readme.index("just deploy analytics Environment") < readme.index(
+        "just deploy analytics Notebook"
+    )
+
+
 def test_current_state_dates_and_claims_are_current() -> None:
     """Stale dates, horizon, runtime comments and open-item claims stay fixed."""
     runbook: str = _read("docs/runbook.md")

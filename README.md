@@ -58,8 +58,8 @@ API key, service ID, readiness probe and optional dashboard access control (`DAS
 winget install Casey.Just   # or brew install just / apt install just
 just --list
 just bootstrap
-just deploy analytics Notebook
 just deploy analytics Environment
+just deploy analytics Notebook
 just status analytics
 just status-all
 just upload-configs dataplatform

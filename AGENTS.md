@@ -184,8 +184,9 @@ uv run fab auth login                           # user; SPN for CI
 uv run fab ls
 uv run python scripts/bootstrap.py              # dataplatform: workspace + folders + lakehouses
 uv run python scripts/bootstrap.py --profile analytics   # consumer workspace + lh_analytics + ml/registry
-uv run python scripts/deploy.py                 # fabric-cicd create-or-update (Notebooks)
-uv run python scripts/deploy.py --profile analytics --types Environment
+uv run python scripts/deploy.py --profile dataplatform --types Environment   # publish Dataplatform_Environment first
+uv run python scripts/deploy.py --profile dataplatform --types Notebook
+uv run python scripts/deploy.py --profile analytics --types Environment      # publish Forecast_Environment first
 uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run python scripts/ml_registry.py            # idempotent ml/registry check
 uv run python scripts/versions.py               # Fabric platform version manifest

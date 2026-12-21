@@ -264,8 +264,11 @@ uv run fab ls "ws_dataplatform_dev.Workspace" --json
 winget install --id Microsoft.AzureCLI -e
 az login --allow-no-subscriptions
 
-# 9. Publish the item definitions from Git (create-or-update)
-uv run python scripts/deploy.py
+# 9. Publish the Environment first, then the item definitions from Git (create-or-update).
+#    The Environment must exist before notebooks because parameter.yml resolves its id
+#    at publish time. A full Environment publish can take 20+ minutes.
+uv run python scripts/deploy.py --profile dataplatform --types Environment
+uv run python scripts/deploy.py --profile dataplatform --types Notebook
 
 # 10. Upload the ingestion config to the bronze lakehouse.
 #     fabric-cicd deploys item definitions, not Files/: this is a separate, idempotent copy.
@@ -341,7 +344,9 @@ gold facts stay in `lh_gold`). The analytics notebooks are self-contained and th
 # Provision the workspace, the ml/ops folders, ml/lh_analytics, ml/registry and the parameter file.
 uv run python scripts/bootstrap.py --profile analytics
 
-# Publish all analytics notebooks (smoke, validation, training and serving).
+# Publish the Environment first, then all analytics notebooks (smoke, validation, training,
+# serving and monitoring).
+uv run python scripts/deploy.py --profile analytics --types Environment
 uv run python scripts/deploy.py --profile analytics --types Notebook
 
 # Run the smoke (reads gold, writes analytics_smoke + summary.json), then the validation.
@@ -998,10 +1003,15 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    schema-enabled lakehouses, `Files/_config` directories, `Files/reference` in `lh_gold`, and the
    generated `fabric/dataplatform/parameter.yml` with the current workspace and lakehouse ids. It
    defaults to `--profile dataplatform` (reads `conf/dataplatform.toml`).
-2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks from
-   `fabric/dataplatform/`. `deploy.py` requires `fabric/dataplatform/parameter.yml`; a fresh clone
-   must run bootstrap first. Deploying definitions does not upload runtime files; step 3 uploads
-   `window.json` before any job runs.
+2. **Deploy the Environment, then the notebooks**:
+   ```powershell
+   uv run python scripts/deploy.py --profile dataplatform --types Environment
+   uv run python scripts/deploy.py --profile dataplatform --types Notebook
+   ```
+   The Environment is published first because the generated `parameter.yml` resolves
+   `$items.Environment.Dataplatform_Environment.$id` at publish time. `deploy.py` requires
+   `fabric/dataplatform/parameter.yml`; a fresh clone must run bootstrap first. Deploying
+   definitions does not upload runtime files; step 3 uploads `window.json` before any job runs.
 3. **Upload the configs and reference data** (bootstrap created the directories; the copies are
    idempotent):
    ```powershell
