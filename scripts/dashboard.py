@@ -16,6 +16,7 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from fabric_forecast.config import VALID_SERVICES
 from fabric_forecast.intervals import interval_metrics
 
 DEFAULT_SCHEMA: str = "dbo"
@@ -399,6 +400,29 @@ def complete_window_totals(
     return sums, covered
 
 
+def _complete_total_hourly(service_hourly: Mapping[str, pd.Series]) -> pd.Series:
+    """Sum expected channels only over hours where every channel is present.
+
+    Args:
+        service_hourly: Per-service hourly demand series indexed by hour bucket.
+
+    Returns:
+        Hourly total demand for complete hours only; empty when any expected
+        channel is absent from the loaded window.
+    """
+    missing: list[str] = [name for name in VALID_SERVICES if name not in service_hourly]
+    if missing:
+        return pd.Series(dtype="float64")
+    aligned: pd.DataFrame = pd.concat(
+        {name: service_hourly[name] for name in VALID_SERVICES},
+        axis=1,
+        join="outer",
+    )
+    complete: pd.Series = aligned.notna().all(axis=1)
+    total: pd.Series = aligned.loc[complete].sum(axis=1).sort_index().astype("float64")
+    return total
+
+
 def load_actuals(
     engine: Engine,
     *,
@@ -412,8 +436,10 @@ def load_actuals(
     ``gold_predictions.target_start_utc``/``target_end_utc`` define the target
     window, while ``gold_demand_hourly.pickup_hour`` is naive New York local
     wall time. Each window is converted from UTC to naive New York time and the
-    observed local hours are summed for the matching channel (``total`` sums all
-    services). Windows without full observed-hour coverage are omitted. Optional
+    observed local hours are summed for the matching channel (``total`` sums
+    every expected channel and only over hours where all of them are present,
+    so an hour missing a channel is excluded from ``total``). Windows without
+    full observed-hour coverage are omitted. Optional
     series and level predicates are pushed into SQL, and a non-total series also
     restricts the observed service rows in SQL.
 
@@ -480,11 +506,14 @@ def load_actuals(
     if actuals.empty:
         return empty
     actuals["hour_bucket"] = actuals["pickup_hour"].dt.floor("h")
-    actuals_by_series: dict[str, pd.Series] = {
-        "total": actuals.groupby("hour_bucket")["trips"].sum().sort_index()
+    service_hourly: dict[str, pd.Series] = {
+        str(service): group.groupby("hour_bucket")["trips"].sum().sort_index()
+        for service, group in actuals.groupby("service", sort=False)
     }
-    for service, group in actuals.groupby("service", sort=False):
-        actuals_by_series[str(service)] = group.groupby("hour_bucket")["trips"].sum().sort_index()
+    actuals_by_series: dict[str, pd.Series] = {
+        **service_hourly,
+        "total": _complete_total_hourly(service_hourly),
+    }
     outputs: list[pd.DataFrame] = []
     for series_name, group in windows.groupby("series", sort=False):
         hourly: pd.Series | None = actuals_by_series.get(str(series_name))
