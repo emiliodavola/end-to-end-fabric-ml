@@ -1435,12 +1435,16 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   month (the July 2026 green file even has 2008 rows and August pickups), and `Build_Gold` counts by
   `pickup_hour` over a `year_month` range, so a stray in the June file with a July pickup belongs to
   July. `Prepare_Replay` now reads the replay month **and the previous month's file**, keeps the rows
-  whose pickup falls in the replay month and tags each with its **source file's** `year_month`, so the
-  pre-split is pickup-month complete; `Replay_Month.write_silver` scopes the `DELETE` to the
-  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. Merged in
-  #73 and deployed to Fabric on 2026-12-14; the ~43 dropped August trips were restored live (yellow
-  38, green 5), August gold was reconciled against silver (0 mismatches) and the targeted green T4 is
-  exact. The full-month T4 across all four services remains an optional long run (D20).
+  whose pickup falls in the replay month and tags each with its **source file's** `year_month` and
+  provenance (`_source_url`, `_etag`, `_ingested_at`), so the pre-split is pickup-month complete and
+  boundary strays keep their own file's provenance; `Replay_Month.write_silver` scopes the `DELETE`
+  to the `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost.
+  The **next** month's file is deliberately not read: TLC publishes it only after the replay month
+  has ended, so requiring it would block preparation on a file that does not exist yet, and strays
+  in that future file are excluded by policy (#228). Merged in #73 and deployed to Fabric on
+  2026-12-14; the ~43 dropped August trips were restored live (yellow 38, green 5), August gold was
+  reconciled against silver (0 mismatches) and the targeted green T4 is exact. The full-month T4
+  across all four services remains an optional long run (D20).
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.

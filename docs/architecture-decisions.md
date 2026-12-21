@@ -532,9 +532,12 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
   in a test schema and assert its gold equals the bulk gold for the same period. TLC cross-month
   strays are reproduced since #72: `Prepare_Replay` reads the previous month's file too and keeps the
-  rows whose pickup falls in the replay month (tagged with their source file's `year_month`), and
-  `write_silver` scopes the `DELETE` to the `year_month` values it re-inserts, so a foreign-month
-  stray is neither deleted nor lost. (August is not bulk-ingested, so it cannot serve as the
+  rows whose pickup falls in the replay month, tagged with their source file's `year_month` and
+  provenance (`_source_url`, `_etag`, `_ingested_at`), and `write_silver` scopes the `DELETE` to the
+  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. The
+  **next** month's file is deliberately not read: TLC publishes it only after the replay month has
+  ended, so requiring it would block preparation on a file that does not exist yet, and future-file
+  strays are excluded by policy (#228). (August is not bulk-ingested, so it cannot serve as the
   comparison target.)
 - The replay clock is **simulated** in both modes: `lag_minutes` and `lag_alert` must compare
   against the simulated slot, not the wall clock, or every replay run alerts.

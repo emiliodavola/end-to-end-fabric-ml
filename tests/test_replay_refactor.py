@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import subprocess
 import sys
 from collections.abc import Callable
@@ -286,6 +287,729 @@ def test_prepare_manifest_expectation_reads_rows(tmp_path: Path) -> None:
         "size": "",
         "etag": "",
     }
+
+
+class _PrepareExpr:
+    """Symbolic Spark column expression evaluated over row mappings."""
+
+    def __init__(self, evaluator: Callable[[dict[str, Any]], Any]) -> None:
+        """Store the per-row evaluator.
+
+        Args:
+            evaluator: Function returning the expression value for one row.
+        """
+        self._evaluator: Callable[[dict[str, Any]], Any] = evaluator
+
+    def evaluate(self, row: dict[str, Any]) -> Any:
+        """Evaluate the expression for one row.
+
+        Args:
+            row: Row values keyed by column name.
+
+        Returns:
+            The evaluated expression value.
+        """
+        return self._evaluator(row)
+
+    def isNull(self) -> _PrepareExpr:
+        """Return whether this expression evaluates to a null value.
+
+        Returns:
+            The null predicate expression.
+        """
+        return _PrepareExpr(lambda row: self.evaluate(row) is None)
+
+    def isNotNull(self) -> _PrepareExpr:
+        """Return whether this expression evaluates to a non-null value.
+
+        Returns:
+            The not-null predicate expression.
+        """
+        return _PrepareExpr(lambda row: self.evaluate(row) is not None)
+
+    def __ge__(self, other: object) -> _PrepareExpr:
+        """Return whether this expression is at least another value.
+
+        Args:
+            other: Right operand as an expression or literal.
+
+        Returns:
+            The greater-than-or-equal predicate expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_operand(self, row) >= _prepare_operand(other, row))
+
+    def __lt__(self, other: object) -> _PrepareExpr:
+        """Return whether this expression is less than another value.
+
+        Args:
+            other: Right operand as an expression or literal.
+
+        Returns:
+            The less-than predicate expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_operand(self, row) < _prepare_operand(other, row))
+
+    def __and__(self, other: object) -> _PrepareExpr:
+        """Return the logical conjunction with another predicate.
+
+        Args:
+            other: Right predicate as an expression or literal.
+
+        Returns:
+            The conjunction expression.
+        """
+        return _PrepareExpr(
+            lambda row: bool(_prepare_operand(self, row)) and bool(_prepare_operand(other, row))
+        )
+
+    def __truediv__(self, other: object) -> _PrepareExpr:
+        """Return the quotient of this expression and another value.
+
+        Args:
+            other: Divisor as an expression or literal.
+
+        Returns:
+            The division expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_operand(self, row) / _prepare_operand(other, row))
+
+    def __mul__(self, other: object) -> _PrepareExpr:
+        """Return the product of this expression and another value.
+
+        Args:
+            other: Multiplier as an expression or literal.
+
+        Returns:
+            The multiplication expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_operand(self, row) * _prepare_operand(other, row))
+
+
+def _prepare_operand(value: Any, row: dict[str, Any]) -> Any:
+    """Evaluate an expression operand for one row.
+
+    Args:
+        value: Expression or literal operand.
+        row: Row values keyed by column name.
+
+    Returns:
+        The evaluated operand value.
+    """
+    if isinstance(value, _PrepareExpr):
+        return value.evaluate(row)
+    return value
+
+
+def _prepare_epoch_seconds(value: Any) -> int:
+    """Convert a naive timestamp or numeric epoch value to epoch seconds.
+
+    Args:
+        value: Naive timestamp or numeric epoch value.
+
+    Returns:
+        Integer seconds since the UTC epoch.
+    """
+    if isinstance(value, datetime):
+        return int(value.replace(tzinfo=UTC).timestamp())
+    return int(value)
+
+
+class _PrepareFunctions:
+    """Fake ``pyspark.sql.functions`` subset for preparation tests."""
+
+    @staticmethod
+    def col(name: str) -> _PrepareExpr:
+        """Reference a source column.
+
+        Args:
+            name: Source column name.
+
+        Returns:
+            The column expression.
+        """
+        return _PrepareExpr(lambda row: row.get(name))
+
+    @staticmethod
+    def lit(value: Any) -> _PrepareExpr:
+        """Wrap a literal as an expression.
+
+        Args:
+            value: Literal value.
+
+        Returns:
+            The literal expression.
+        """
+        return _PrepareExpr(lambda _row: value)
+
+    @staticmethod
+    def floor(column: _PrepareExpr) -> _PrepareExpr:
+        """Return the largest integer not greater than the value.
+
+        Args:
+            column: Numeric expression.
+
+        Returns:
+            The floor expression.
+        """
+        return _PrepareExpr(lambda row: math.floor(_prepare_operand(column, row)))
+
+    @staticmethod
+    def unix_timestamp(column: _PrepareExpr) -> _PrepareExpr:
+        """Return epoch seconds for a timestamp expression.
+
+        Args:
+            column: Timestamp expression.
+
+        Returns:
+            The epoch-seconds expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_epoch_seconds(_prepare_operand(column, row)))
+
+    @staticmethod
+    def to_timestamp(column: _PrepareExpr) -> _PrepareExpr:
+        """Return a timestamp expression unchanged.
+
+        Args:
+            column: Timestamp expression.
+
+        Returns:
+            The same timestamp expression.
+        """
+        return _PrepareExpr(lambda row: _prepare_operand(column, row))
+
+    @staticmethod
+    def from_unixtime(column: _PrepareExpr) -> _PrepareExpr:
+        """Return a naive UTC timestamp for epoch seconds.
+
+        Args:
+            column: Epoch-seconds expression.
+
+        Returns:
+            The timestamp expression.
+        """
+        return _PrepareExpr(
+            lambda row: datetime.fromtimestamp(int(_prepare_operand(column, row)), tz=UTC).replace(
+                tzinfo=None
+            )
+        )
+
+    @staticmethod
+    def concat(*columns: _PrepareExpr) -> _PrepareExpr:
+        """Concatenate expressions as text.
+
+        Args:
+            *columns: Expressions to concatenate.
+
+        Returns:
+            The concatenated text expression.
+        """
+        return _PrepareExpr(
+            lambda row: "".join(str(_prepare_operand(column, row)) for column in columns)
+        )
+
+    @staticmethod
+    def substring(column: _PrepareExpr, start: int, length: int) -> _PrepareExpr:
+        """Return a one-based substring of a text expression.
+
+        Args:
+            column: Text expression.
+            start: One-based starting position.
+            length: Maximum character count.
+
+        Returns:
+            The substring expression.
+        """
+        return _PrepareExpr(
+            lambda row: str(_prepare_operand(column, row))[start - 1 : start - 1 + length]
+        )
+
+    @staticmethod
+    def date_format(column: _PrepareExpr, pattern: str) -> _PrepareExpr:
+        """Format a timestamp expression with a Spark date pattern.
+
+        Args:
+            column: Timestamp expression.
+            pattern: Spark date format pattern.
+
+        Returns:
+            The formatted text expression.
+        """
+        python_pattern: str = (
+            pattern.replace("yyyy", "%Y")
+            .replace("MM", "%m")
+            .replace("dd", "%d")
+            .replace("HH", "%H")
+            .replace("mm", "%M")
+        )
+        return _PrepareExpr(lambda row: _prepare_operand(column, row).strftime(python_pattern))
+
+
+class _PrepareWriter:
+    """Capture prepared parquet writes for assertions."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        sink: list[tuple[str, list[dict[str, Any]]]],
+    ) -> None:
+        """Store the rows to write and the shared write log.
+
+        Args:
+            rows: Row mappings of the frame being written.
+            sink: Shared list recording ``(target, rows)`` writes.
+        """
+        self._rows: list[dict[str, Any]] = rows
+        self._sink: list[tuple[str, list[dict[str, Any]]]] = sink
+        self._mode: str = ""
+
+    def mode(self, value: str) -> _PrepareWriter:
+        """Set the write mode.
+
+        Args:
+            value: Spark write mode.
+
+        Returns:
+            The writer itself.
+        """
+        self._mode = value
+        return self
+
+    def partitionBy(self, *columns: str) -> _PrepareWriter:
+        """Set the partition columns.
+
+        Args:
+            *columns: Partition column names.
+
+        Returns:
+            The writer itself.
+        """
+        return self
+
+    def parquet(self, target: str) -> None:
+        """Record the written rows for the target path.
+
+        Args:
+            target: Destination parquet path.
+        """
+        self._sink.append((target, [dict(row) for row in self._rows]))
+
+
+class _PrepareFrame:
+    """Minimal Spark DataFrame double for preparation provenance tests."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        sink: list[tuple[str, list[dict[str, Any]]]],
+    ) -> None:
+        """Store the row mappings and shared write log.
+
+        Args:
+            rows: Row mappings.
+            sink: Shared list recording parquet writes.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self._sink: list[tuple[str, list[dict[str, Any]]]] = sink
+
+    def where(self, predicate: _PrepareExpr) -> _PrepareFrame:
+        """Filter rows by a predicate expression.
+
+        Args:
+            predicate: Predicate evaluated per row.
+
+        Returns:
+            A frame with the matching rows.
+        """
+        return _PrepareFrame([row for row in self._rows if predicate.evaluate(row)], self._sink)
+
+    def withColumn(self, name: str, expression: _PrepareExpr) -> _PrepareFrame:
+        """Add or replace a column evaluated per row.
+
+        Args:
+            name: Output column name.
+            expression: Expression evaluated per row.
+
+        Returns:
+            A frame with the new column.
+        """
+        updated: list[dict[str, Any]] = []
+        for row in self._rows:
+            copy: dict[str, Any] = dict(row)
+            copy[name] = expression.evaluate(row)
+            updated.append(copy)
+        return _PrepareFrame(updated, self._sink)
+
+    def unionByName(
+        self, other: _PrepareFrame, *, allowMissingColumns: bool = False
+    ) -> _PrepareFrame:
+        """Union rows with another frame, ignoring absent columns.
+
+        Args:
+            other: Frame whose rows are appended.
+            allowMissingColumns: Accepted for Spark call compatibility.
+
+        Returns:
+            The combined frame.
+        """
+        return _PrepareFrame([*self._rows, *other._rows], self._sink)
+
+    def repartition(self, *expressions: _PrepareExpr) -> _PrepareFrame:
+        """Return the frame unchanged for partitioning.
+
+        Args:
+            *expressions: Partition expressions.
+
+        Returns:
+            The same frame.
+        """
+        return self
+
+    def select(self, *columns: str) -> _PrepareFrame:
+        """Project the requested columns in order.
+
+        Args:
+            *columns: Column names.
+
+        Returns:
+            The projected frame.
+        """
+        return _PrepareFrame(
+            [{column: row.get(column) for column in columns} for row in self._rows],
+            self._sink,
+        )
+
+    def distinct(self) -> _PrepareFrame:
+        """Remove duplicate rows.
+
+        Returns:
+            A frame with distinct rows.
+        """
+        seen: set[tuple[tuple[str, Any], ...]] = set()
+        unique: list[dict[str, Any]] = []
+        for row in self._rows:
+            key: tuple[tuple[str, Any], ...] = tuple(sorted(row.items()))
+            if key not in seen:
+                seen.add(key)
+                unique.append(row)
+        return _PrepareFrame(unique, self._sink)
+
+    def count(self) -> int:
+        """Return the row count.
+
+        Returns:
+            The number of rows.
+        """
+        return len(self._rows)
+
+    @property
+    def write(self) -> _PrepareWriter:
+        """Return a writer capturing the frame rows.
+
+        Returns:
+            The fake parquet writer.
+        """
+        return _PrepareWriter(self._rows, self._sink)
+
+
+def _install_fake_prepare_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a fake ``pyspark.sql.functions`` module for preparation tests.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _PrepareFunctions.col
+    functions_module.lit = _PrepareFunctions.lit
+    functions_module.floor = _PrepareFunctions.floor
+    functions_module.unix_timestamp = _PrepareFunctions.unix_timestamp
+    functions_module.to_timestamp = _PrepareFunctions.to_timestamp
+    functions_module.from_unixtime = _PrepareFunctions.from_unixtime
+    functions_module.concat = _PrepareFunctions.concat
+    functions_module.substring = _PrepareFunctions.substring
+    functions_module.date_format = _PrepareFunctions.date_format
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _write_landing_provenance(
+    landing_dir: Path,
+    service: str,
+    month: str,
+    *,
+    etag: str,
+    downloaded_at: str,
+) -> str:
+    """Write a landing parquet stub and provenance sidecar for a test month.
+
+    Args:
+        landing_dir: Temporary landing directory.
+        service: Channel name.
+        month: ``YYYY-MM`` month.
+        etag: Source-file ETag recorded in the sidecar.
+        downloaded_at: Source-file download timestamp recorded in the sidecar.
+
+    Returns:
+        The source URL recorded in the sidecar.
+    """
+    url: str = shared_prepare.source_url(service, month)
+    (landing_dir / f"{service}_{month}.parquet").write_bytes(b"parquet-placeholder")
+    payload: dict[str, Any] = {
+        "url": url,
+        "size": 19,
+        "etag": etag,
+        "last_modified": "Mon, 01 Jun 2026 00:00:00 GMT",
+        "downloaded_at": downloaded_at,
+    }
+    (landing_dir / f"{service}_{month}.parquet.provenance.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    return url
+
+
+def test_prepare_service_keeps_per_source_provenance_for_boundary_strays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S37: boundary strays keep their own source file's ETag, URL and ingest time.
+
+    Args:
+        tmp_path: Temporary directory for landing files.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_prepare_pyspark(monkeypatch)
+    landing_dir: Path = tmp_path / "landing"
+    landing_dir.mkdir()
+    current_downloaded: str = "2026-09-02T01:02:03+00:00"
+    previous_downloaded: str = "2026-08-02T04:05:06+00:00"
+    current_url: str = _write_landing_provenance(
+        landing_dir,
+        "yellow",
+        "2026-08",
+        etag="etag-current",
+        downloaded_at=current_downloaded,
+    )
+    previous_url: str = _write_landing_provenance(
+        landing_dir,
+        "yellow",
+        "2026-07",
+        etag="etag-previous",
+        downloaded_at=previous_downloaded,
+    )
+    _write_landing_provenance(
+        landing_dir,
+        "yellow",
+        "2026-09",
+        etag="etag-next-month",
+        downloaded_at="2026-10-02T07:08:09+00:00",
+    )
+    sink: list[tuple[str, list[dict[str, Any]]]] = []
+    frames: dict[str, _PrepareFrame] = {
+        "2026-08": _PrepareFrame(
+            [
+                {
+                    "tpep_pickup_datetime": datetime(2026, 8, 15, 12, 7),
+                    "fare_amount": 10.0,
+                },
+                {"tpep_pickup_datetime": None, "fare_amount": 0.0},
+            ],
+            sink,
+        ),
+        "2026-07": _PrepareFrame(
+            [
+                {
+                    "tpep_pickup_datetime": datetime(2026, 8, 1, 0, 7),
+                    "fare_amount": 5.0,
+                },
+                {
+                    "tpep_pickup_datetime": datetime(2026, 7, 31, 23, 55),
+                    "fare_amount": 6.0,
+                },
+            ],
+            sink,
+        ),
+    }
+    loaded: list[tuple[str, str, str]] = []
+
+    def fake_load_month_file(
+        spark: Any,
+        service: str,
+        month: str,
+        url: str,
+        *,
+        landing_dir: str = "",
+    ) -> _PrepareFrame:
+        """Return the configured synthetic frame and record the request.
+
+        Args:
+            spark: Unused fake Spark session.
+            service: Channel name.
+            month: Requested ``YYYY-MM`` month.
+            url: Requested official source URL.
+            landing_dir: Mounted landing directory.
+
+        Returns:
+            The synthetic raw frame for ``month``.
+
+        Raises:
+            AssertionError: If the code requests a month outside the test.
+        """
+        loaded.append((service, month, url))
+        if month not in frames:
+            raise AssertionError(f"unexpected month requested: {month}")
+        return frames[month]
+
+    monkeypatch.setattr(shared_prepare, "load_month_file", fake_load_month_file)
+    summary: dict[str, Any] = shared_prepare.prepare_service(
+        object(),
+        "yellow",
+        month="2026-08",
+        replay_root="Files/_replay",
+        landing_dir=str(landing_dir),
+    )
+    assert loaded == [
+        ("yellow", "2026-08", current_url),
+        ("yellow", "2026-07", previous_url),
+    ]
+    assert summary["boundary_rows"] == 1
+    assert summary["rows"] == 2
+    assert summary["slots"] == 2
+    assert summary["dropped_null_pickup"] == 1
+    assert summary["etag"] == "etag-current"
+    assert summary["source_url"] == current_url
+    assert summary["previous_month"] == "2026-07"
+    assert summary["previous_url"] == previous_url
+    assert summary["target"] == "Files/_replay/yellow"
+    assert len(sink) == 1
+    target: str
+    written: list[dict[str, Any]]
+    target, written = sink[0]
+    assert target == "Files/_replay/yellow"
+    by_fare: dict[float, dict[str, Any]] = {row["fare_amount"]: row for row in written}
+    assert sorted(by_fare) == [5.0, 10.0]
+    current_row: dict[str, Any] = by_fare[10.0]
+    assert current_row["service"] == "yellow"
+    assert current_row["year_month"] == "2026-08"
+    assert current_row["_source_url"] == current_url
+    assert current_row["_etag"] == "etag-current"
+    assert current_row["_ingested_at"] == current_downloaded
+    assert current_row["slice_label"] == "2026-08-15T1200"
+    assert current_row["slice_day"] == "2026-08-15"
+    boundary_row: dict[str, Any] = by_fare[5.0]
+    assert boundary_row["service"] == "yellow"
+    assert boundary_row["year_month"] == "2026-07"
+    assert boundary_row["_source_url"] == previous_url
+    assert boundary_row["_etag"] == "etag-previous"
+    assert boundary_row["_ingested_at"] == previous_downloaded
+    assert boundary_row["slice_label"] == "2026-08-01T0000"
+    assert boundary_row["slice_day"] == "2026-08-01"
+
+
+def test_prepare_service_keeps_current_only_rows_without_boundary_strays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Existing prep behavior holds when the previous month has no in-month pickups.
+
+    Args:
+        tmp_path: Temporary directory for landing files.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_prepare_pyspark(monkeypatch)
+    landing_dir: Path = tmp_path / "landing"
+    landing_dir.mkdir()
+    current_url: str = _write_landing_provenance(
+        landing_dir,
+        "yellow",
+        "2026-08",
+        etag="etag-current",
+        downloaded_at="2026-09-02T01:02:03+00:00",
+    )
+    _write_landing_provenance(
+        landing_dir,
+        "yellow",
+        "2026-07",
+        etag="etag-previous",
+        downloaded_at="2026-08-02T04:05:06+00:00",
+    )
+    sink: list[tuple[str, list[dict[str, Any]]]] = []
+    frames: dict[str, _PrepareFrame] = {
+        "2026-08": _PrepareFrame(
+            [
+                {
+                    "tpep_pickup_datetime": datetime(2026, 8, 15, 12, 7),
+                    "fare_amount": 10.0,
+                }
+            ],
+            sink,
+        ),
+        "2026-07": _PrepareFrame(
+            [
+                {
+                    "tpep_pickup_datetime": datetime(2026, 7, 31, 23, 55),
+                    "fare_amount": 6.0,
+                }
+            ],
+            sink,
+        ),
+    }
+    loaded: list[str] = []
+
+    def fake_load_month_file(
+        spark: Any,
+        service: str,
+        month: str,
+        url: str,
+        *,
+        landing_dir: str = "",
+    ) -> _PrepareFrame:
+        """Return the configured synthetic frame and record the month.
+
+        Args:
+            spark: Unused fake Spark session.
+            service: Channel name.
+            month: Requested ``YYYY-MM`` month.
+            url: Requested official source URL.
+            landing_dir: Mounted landing directory.
+
+        Returns:
+            The synthetic raw frame for ``month``.
+
+        Raises:
+            AssertionError: If the code requests a month outside the test.
+        """
+        loaded.append(month)
+        if month not in frames:
+            raise AssertionError(f"unexpected month requested: {month}")
+        return frames[month]
+
+    monkeypatch.setattr(shared_prepare, "load_month_file", fake_load_month_file)
+    summary: dict[str, Any] = shared_prepare.prepare_service(
+        object(),
+        "yellow",
+        month="2026-08",
+        replay_root="Files/_replay",
+        landing_dir=str(landing_dir),
+    )
+    assert loaded == ["2026-08", "2026-07"]
+    assert summary["boundary_rows"] == 0
+    assert summary["rows"] == 1
+    assert summary["slots"] == 1
+    assert summary["target"] == "Files/_replay/yellow"
+    assert len(sink) == 1
+    target: str
+    written: list[dict[str, Any]]
+    target, written = sink[0]
+    assert target == "Files/_replay/yellow"
+    assert len(written) == 1
+    row: dict[str, Any] = written[0]
+    assert row["service"] == "yellow"
+    assert row["year_month"] == "2026-08"
+    assert row["_source_url"] == current_url
+    assert row["_etag"] == "etag-current"
+    assert row["slice_label"] == "2026-08-15T1200"
 
 
 def test_validate_pure_helpers_keep_day_and_status_contract() -> None:
