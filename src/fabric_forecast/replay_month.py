@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from fabric_forecast import silver_spark
 from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.replay import (
     DEFAULT_LEASE_MINUTES,
@@ -537,8 +538,10 @@ def column_or_null(df: DataFrame, names: list[str], data_type: str) -> Column:
 def canonical_frame(df: DataFrame, service: str) -> DataFrame:
     """Map one replay chunk to the canonical silver schema.
 
-    This mirrors ``Build_Silver.canonical_frame``; the equivalence test (T4)
-    proves the two produce the same rows.
+    Delegates to the shared :func:`fabric_forecast.silver_spark.canonical_frame`
+    implementation, which is driven by the service mappings in
+    :mod:`fabric_forecast.silver`, so bulk and replay canonicalization cannot
+    diverge.
 
     Args:
         df: Raw chunk rows for one service.
@@ -550,151 +553,7 @@ def canonical_frame(df: DataFrame, service: str) -> DataFrame:
     Raises:
         ValueError: If the service is unknown.
     """
-    from pyspark.sql import functions as F
-
-    pickup: Column
-    dropoff: Column
-    request: Column
-    on_scene: Column
-    pu_zone: Column
-    do_zone: Column
-    trip_miles: Column
-    fare: Column
-    tip: Column
-    total: Column
-    payment: Column
-    airport: Column
-    cbd: Column
-    vendor: Column
-    ratecode: Column
-    trip_type: Column
-    license_num: Column
-    sr_flag: Column
-    if service == "yellow":
-        pickup = F.col("tpep_pickup_datetime")
-        dropoff = F.col("tpep_dropoff_datetime")
-        request = F.lit(None).cast("timestamp")
-        on_scene = F.lit(None).cast("timestamp")
-        pu_zone = column_or_null(df, ["PULocationID"], "int")
-        do_zone = column_or_null(df, ["DOLocationID"], "int")
-        trip_miles = column_or_null(df, ["trip_distance"], "double")
-        fare = column_or_null(df, ["fare_amount"], "double")
-        tip = column_or_null(df, ["tip_amount"], "double")
-        total = column_or_null(df, ["total_amount"], "double")
-        payment = column_or_null(df, ["payment_type"], "int")
-        airport = column_or_null(df, ["Airport_fee", "airport_fee"], "double")
-        cbd = column_or_null(df, ["cbd_congestion_fee"], "double")
-        vendor = column_or_null(df, ["VendorID"], "int")
-        ratecode = column_or_null(df, ["RatecodeID"], "int")
-        trip_type = F.lit(None).cast("int")
-        license_num = F.lit(None).cast("string")
-        sr_flag = F.lit(None).cast("int")
-    elif service == "green":
-        pickup = F.col("lpep_pickup_datetime")
-        dropoff = F.col("lpep_dropoff_datetime")
-        request = F.lit(None).cast("timestamp")
-        on_scene = F.lit(None).cast("timestamp")
-        pu_zone = column_or_null(df, ["PULocationID"], "int")
-        do_zone = column_or_null(df, ["DOLocationID"], "int")
-        trip_miles = column_or_null(df, ["trip_distance"], "double")
-        fare = column_or_null(df, ["fare_amount"], "double")
-        tip = column_or_null(df, ["tip_amount"], "double")
-        total = column_or_null(df, ["total_amount"], "double")
-        payment = column_or_null(df, ["payment_type"], "int")
-        airport = F.lit(None).cast("double")
-        cbd = column_or_null(df, ["cbd_congestion_fee"], "double")
-        vendor = column_or_null(df, ["VendorID"], "int")
-        ratecode = column_or_null(df, ["RatecodeID"], "int")
-        trip_type = column_or_null(df, ["trip_type"], "int")
-        license_num = F.lit(None).cast("string")
-        sr_flag = F.lit(None).cast("int")
-    elif service == "fhv":
-        pickup = F.col("pickup_datetime")
-        dropoff = F.col("dropOff_datetime")
-        request = F.lit(None).cast("timestamp")
-        on_scene = F.lit(None).cast("timestamp")
-        pu_zone = column_or_null(df, ["PUlocationID"], "int")
-        do_zone = column_or_null(df, ["DOlocationID"], "int")
-        trip_miles = F.lit(None).cast("double")
-        fare = F.lit(None).cast("double")
-        tip = F.lit(None).cast("double")
-        total = F.lit(None).cast("double")
-        payment = F.lit(None).cast("int")
-        airport = F.lit(None).cast("double")
-        cbd = F.lit(None).cast("double")
-        vendor = F.lit(None).cast("int")
-        ratecode = F.lit(None).cast("int")
-        trip_type = F.lit(None).cast("int")
-        license_num = F.lit(None).cast("string")
-        sr_flag = column_or_null(df, ["SR_Flag"], "int")
-    elif service == "fhvhv":
-        pickup = F.col("pickup_datetime")
-        dropoff = F.col("dropoff_datetime")
-        request = column_or_null(df, ["request_datetime"], "timestamp")
-        on_scene = column_or_null(df, ["on_scene_datetime"], "timestamp")
-        pu_zone = column_or_null(df, ["PULocationID"], "int")
-        do_zone = column_or_null(df, ["DOLocationID"], "int")
-        trip_miles = column_or_null(df, ["trip_miles"], "double")
-        fare = column_or_null(df, ["base_passenger_fare"], "double")
-        tip = column_or_null(df, ["tips"], "double")
-        total = (
-            F.coalesce(column_or_null(df, ["base_passenger_fare"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["tolls"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["bcf"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["sales_tax"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["congestion_surcharge"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["airport_fee"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["tips"], "double"), F.lit(0.0))
-            + F.coalesce(column_or_null(df, ["cbd_congestion_fee"], "double"), F.lit(0.0))
-        )
-        payment = F.lit(None).cast("int")
-        airport = column_or_null(df, ["airport_fee"], "double")
-        cbd = column_or_null(df, ["cbd_congestion_fee"], "double")
-        vendor = F.lit(None).cast("int")
-        ratecode = F.lit(None).cast("int")
-        trip_type = F.lit(None).cast("int")
-        license_num = column_or_null(df, ["hvfhs_license_num"], "string")
-        sr_flag = F.lit(None).cast("int")
-    else:
-        raise ValueError(f"unknown service: {service}")
-
-    duration: Column = F.unix_timestamp(dropoff) - F.unix_timestamp(pickup)
-    reasons: Column = F.array(
-        F.when(pickup.isNull() | dropoff.isNull(), F.lit("missing_timestamp")),
-        F.when(duration.isNotNull() & (duration <= 0), F.lit("duration<=0")),
-        F.when(duration > D_MAX_SECONDS, F.lit("duration>D_max")),
-    )
-    valid: Column = F.coalesce((duration > 0) & (duration <= D_MAX_SECONDS), F.lit(False))
-    mapped: DataFrame = df.select(
-        F.lit(service).alias("service"),
-        F.col("year_month"),
-        pickup.alias("pickup_ts"),
-        dropoff.alias("dropoff_ts"),
-        request.alias("request_ts"),
-        on_scene.alias("on_scene_ts"),
-        pu_zone.alias("pu_zone"),
-        do_zone.alias("do_zone"),
-        trip_miles.alias("trip_miles"),
-        duration.alias("duration_seconds"),
-        fare.alias("fare_amount"),
-        tip.alias("tip_amount"),
-        total.alias("total_amount"),
-        payment.alias("payment_type"),
-        airport.alias("airport_fee"),
-        cbd.alias("cbd_fee"),
-        vendor.alias("vendor_id"),
-        ratecode.alias("ratecode_id"),
-        trip_type.alias("trip_type"),
-        license_num.alias("hvfhs_license_num"),
-        sr_flag.alias("sr_flag"),
-        valid.alias("valid_for_count"),
-        F.filter(reasons, lambda reason: reason.isNotNull()).alias("rejection_reasons"),
-        F.col("_source_url"),
-        F.col("_etag"),
-        F.col("_ingested_at"),
-        F.col("_batch_id"),
-    )
-    return mapped.select(*CANONICAL_COLUMNS)
+    return silver_spark.canonical_frame(df, service, d_max_seconds=D_MAX_SECONDS)
 
 
 def read_slice(

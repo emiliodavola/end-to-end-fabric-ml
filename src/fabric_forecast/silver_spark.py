@@ -292,6 +292,10 @@ def canonical_frame(
 ) -> Any:
     """Map one bronze service table to the canonical silver schema.
 
+    This is the single canonicalizer shared by the bulk silver build and the
+    replay silver writer; the source columns, null defaults and fhvhv total
+    formula come from :func:`fabric_forecast.silver.service_mapping`.
+
     Args:
         df: Bronze rows for one service and month.
         service: Service name (yellow, green, fhv, fhvhv).

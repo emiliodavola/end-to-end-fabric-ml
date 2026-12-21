@@ -6,8 +6,10 @@ import ast
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -23,7 +25,7 @@ from fabric_forecast import replay_prepare as shared_prepare
 from fabric_forecast import replay_silver as shared_silver
 from fabric_forecast import replay_split as shared_split
 from fabric_forecast import replay_validate as shared_validate
-from fabric_forecast import timegrid
+from fabric_forecast import silver, silver_spark, timegrid
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 OPS: Path = ROOT / "fabric" / "dataplatform" / "ops"
@@ -469,3 +471,712 @@ def test_shared_modules_keep_the_replay_io_tokens() -> None:
     silver_text: str = _shared_text("replay_silver.py")
     for token in ("YEAR_MONTH_PATTERN", "AND year_month IN (", "def silver_delete_sql"):
         assert token in silver_text, token
+
+
+class _CanonicalColumn:
+    """Symbolic Spark column expression evaluated over row mappings."""
+
+    def __init__(self, op: str, args: tuple[Any, ...], name: str | None = None) -> None:
+        """Store one expression node.
+
+        Args:
+            op: Expression kind understood by ``_evaluate_canonical``.
+            args: Child expressions or literal arguments.
+            name: Output column name when selected directly.
+        """
+        self.op: str = op
+        self.args: tuple[Any, ...] = args
+        self.name: str | None = name
+
+    def alias(self, name: str) -> _CanonicalColumn:
+        """Return the same expression renamed for selection.
+
+        Args:
+            name: Output column name.
+
+        Returns:
+            A renamed expression.
+        """
+        return _CanonicalColumn(self.op, self.args, name)
+
+    def cast(self, data_type: str) -> _CanonicalColumn:
+        """Return an explicit cast expression.
+
+        Args:
+            data_type: Spark SQL type name.
+
+        Returns:
+            The cast expression.
+        """
+        return _CanonicalColumn("cast", (self, data_type))
+
+    def isNull(self) -> _CanonicalColumn:
+        """Return whether this expression evaluates to null.
+
+        Returns:
+            The null predicate expression.
+        """
+        return _CanonicalColumn("is_null", (self,))
+
+    def isNotNull(self) -> _CanonicalColumn:
+        """Return whether this expression evaluates to a non-null value.
+
+        Returns:
+            The not-null predicate expression.
+        """
+        return _CanonicalColumn("is_not_null", (self,))
+
+    def __add__(self, other: object) -> Any:
+        """Return the addition of this expression and another.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The addition expression.
+        """
+        return _CanonicalColumn("add", (self, _as_column(other)))
+
+    def __sub__(self, other: object) -> Any:
+        """Return the subtraction of another expression from this one.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The subtraction expression.
+        """
+        return _CanonicalColumn("sub", (self, _as_column(other)))
+
+    def __le__(self, other: object) -> Any:
+        """Return whether this expression is less than or equal to another.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The less-than-or-equal predicate.
+        """
+        return _CanonicalColumn("le", (self, _as_column(other)))
+
+    def __gt__(self, other: object) -> Any:
+        """Return whether this expression is greater than another.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The greater-than predicate.
+        """
+        return _CanonicalColumn("gt", (self, _as_column(other)))
+
+    def __and__(self, other: object) -> Any:
+        """Return the logical conjunction of two predicates.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The conjunction expression.
+        """
+        return _CanonicalColumn("and", (self, _as_column(other)))
+
+    def __or__(self, other: object) -> Any:
+        """Return the logical disjunction of two predicates.
+
+        Args:
+            other: Right operand.
+
+        Returns:
+            The disjunction expression.
+        """
+        return _CanonicalColumn("or", (self, _as_column(other)))
+
+
+def _as_column(value: Any) -> _CanonicalColumn:
+    """Wrap a plain value as a literal column expression.
+
+    Args:
+        value: Column expression or literal value.
+
+    Returns:
+        The value as a ``_CanonicalColumn``.
+    """
+    if isinstance(value, _CanonicalColumn):
+        return value
+    return _CanonicalColumn("lit", (value,))
+
+
+def _cast_value(value: Any, data_type: str) -> Any:
+    """Cast one evaluated value to the requested Spark SQL type.
+
+    Args:
+        value: Evaluated value or ``None``.
+        data_type: Spark SQL type name.
+
+    Returns:
+        The cast value.
+
+    Raises:
+        AssertionError: If the cast target is unsupported.
+    """
+    if value is None:
+        return None
+    if data_type == "double":
+        return float(value)
+    if data_type == "int":
+        return int(value)
+    if data_type == "string":
+        return str(value)
+    if data_type == "timestamp":
+        return value
+    raise AssertionError(f"unexpected cast target: {data_type}")
+
+
+def _evaluate_canonical(expr: _CanonicalColumn, row: dict[str, Any]) -> Any:
+    """Evaluate one symbolic canonical expression against a row mapping.
+
+    Args:
+        expr: Expression node.
+        row: Row values keyed by column name.
+
+    Returns:
+        The evaluated value.
+
+    Raises:
+        AssertionError: If the expression kind is unknown.
+    """
+    op: str = expr.op
+    args: tuple[Any, ...] = expr.args
+    if op == "col":
+        return row.get(str(args[0]))
+    if op == "lit":
+        return args[0]
+    if op == "cast":
+        return _cast_value(_evaluate_canonical(args[0], row), str(args[1]))
+    if op == "coalesce":
+        for candidate in args:
+            candidate_value: Any = _evaluate_canonical(candidate, row)
+            if candidate_value is not None:
+                return candidate_value
+        return None
+    if op == "unix_timestamp":
+        timestamp: Any = _evaluate_canonical(args[0], row)
+        if timestamp is None:
+            return None
+        if isinstance(timestamp, datetime):
+            return int(timestamp.replace(tzinfo=UTC).timestamp())
+        return int(timestamp)
+    if op == "array":
+        return [_evaluate_canonical(item, row) for item in args]
+    if op == "when":
+        condition: Any = _evaluate_canonical(args[0], row)
+        return _evaluate_canonical(args[1], row) if condition else None
+    if op == "filter":
+        values: list[Any] = list(_evaluate_canonical(args[0], row))
+        predicate: _CanonicalColumn = args[1]
+        kept: list[Any] = []
+        for value in values:
+            scoped: dict[str, Any] = dict(row)
+            scoped["__element__"] = value
+            if _evaluate_canonical(predicate, scoped):
+                kept.append(value)
+        return kept
+    if op == "is_null":
+        return _evaluate_canonical(args[0], row) is None
+    if op == "is_not_null":
+        return _evaluate_canonical(args[0], row) is not None
+    if op in {"add", "sub"}:
+        left: Any = _evaluate_canonical(args[0], row)
+        right: Any = _evaluate_canonical(args[1], row)
+        if left is None or right is None:
+            return None
+        return left + right if op == "add" else left - right
+    if op in {"le", "gt"}:
+        left = _evaluate_canonical(args[0], row)
+        right = _evaluate_canonical(args[1], row)
+        if left is None or right is None:
+            return None
+        return bool(left <= right) if op == "le" else bool(left > right)
+    if op in {"and", "or"}:
+        left = _evaluate_canonical(args[0], row)
+        right = _evaluate_canonical(args[1], row)
+        if op == "and":
+            if left is False or right is False:
+                return False
+        elif left is True or right is True:
+            return True
+        if left is None or right is None:
+            return None
+        return bool(left and right) if op == "and" else bool(left or right)
+    raise AssertionError(f"unknown canonical expression op: {op}")
+
+
+class _CanonicalFunctions:
+    """Fake ``pyspark.sql.functions`` subset for canonicalization parity tests."""
+
+    @staticmethod
+    def col(name: str) -> _CanonicalColumn:
+        """Return a source column reference.
+
+        Args:
+            name: Source column name.
+
+        Returns:
+            The column expression.
+        """
+        return _CanonicalColumn("col", (name,), name)
+
+    @staticmethod
+    def lit(value: Any) -> _CanonicalColumn:
+        """Return a literal expression.
+
+        Args:
+            value: Literal value.
+
+        Returns:
+            The literal expression.
+        """
+        return _CanonicalColumn("lit", (value,))
+
+    @staticmethod
+    def coalesce(*columns: _CanonicalColumn) -> _CanonicalColumn:
+        """Return the first non-null argument.
+
+        Args:
+            *columns: Candidate expressions.
+
+        Returns:
+            The coalesce expression.
+        """
+        return _CanonicalColumn("coalesce", columns)
+
+    @staticmethod
+    def unix_timestamp(column: _CanonicalColumn) -> _CanonicalColumn:
+        """Return seconds since the epoch for a timestamp expression.
+
+        Args:
+            column: Timestamp expression.
+
+        Returns:
+            The epoch-seconds expression.
+        """
+        return _CanonicalColumn("unix_timestamp", (column,))
+
+    @staticmethod
+    def array(*columns: _CanonicalColumn) -> _CanonicalColumn:
+        """Build an array expression from element expressions.
+
+        Args:
+            *columns: Element expressions.
+
+        Returns:
+            The array expression.
+        """
+        return _CanonicalColumn("array", columns)
+
+    @staticmethod
+    def when(condition: _CanonicalColumn, value: _CanonicalColumn) -> _CanonicalColumn:
+        """Return a conditional expression valued at ``value`` when true.
+
+        Args:
+            condition: Boolean expression.
+            value: Result expression when the condition holds.
+
+        Returns:
+            The conditional expression.
+        """
+        return _CanonicalColumn("when", (condition, value))
+
+    @staticmethod
+    def filter(
+        array: _CanonicalColumn,
+        predicate: Callable[[_CanonicalColumn], _CanonicalColumn],
+    ) -> _CanonicalColumn:
+        """Return an array filtered by a predicate over its element column.
+
+        Args:
+            array: Array expression.
+            predicate: Callable building the predicate for the element column.
+
+        Returns:
+            The filtered-array expression.
+        """
+        element: _CanonicalColumn = _CanonicalColumn("col", ("__element__",), "__element__")
+        return _CanonicalColumn("filter", (array, predicate(element)))
+
+
+def _install_fake_canonical_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a fake ``pyspark.sql.functions`` module for canonicalization.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _CanonicalFunctions.col
+    functions_module.lit = _CanonicalFunctions.lit
+    functions_module.coalesce = _CanonicalFunctions.coalesce
+    functions_module.unix_timestamp = _CanonicalFunctions.unix_timestamp
+    functions_module.array = _CanonicalFunctions.array
+    functions_module.when = _CanonicalFunctions.when
+    functions_module.filter = _CanonicalFunctions.filter
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+class _CanonicalFrame:
+    """Minimal Spark DataFrame double for canonicalization parity tests."""
+
+    def __init__(self, columns: list[str], rows: list[dict[str, Any]]) -> None:
+        """Store the schema columns and row values.
+
+        Args:
+            columns: Schema column names.
+            rows: Row mappings.
+        """
+        self.columns: list[str] = list(columns)
+        self.rows: list[dict[str, Any]] = [dict(row) for row in rows]
+
+    def select(self, *items: Any) -> _CanonicalFrame:
+        """Select columns or expressions over every row, preserving order.
+
+        Args:
+            *items: Column names or ``_CanonicalColumn`` expressions.
+
+        Returns:
+            The projected frame.
+        """
+        resolved: list[tuple[str, _CanonicalColumn]] = []
+        output_columns: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                column: _CanonicalColumn = _CanonicalColumn("col", (item,), item)
+                name: str = item
+            else:
+                column = item
+                assert item.name is not None, "selected expression has no output name"
+                name = item.name
+            resolved.append((name, column))
+            output_columns.append(name)
+        selected: list[dict[str, Any]] = [
+            {name: _evaluate_canonical(column, row) for name, column in resolved}
+            for row in self.rows
+        ]
+        return _CanonicalFrame(output_columns, selected)
+
+
+def _canonical_sample_frames() -> dict[str, _CanonicalFrame]:
+    """Build representative raw frames for every service channel.
+
+    Returns:
+        Raw frames keyed by service name, with valid, invalid and sparse rows.
+    """
+    pickup: datetime = datetime(2026, 8, 1, 0, 0)
+    metadata: dict[str, Any] = {
+        "_source_url": "https://example.test/source.parquet",
+        "_etag": "etag-1",
+        "_ingested_at": datetime(2026, 8, 1, 0, 5),
+        "_batch_id": "batch-1",
+    }
+    metadata_columns: list[str] = list(metadata)
+    yellow_columns: list[str] = [
+        "tpep_pickup_datetime",
+        "tpep_dropoff_datetime",
+        "PULocationID",
+        "DOLocationID",
+        "trip_distance",
+        "fare_amount",
+        "tip_amount",
+        "total_amount",
+        "payment_type",
+        "Airport_fee",
+        "cbd_congestion_fee",
+        "VendorID",
+        "RatecodeID",
+        "year_month",
+        *metadata_columns,
+    ]
+    yellow_rows: list[dict[str, Any]] = [
+        {
+            "tpep_pickup_datetime": pickup,
+            "tpep_dropoff_datetime": pickup + timedelta(minutes=10),
+            "PULocationID": 7,
+            "DOLocationID": 8,
+            "trip_distance": 2.5,
+            "fare_amount": 10.0,
+            "tip_amount": 2.0,
+            "total_amount": 14.0,
+            "payment_type": 1,
+            "Airport_fee": 0.5,
+            "cbd_congestion_fee": 0.25,
+            "VendorID": 1,
+            "RatecodeID": 1,
+            "year_month": "2026-08",
+            **metadata,
+        },
+        {
+            "tpep_pickup_datetime": pickup,
+            "tpep_dropoff_datetime": pickup,
+            "PULocationID": 7,
+            "DOLocationID": 8,
+            "year_month": "2026-08",
+            **metadata,
+        },
+        {
+            "tpep_pickup_datetime": pickup,
+            "tpep_dropoff_datetime": pickup + timedelta(hours=3),
+            "PULocationID": 7,
+            "DOLocationID": 8,
+            "year_month": "2026-08",
+            **metadata,
+        },
+        {
+            "tpep_pickup_datetime": None,
+            "tpep_dropoff_datetime": pickup + timedelta(minutes=5),
+            "PULocationID": 7,
+            "DOLocationID": 8,
+            "year_month": "2026-08",
+            **metadata,
+        },
+    ]
+    green_columns: list[str] = [
+        "lpep_pickup_datetime",
+        "lpep_dropoff_datetime",
+        "PULocationID",
+        "DOLocationID",
+        "trip_distance",
+        "fare_amount",
+        "tip_amount",
+        "total_amount",
+        "payment_type",
+        "cbd_congestion_fee",
+        "VendorID",
+        "RatecodeID",
+        "trip_type",
+        "year_month",
+        *metadata_columns,
+    ]
+    green_rows: list[dict[str, Any]] = [
+        {
+            "lpep_pickup_datetime": pickup,
+            "lpep_dropoff_datetime": pickup + timedelta(minutes=5),
+            "PULocationID": 3,
+            "DOLocationID": 4,
+            "trip_distance": 1.5,
+            "fare_amount": 9.0,
+            "tip_amount": 1.0,
+            "total_amount": 12.0,
+            "payment_type": 1,
+            "cbd_congestion_fee": 0.25,
+            "VendorID": 2,
+            "RatecodeID": 1,
+            "trip_type": 2,
+            "year_month": "2026-08",
+            **metadata,
+        }
+    ]
+    fhv_columns: list[str] = [
+        "pickup_datetime",
+        "dropOff_datetime",
+        "PUlocationID",
+        "DOlocationID",
+        "SR_Flag",
+        "year_month",
+        *metadata_columns,
+    ]
+    fhv_rows: list[dict[str, Any]] = [
+        {
+            "pickup_datetime": pickup,
+            "dropOff_datetime": pickup + timedelta(minutes=5),
+            "PUlocationID": 10,
+            "DOlocationID": 20,
+            "SR_Flag": 1,
+            "year_month": "2026-08",
+            **metadata,
+        }
+    ]
+    fhvhv_columns: list[str] = [
+        "pickup_datetime",
+        "dropoff_datetime",
+        "request_datetime",
+        "on_scene_datetime",
+        "PULocationID",
+        "DOLocationID",
+        "trip_miles",
+        "base_passenger_fare",
+        "tips",
+        "tolls",
+        "bcf",
+        "sales_tax",
+        "congestion_surcharge",
+        "airport_fee",
+        "cbd_congestion_fee",
+        "hvfhs_license_num",
+        "year_month",
+        *metadata_columns,
+    ]
+    fhvhv_rows: list[dict[str, Any]] = [
+        {
+            "pickup_datetime": pickup,
+            "dropoff_datetime": pickup + timedelta(minutes=8),
+            "request_datetime": pickup - timedelta(minutes=5),
+            "on_scene_datetime": pickup - timedelta(minutes=1),
+            "PULocationID": 3,
+            "DOLocationID": 4,
+            "trip_miles": 4.2,
+            "base_passenger_fare": 10.0,
+            "tips": 2.0,
+            "tolls": 1.0,
+            "bcf": 0.5,
+            "sales_tax": 0.8,
+            "congestion_surcharge": 2.5,
+            "airport_fee": 1.25,
+            "cbd_congestion_fee": 0.3,
+            "hvfhs_license_num": "HV0003",
+            "year_month": "2026-08",
+            **metadata,
+        },
+        {
+            "pickup_datetime": pickup,
+            "dropoff_datetime": pickup + timedelta(minutes=8),
+            "PULocationID": 3,
+            "DOLocationID": 4,
+            "base_passenger_fare": 5.0,
+            "tips": None,
+            "year_month": "2026-08",
+            **metadata,
+        },
+    ]
+    return {
+        "yellow": _CanonicalFrame(yellow_columns, yellow_rows),
+        "green": _CanonicalFrame(green_columns, green_rows),
+        "fhv": _CanonicalFrame(fhv_columns, fhv_rows),
+        "fhvhv": _CanonicalFrame(fhvhv_columns, fhvhv_rows),
+    }
+
+
+def test_replay_canonicalization_delegates_to_shared_silver_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S17: replay canonicalization calls the shared bulk implementation.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    sentinel: object = object()
+    calls: list[tuple[object, str, int]] = []
+
+    def fake_shared_canonical(df: Any, service: str, *, d_max_seconds: int = 0) -> object:
+        """Record the delegated call and return a sentinel frame.
+
+        Args:
+            df: Raw frame passed by replay.
+            service: Channel name.
+            d_max_seconds: Maximum valid duration in seconds.
+
+        Returns:
+            The sentinel frame.
+        """
+        calls.append((df, service, d_max_seconds))
+        return sentinel
+
+    raw: _CanonicalFrame = _CanonicalFrame(["year_month"], [{"year_month": "2026-08"}])
+    monkeypatch.setattr(silver_spark, "canonical_frame", fake_shared_canonical)
+    result: Any = shared_month.canonical_frame(raw, "yellow")
+    assert result is sentinel
+    assert calls == [(raw, "yellow", shared_month.D_MAX_SECONDS)]
+
+
+def test_replay_canonicalization_follows_the_shared_service_mappings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S17: replay canonicalization is driven by the shared service mappings.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_canonical_pyspark(monkeypatch)
+    yellow: silver.ServiceMapping = silver.service_mapping("yellow")
+    fields: dict[str, silver.FieldSpec] = dict(yellow.fields)
+    fields["pu_zone"] = silver.FieldSpec(("SharedZone",), "int")
+    updated: silver.ServiceMapping = silver.ServiceMapping(
+        pickup=yellow.pickup,
+        dropoff=yellow.dropoff,
+        fields=fields,
+        total_components=yellow.total_components,
+    )
+    monkeypatch.setitem(silver.SERVICE_MAPPINGS, "yellow", updated)
+    raw: _CanonicalFrame = _CanonicalFrame(
+        columns=[
+            "tpep_pickup_datetime",
+            "tpep_dropoff_datetime",
+            "SharedZone",
+            "year_month",
+            "_source_url",
+            "_etag",
+            "_ingested_at",
+            "_batch_id",
+        ],
+        rows=[
+            {
+                "tpep_pickup_datetime": datetime(2026, 8, 1, 0, 0),
+                "tpep_dropoff_datetime": datetime(2026, 8, 1, 0, 10),
+                "SharedZone": 77,
+                "year_month": "2026-07",
+                "_source_url": "https://example.test/source.parquet",
+                "_etag": "etag-1",
+                "_ingested_at": datetime(2026, 8, 1, 0, 5),
+                "_batch_id": "batch-1",
+            }
+        ],
+    )
+    replay_rows: list[dict[str, Any]] = shared_month.canonical_frame(raw, "yellow").rows
+    bulk_rows: list[dict[str, Any]] = silver_spark.canonical_frame(raw, "yellow").rows
+    assert replay_rows == bulk_rows
+    assert replay_rows[0]["pu_zone"] == 77
+    assert replay_rows[0]["duration_seconds"] == 600
+    assert replay_rows[0]["valid_for_count"] is True
+
+
+def test_bulk_and_replay_canonicalization_match_for_every_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S17: bulk and replay produce identical canonical rows and column order.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_canonical_pyspark(monkeypatch)
+    frames: dict[str, _CanonicalFrame] = _canonical_sample_frames()
+    for service, raw in frames.items():
+        bulk: _CanonicalFrame = silver_spark.canonical_frame(raw, service)
+        replay_frame: _CanonicalFrame = shared_month.canonical_frame(raw, service)
+        assert replay_frame.columns == shared_month.CANONICAL_COLUMNS
+        assert bulk.columns == shared_month.CANONICAL_COLUMNS
+        assert replay_frame.rows == bulk.rows
+    yellow_rows: list[dict[str, Any]] = shared_month.canonical_frame(
+        frames["yellow"], "yellow"
+    ).rows
+    assert [row["valid_for_count"] for row in yellow_rows] == [True, False, False, False]
+    assert yellow_rows[0]["duration_seconds"] == 600
+    assert yellow_rows[0]["airport_fee"] == 0.5
+    assert yellow_rows[0]["rejection_reasons"] == []
+    assert yellow_rows[1]["rejection_reasons"] == ["duration<=0"]
+    assert yellow_rows[2]["rejection_reasons"] == ["duration>D_max"]
+    assert yellow_rows[3]["rejection_reasons"] == ["missing_timestamp"]
+    green_rows: list[dict[str, Any]] = shared_month.canonical_frame(frames["green"], "green").rows
+    assert green_rows[0]["trip_type"] == 2
+    assert green_rows[0]["airport_fee"] is None
+    fhv_rows: list[dict[str, Any]] = shared_month.canonical_frame(frames["fhv"], "fhv").rows
+    assert fhv_rows[0]["pu_zone"] == 10
+    assert fhv_rows[0]["do_zone"] == 20
+    assert fhv_rows[0]["sr_flag"] == 1
+    fhvhv_rows: list[dict[str, Any]] = shared_month.canonical_frame(frames["fhvhv"], "fhvhv").rows
+    assert fhvhv_rows[0]["total_amount"] == pytest.approx(18.35)
+    assert fhvhv_rows[0]["hvfhs_license_num"] == "HV0003"
+    assert fhvhv_rows[1]["total_amount"] == pytest.approx(5.0)
