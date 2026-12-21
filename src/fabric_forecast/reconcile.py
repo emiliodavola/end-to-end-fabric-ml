@@ -205,6 +205,11 @@ def bootstrap_interval_paths(
 ) -> pd.DataFrame:
     """Build coherent origin-bootstrap interval bounds for the hourly product.
 
+    The bootstrap always samples origin residual rows directly, without
+    rescaling them. When fewer than ``min_origins`` common origins exist, every
+    emitted row is marked ``backoff=True``; the flag is informational only and
+    does not transform the residuals or change the bounds.
+
     Args:
         hourly: Reconciled hourly points with the total and the four channels.
         residuals: Long residuals with ``origin``, ``series`` (the four
@@ -286,13 +291,7 @@ def bootstrap_interval_paths(
     for service in SERVICES:
         matrix: np.ndarray = tables[service].loc[common].to_numpy(dtype=float)
         point_row: np.ndarray = points[order.index(service)]
-        if backoff:
-            scale: np.ndarray = np.median(np.abs(matrix), axis=0)
-            scale = np.where(scale > 0, scale, 1.0)
-            normalized: np.ndarray = matrix / scale[None, :]
-            path: np.ndarray = point_row[None, :] + normalized[indices, :] * scale[None, :]
-        else:
-            path = point_row[None, :] + matrix[indices, :]
+        path: np.ndarray = point_row[None, :] + matrix[indices, :]
         channel_paths.append(path)
         simulated[service] = path
     simulated[TOTAL] = np.sum(np.stack(channel_paths, axis=0), axis=0)
