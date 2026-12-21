@@ -272,6 +272,75 @@ def test_pipeline_outage_does_not_false_alarm() -> None:
     assert retrain_decision(evaluated)["requested"] is False
 
 
+def test_partial_trailing_window_preserves_breach_streak_and_retrain_trigger() -> None:
+    """A trailing incomplete window is a data-quality signal, not a streak reset."""
+    windows: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"] * 4,
+            "level": ["hour"] * 4,
+            "window_start": pd.date_range("2026-08-01", periods=4, freq="D", tz="UTC"),
+            "r_k": [2.5, 2.5, 2.5, float("nan")],
+            "complete": [True, True, True, False],
+        }
+    )
+    evaluated: pd.DataFrame = evaluate_windows(
+        windows, pd.DataFrame({"series": ["yellow"], "r0": [1.0]}), AlertPolicy()
+    )
+    trailing: pd.Series = evaluated.loc[~evaluated["complete"]].iloc[0]
+    assert bool(trailing["dq_alert"]) is True
+    assert trailing["dq_reason"] == "incomplete-window"
+    assert int(trailing["consecutive_breaches"]) == 3
+    assert bool(trailing["alert"]) is True
+    decision: dict[str, object] = retrain_decision(evaluated)
+    assert decision["requested"] is True
+    assert decision["series"] == ["yellow"]
+    assert decision["windows"] == [pd.Timestamp("2026-08-03", tz="UTC").isoformat()]
+
+
+def test_partial_trailing_window_keeps_trigger_clear_after_clean_window() -> None:
+    """A clean latest completed window clears the trigger even with a partial tail."""
+    windows: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"] * 5,
+            "level": ["hour"] * 5,
+            "window_start": pd.date_range("2026-08-01", periods=5, freq="D", tz="UTC"),
+            "r_k": [2.5, 2.5, 2.5, 1.0, float("nan")],
+            "complete": [True, True, True, True, False],
+        }
+    )
+    evaluated: pd.DataFrame = evaluate_windows(
+        windows, pd.DataFrame({"series": ["yellow"], "r0": [1.0]}), AlertPolicy()
+    )
+    trailing: pd.Series = evaluated.loc[~evaluated["complete"]].iloc[0]
+    assert bool(trailing["dq_alert"]) is True
+    assert trailing["dq_reason"] == "incomplete-window"
+    assert int(trailing["consecutive_breaches"]) == 0
+    assert bool(trailing["alert"]) is False
+    decision: dict[str, object] = retrain_decision(evaluated)
+    assert decision["requested"] is False
+    assert decision["series"] == []
+    assert decision["windows"] == []
+
+
+def test_incomplete_window_between_completed_windows_does_not_break_streak() -> None:
+    """Breach streaks count consecutive completed breached windows only."""
+    windows: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"] * 4,
+            "level": ["hour"] * 4,
+            "window_start": pd.date_range("2026-08-01", periods=4, freq="D", tz="UTC"),
+            "r_k": [2.5, 2.5, float("nan"), 2.5],
+            "complete": [True, True, False, True],
+        }
+    )
+    evaluated: pd.DataFrame = evaluate_windows(
+        windows, pd.DataFrame({"series": ["yellow"], "r0": [1.0]}), AlertPolicy()
+    )
+    assert int(evaluated["consecutive_breaches"].iloc[-1]) == 3
+    assert bool(evaluated["alert"].iloc[-1]) is True
+    assert retrain_decision(evaluated)["requested"] is True
+
+
 def test_data_quality_alert_is_separate_from_the_model_alert() -> None:
     """A high invalid-rate raises data quality without retraining the model."""
     assert data_quality_alert(0.20) is True

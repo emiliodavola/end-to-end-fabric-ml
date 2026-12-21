@@ -606,7 +606,8 @@ class MonitoringEvaluation:
         predictions: Predictions after the lookback cutoff.
         merged: Predictions merged with actuals and the lag-7 baseline.
         windows: Per-window relative errors.
-        evaluated: Windows with alert and data-quality flags.
+        evaluated: Windows with alert and data-quality flags; incomplete rows
+            carry the latest completed streak and alert state.
         table: ``gold_monitoring`` rows ready for persistence.
         decision: Retraining decision mapping.
         latest_evaluated: Latest evaluated window per series.
@@ -2188,6 +2189,9 @@ def build_monitoring_summary(
 ) -> dict[str, Any]:
     """Build the monitoring summary for a run that evaluated windows.
 
+    ``alerts`` and ``retrain_requested`` reflect each series' latest completed
+    window, while ``dq_alerts`` still reports a trailing incomplete window.
+
     Args:
         version: Serving registered version.
         model_uri: Serving model URI.
@@ -2202,6 +2206,18 @@ def build_monitoring_summary(
     """
     finished: datetime = finished_at or datetime.now(UTC)
     latest_evaluated: pd.DataFrame = evaluation.latest_evaluated
+    alerts: int
+    completed_columns: set[str] = {"series", "window_start", "alert", "complete"}
+    if not evaluation.evaluated.empty and completed_columns.issubset(evaluation.evaluated.columns):
+        ordered: pd.DataFrame = evaluation.evaluated.assign(
+            _order=pd.to_datetime(evaluation.evaluated["window_start"], errors="coerce")
+        ).sort_values(["series", "_order"], kind="mergesort")
+        latest_completed: pd.DataFrame = (
+            ordered.loc[ordered["complete"].astype(bool)].groupby("series", sort=False).tail(1)
+        )
+        alerts = int(latest_completed["alert"].astype(bool).sum())
+    else:
+        alerts = int(latest_evaluated["alert"].sum()) if not latest_evaluated.empty else 0
     return {
         "status": "ok" if not baseline.empty else "baseline-missing",
         "serving_version": version,
@@ -2210,7 +2226,7 @@ def build_monitoring_summary(
         "windows": len(evaluation.evaluated),
         "windows_written": len(evaluation.table),
         "monitoring_table": monitoring_table,
-        "alerts": (int(latest_evaluated["alert"].sum()) if not latest_evaluated.empty else 0),
+        "alerts": alerts,
         "dq_alerts": (int(latest_evaluated["dq_alert"].sum()) if not latest_evaluated.empty else 0),
         "retrain_requested": bool(evaluation.decision["requested"]),
         "retrain_context": evaluation.decision,

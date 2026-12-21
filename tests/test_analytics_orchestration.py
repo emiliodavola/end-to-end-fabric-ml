@@ -2756,6 +2756,125 @@ def test_monitoring_summary_builders_preserve_statuses() -> None:
     assert summary["finished_at"] == now.isoformat()
 
 
+def monitoring_frames(
+    days: Sequence[tuple[int, bool]],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build predictions, actuals and lag-7 baseline for consecutive UTC-day windows.
+
+    Args:
+        days: Observed hours and breach flag for each UTC day, oldest first.
+
+    Returns:
+        Predictions, actuals and the lag-7 baseline source for one series.
+    """
+    frames: list[pd.DataFrame] = []
+    origin: pd.Timestamp = pd.Timestamp("2026-08-01", tz="UTC")
+    for day, (hours, breached) in enumerate(days):
+        times: pd.DatetimeIndex = pd.date_range(
+            origin + timedelta(days=day), periods=hours, freq="h"
+        )
+        predicted: float = 110.0 if breached else 101.0
+        lag: float = 99.0 if breached else 102.0
+        frames.append(
+            pd.DataFrame(
+                {
+                    "series": "yellow",
+                    "ds": times,
+                    "y": 100.0,
+                    "y_hat": predicted,
+                    "y_lag7": lag,
+                }
+            )
+        )
+    frame: pd.DataFrame = pd.concat(frames, ignore_index=True)
+    predictions: pd.DataFrame = frame.loc[:, ["series", "ds", "y_hat"]]
+    actuals: pd.DataFrame = frame.loc[:, ["series", "ds", "y"]]
+    baseline_source: pd.DataFrame = frame.loc[:, ["series", "ds", "y_lag7"]]
+    return predictions, actuals, baseline_source
+
+
+def test_monitoring_summary_preserves_trigger_with_partial_trailing_window() -> None:
+    """The summary derives alerts and the trigger from the latest completed window."""
+    frames: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] = monitoring_frames(
+        [(24, True), (24, True), (24, True), (12, False)]
+    )
+    predictions: pd.DataFrame = frames[0]
+    actuals: pd.DataFrame = frames[1]
+    baseline_source: pd.DataFrame = frames[2]
+    baseline: pd.DataFrame = pd.DataFrame({"series": ["yellow"], "r0": [1.0]})
+    now: datetime = datetime(2026, 8, 5, tzinfo=UTC)
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actuals,
+        baseline_source,
+        baseline,
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=now,
+    )
+    trailing: pd.Series = evaluation.evaluated.loc[~evaluation.evaluated["complete"]].iloc[0]
+    assert bool(trailing["dq_alert"]) is True
+    assert trailing["dq_reason"] == "incomplete-window"
+    assert int(trailing["consecutive_breaches"]) == 3
+    assert bool(trailing["alert"]) is True
+    assert evaluation.decision["requested"] is True
+    summary: dict[str, Any] = build_monitoring_summary(
+        version="5",
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        evaluation=evaluation,
+        baseline=baseline,
+        monitoring_table=True,
+        finished_at=now,
+    )
+    assert summary["status"] == "ok"
+    assert summary["windows"] == 4
+    assert summary["alerts"] == 1
+    assert summary["dq_alerts"] == 1
+    assert summary["retrain_requested"] is True
+    assert summary["retrain_context"]["series"] == ["yellow"]
+    assert summary["latest_window"] == pd.Timestamp("2026-08-04", tz="UTC").isoformat()
+
+
+def test_monitoring_summary_clears_trigger_when_latest_completed_window_is_clean() -> None:
+    """A clean latest completed window clears alerts even with a partial tail."""
+    frames: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] = monitoring_frames(
+        [(24, True), (24, True), (24, True), (24, False), (12, False)]
+    )
+    predictions: pd.DataFrame = frames[0]
+    actuals: pd.DataFrame = frames[1]
+    baseline_source: pd.DataFrame = frames[2]
+    baseline: pd.DataFrame = pd.DataFrame({"series": ["yellow"], "r0": [1.0]})
+    now: datetime = datetime(2026, 8, 6, tzinfo=UTC)
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actuals,
+        baseline_source,
+        baseline,
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=now,
+    )
+    assert evaluation.decision["requested"] is False
+    summary: dict[str, Any] = build_monitoring_summary(
+        version="5",
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        evaluation=evaluation,
+        baseline=baseline,
+        monitoring_table=True,
+        finished_at=now,
+    )
+    assert summary["alerts"] == 0
+    assert summary["dq_alerts"] == 1
+    assert summary["retrain_requested"] is False
+    assert summary["retrain_context"] == {"requested": False, "series": [], "windows": []}
+
+
 def test_write_monitoring_table_merges_without_rewriting_history() -> None:
     """The monitoring write inserts only new windows and creates an absent table."""
     spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
