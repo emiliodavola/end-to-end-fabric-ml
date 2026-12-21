@@ -2208,7 +2208,12 @@ def write_monitoring_table(
     schema: Any,
     table_name: str,
 ) -> None:
-    """Append newly evaluated monitoring windows without rewriting history.
+    """Merge evaluated monitoring windows, maturing incomplete rows until finalized.
+
+    New windows are inserted. A matching row whose stored ``complete`` flag is
+    false is updated while the window is still incomplete, so a first-seen
+    partial UTC-day row matures once the full 24 hours are observed. A row
+    stored with ``complete = true`` is frozen and later runs do not rewrite it.
 
     Args:
         spark: Spark session adapter.
@@ -2231,6 +2236,7 @@ def write_monitoring_table(
         "ON target.series = source.series "
         "AND target.level = source.level "
         "AND target.window_start = source.window_start "
+        "WHEN MATCHED AND target.complete = false THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
 

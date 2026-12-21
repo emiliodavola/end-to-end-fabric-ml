@@ -2545,6 +2545,80 @@ def test_write_monitoring_table_merges_without_rewriting_history() -> None:
     assert fresh.writes[0]["schema"] == "SCHEMA"
 
 
+def monitoring_table_for_window(hours: int, *, run_id: str) -> pd.DataFrame:
+    """Build a monitoring table row for a partial or complete UTC-day window.
+
+    Args:
+        hours: Observed hours in the window; 24 makes the window complete.
+        run_id: Monitoring run identifier persisted on the row.
+
+    Returns:
+        The monitoring table produced by :func:`evaluate_monitoring_run`.
+    """
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=hours, freq="h", tz="UTC")
+    values: list[float] = [100.0 + float(step) for step in range(hours)]
+    actual: pd.DataFrame = pd.DataFrame({"series": "yellow", "ds": times, "y": values})
+    predictions: pd.DataFrame = pd.DataFrame(
+        {"series": "yellow", "ds": times, "y_hat": [value + 0.5 for value in values]}
+    )
+    baseline_source: pd.DataFrame = pd.DataFrame(
+        {"series": "yellow", "ds": times, "y_lag7": [value + 1.0 for value in values]}
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/3",
+        run_id=run_id,
+        created_at=datetime(2026, 8, 2, tzinfo=UTC),
+    )
+    return evaluation.table
+
+
+def test_write_monitoring_table_updates_incomplete_window_until_complete() -> None:
+    """A first-seen partial window is updated in place once the UTC day completes."""
+    partial: pd.DataFrame = monitoring_table_for_window(12, run_id="run-partial")
+    complete: pd.DataFrame = monitoring_table_for_window(24, run_id="run-complete")
+    assert not bool(partial["complete"].iloc[0])
+    assert pd.isna(partial["r_k"].iloc[0])
+    assert bool(complete["complete"].iloc[0])
+    spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
+    write_monitoring_table(spark, partial, schema=None, table_name="gold_monitoring")
+    write_monitoring_table(spark, complete, schema=None, table_name="gold_monitoring")
+    assert len(spark.queries) == 2
+    for query in spark.queries:
+        assert "WHEN MATCHED AND target.complete = false THEN UPDATE SET *" in query
+        assert "WHEN NOT MATCHED THEN INSERT *" in query
+        assert "WHEN MATCHED THEN UPDATE SET *" not in query
+    partial_view: pd.DataFrame = spark.temp_views[0][1]
+    complete_view: pd.DataFrame = spark.temp_views[1][1]
+    assert bool(partial_view["complete"].iloc[0]) is False
+    assert pd.isna(partial_view["r_k"].iloc[0])
+    assert bool(complete_view["complete"].iloc[0]) is True
+    assert int(complete_view["hours"].iloc[0]) == 24
+    assert float(complete_view["r_k"].iloc[0]) == pytest.approx(0.5)
+
+
+def test_write_monitoring_table_freezes_completed_rows_on_rerun() -> None:
+    """A rerun of a finalized window cannot rewrite its completed row."""
+    complete: pd.DataFrame = monitoring_table_for_window(24, run_id="run-first")
+    rerun: pd.DataFrame = monitoring_table_for_window(24, run_id="run-rerun")
+    spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
+    write_monitoring_table(spark, complete, schema=None, table_name="gold_monitoring")
+    write_monitoring_table(spark, rerun, schema=None, table_name="gold_monitoring")
+    assert spark.temp_views[1][1]["run_id"].iloc[0] == "run-rerun"
+    for query in spark.queries:
+        assert "target.series = source.series" in query
+        assert "target.level = source.level" in query
+        assert "target.window_start = source.window_start" in query
+        assert "WHEN MATCHED AND target.complete = false THEN UPDATE SET *" in query
+        assert "WHEN NOT MATCHED THEN INSERT *" in query
+        assert "WHEN MATCHED THEN UPDATE SET *" not in query
+
+
 def test_serving_identity_and_missing_summary(tmp_path: Path) -> None:
     """Monitoring identity reads champion fields and tolerates a missing summary.
 
