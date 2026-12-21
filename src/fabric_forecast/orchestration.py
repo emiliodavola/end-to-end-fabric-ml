@@ -48,6 +48,7 @@ from fabric_forecast.reconcile import SERVICES, cross_sectional_frame
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import evaluate_reconciliation_levels, selection_ranking
 from fabric_forecast.series import (
+    OBSERVATION_FLAG_COLUMNS,
     assert_missing_hours,
     build_model_series,
     filter_for_metrics,
@@ -74,6 +75,21 @@ from fabric_forecast.tune import selected_configuration
 from fabric_forecast.watermark import Watermark
 
 TRAIN_MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
+
+
+def _training_observation_columns(frame: pd.DataFrame) -> list[str]:
+    """Return model columns plus the DST/missing flags present in ``frame``.
+
+    Args:
+        frame: Source frame that may carry the series flags.
+
+    Returns:
+        The model columns followed by the available flag columns.
+    """
+    flags: list[str] = [flag for flag in OBSERVATION_FLAG_COLUMNS if flag in frame.columns]
+    return [*TRAIN_MODEL_COLUMNS, *flags]
+
+
 INTERVAL_RESIDUAL_SERVING_COLUMNS: tuple[str, ...] = (
     "origin",
     "series",
@@ -382,7 +398,8 @@ class ChampionFit:
         champion_name: Fitted model column name.
         weekly: Whether the champion includes the weekly lag.
         candidate_used: Whether the weekly-lag candidate replaced the final fit.
-        train_and_val: Train plus validation rows used by the final refit.
+        train_and_val: Imputed train plus validation rows used by the final
+            refit, carrying the DST/missing flags when present.
         train: Filtered train rows for metrics.
         val: Filtered validation rows for metrics.
         train_fit: Imputed train rows for fitting.
@@ -835,11 +852,20 @@ def fit_champion(
     val_raw: pd.DataFrame = window_frame(best_scheme, raw_series, "val")
     train: pd.DataFrame = filter_for_metrics(train_raw)[TRAIN_MODEL_COLUMNS]
     val: pd.DataFrame = filter_for_metrics(val_raw)[TRAIN_MODEL_COLUMNS]
-    train_fit: pd.DataFrame = impute_missing_hours(train_raw)[TRAIN_MODEL_COLUMNS]
-    val_fit: pd.DataFrame = impute_missing_hours(val_raw)[TRAIN_MODEL_COLUMNS]
-    train_and_val: pd.DataFrame = pd.concat([train_fit, val_fit], ignore_index=True)
+    train_fit_full: pd.DataFrame = impute_missing_hours(train_raw)
+    val_fit_full: pd.DataFrame = impute_missing_hours(val_raw)
+    train_fit: pd.DataFrame = train_fit_full[TRAIN_MODEL_COLUMNS]
+    val_fit: pd.DataFrame = val_fit_full[TRAIN_MODEL_COLUMNS]
+    observation_columns: list[str] = _training_observation_columns(train_raw)
+    train_and_val: pd.DataFrame = pd.concat(
+        [
+            train_fit_full[observation_columns],
+            val_fit_full[observation_columns],
+        ],
+        ignore_index=True,
+    )
     final: Any = fit_final_fn(
-        train_and_val,
+        train_and_val[TRAIN_MODEL_COLUMNS],
         config,
         budget,
         family=best_family,
@@ -857,7 +883,11 @@ def fit_champion(
             candidate_train, val, train, model_name="weekly_lag"
         )
         if candidate_metrics["mase_mean"] <= float(best["mase_mean"]):
-            champion = fit_candidate_fn(train_and_val, config, champion.models_[champion_name])
+            champion = fit_candidate_fn(
+                train_and_val[TRAIN_MODEL_COLUMNS],
+                config,
+                champion.models_[champion_name],
+            )
             champion_name = "weekly_lag"
             weekly = True
             candidate_used = True
@@ -1146,6 +1176,10 @@ def evaluate_august_holdout(
 ) -> HoldoutResult:
     """Evaluate the challenger on August with the D22 comparison guards.
 
+    The August frame carries the DST/missing flags and imputed gap-free values
+    into the walk-forward; the August metrics and monitoring actuals exclude
+    flagged observations.
+
     Args:
         raw_series: Complete channel model series.
         train_and_val: Train plus validation rows.
@@ -1171,7 +1205,7 @@ def evaluate_august_holdout(
     """
     scheme: SplitScheme = config.splits[scheme_name]
     august_full: pd.DataFrame = impute_missing_hours(window_frame(scheme, raw_series, "test"))
-    august: pd.DataFrame = august_full[TRAIN_MODEL_COLUMNS]
+    august: pd.DataFrame = august_full[_training_observation_columns(august_full)]
     august_actuals: pd.DataFrame = filter_for_metrics(august_full)[TRAIN_MODEL_COLUMNS]
     holdout_available: bool = has_full_product_window(train_and_val, august, config)
     challenger_r: float | None = None

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from fabric_forecast.config import ForecastConfig, SplitScheme, load_forecast_co
 from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
+    build_interval_residuals,
     calibration_from_cv,
     evaluate_base,
     fit_weekly_lag_candidate,
@@ -171,6 +173,66 @@ class Float32Forecast:
         frame: pd.DataFrame = pd.DataFrame(rows)
         frame["family"] = frame["family"].astype("float32")
         return frame
+
+
+class RecordingIntervalForecast:
+    """Deterministic fake champion that records fit and update inputs."""
+
+    fit_frames: ClassVar[list[pd.DataFrame]] = []
+    update_frames: ClassVar[list[pd.DataFrame]] = []
+
+    def __init__(self) -> None:
+        """Start the fake model before the first observation."""
+        self.models_: dict[str, object] = {"family": object()}
+        self.last: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+
+    def fit(self, frame: pd.DataFrame) -> RecordingIntervalForecast:
+        """Record the fit frame and move the model end forward.
+
+        Args:
+            frame: Input frame.
+
+        Returns:
+            The fitted fake model.
+        """
+        type(self).fit_frames.append(frame.copy())
+        self.last = pd.Timestamp(frame["ds"].max())
+        return self
+
+    def update(self, frame: pd.DataFrame, validate_new_data: bool = False) -> None:
+        """Record the update frame and move the model end forward.
+
+        Args:
+            frame: Input frame.
+            validate_new_data: Value passed as ``validate_new_data``.
+        """
+        del validate_new_data
+        type(self).update_frames.append(frame.copy())
+        self.last = pd.Timestamp(frame["ds"].max())
+
+    def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
+        """Predict ``h`` hourly rows per channel after the last observation.
+
+        Args:
+            h: Requested horizon.
+            level: Ignored interval levels.
+
+        Returns:
+            Rows with ``unique_id``, ``ds`` and the model column.
+        """
+        del level
+        start: pd.Timestamp = self.last + pd.Timedelta(hours=1)
+        rows: list[dict[str, Any]] = []
+        for index, service in enumerate(SERVICES):
+            for step in range(h):
+                rows.append(
+                    {
+                        "unique_id": service,
+                        "ds": start + pd.Timedelta(hours=step),
+                        "family": 10.0 + index + float(step % 24),
+                    }
+                )
+        return pd.DataFrame(rows)
 
 
 def test_window_frame_uses_inclusive_months() -> None:
@@ -367,3 +429,151 @@ def test_build_calibration_frame_uses_stable_float64() -> None:
     )
     assert calibration["y_hat"].dtype == "float64"
     assert calibration["y"].dtype == "float64"
+
+
+def test_interval_residuals_exclude_flagged_rows_and_keep_imputed_updates() -> None:
+    """A flagged target row is excluded while the update input keeps its imputed value."""
+    frame: pd.DataFrame = channel_frame("2026-01-01", 16 * 168)
+    end: pd.Timestamp = pd.Timestamp(frame["ds"].max())
+    last_origin: pd.Timestamp = end - pd.Timedelta(hours=168)
+    flagged_ds: pd.Timestamp = last_origin - pd.Timedelta(hours=10)
+    dropped_origin: pd.Timestamp = last_origin - pd.Timedelta(hours=168)
+    mask: pd.Series = (frame["unique_id"] == "yellow") & (frame["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    frame["is_dst_missing"] = False
+    frame["is_dst_fold"] = False
+    frame.loc[mask, "is_dst_missing"] = True
+    frame.loc[mask, "y"] = 777.0
+    stamp: datetime = datetime(2026, 12, 15, tzinfo=UTC)
+    clean_residuals: pd.DataFrame = build_interval_residuals(
+        RecordingIntervalForecast(),
+        frame.drop(columns=["is_dst_missing", "is_dst_fold"]),
+        CONFIG_168,
+        model_name="family",
+        model_version="1",
+        origins=6,
+        refit_weeks=3,
+        created_at=stamp,
+    )
+    RecordingIntervalForecast.fit_frames.clear()
+    RecordingIntervalForecast.update_frames.clear()
+    forecast: RecordingIntervalForecast = RecordingIntervalForecast()
+    residuals: pd.DataFrame = build_interval_residuals(
+        forecast,
+        frame,
+        CONFIG_168,
+        model_name="family",
+        model_version="1",
+        origins=6,
+        refit_weeks=3,
+        created_at=stamp,
+    )
+    assert int(residuals["origin"].nunique()) == 5
+    assert len(residuals) == 5 * 4 * 168
+    assert dropped_origin not in set(residuals["origin"].unique())
+    assert flagged_ds not in set(residuals["target_hour_utc"].unique())
+    remaining: np.ndarray = residuals["origin"].unique()
+    expected: pd.DataFrame = clean_residuals.loc[
+        clean_residuals["origin"].isin(remaining)
+    ].reset_index(drop=True)
+    pd.testing.assert_frame_equal(residuals, expected)
+    model_inputs: list[pd.DataFrame] = [
+        *RecordingIntervalForecast.fit_frames,
+        *RecordingIntervalForecast.update_frames,
+    ]
+    assert model_inputs
+    assert all(list(item.columns) == ["unique_id", "ds", "y"] for item in model_inputs)
+    updated: list[pd.DataFrame] = [
+        item
+        for item in RecordingIntervalForecast.update_frames
+        if bool(((item["unique_id"] == "yellow") & (item["ds"] == flagged_ds)).any())
+    ]
+    assert updated
+    updated_row: pd.DataFrame = updated[0].loc[
+        (updated[0]["unique_id"] == "yellow") & (updated[0]["ds"] == flagged_ds)
+    ]
+    assert float(updated_row["y"].iloc[0]) == 777.0
+
+
+@pytest.mark.parametrize("flag_column", ["is_dst_missing", "is_dst_fold"])
+def test_build_calibration_frame_excludes_flagged_rows(flag_column: str) -> None:
+    """Held-out rows flagged missing or fold are excluded from calibration observations.
+
+    Args:
+        flag_column: DST flag column to set on the held-out row.
+    """
+    frame: pd.DataFrame = channel_frame("2026-01-01", 2000)
+    end: pd.Timestamp = pd.Timestamp(frame["ds"].max())
+    flagged_ds: pd.Timestamp = end - pd.Timedelta(hours=5)
+    mask: pd.Series = (frame["unique_id"] == "yellow") & (frame["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    frame["is_dst_missing"] = False
+    frame["is_dst_fold"] = False
+    frame.loc[mask, flag_column] = True
+    calibration: pd.DataFrame = build_calibration_frame(
+        Float32Forecast(), frame, model_name="family", weeks=1
+    )
+    assert set(calibration.columns) == {"unique_id", "ds", "y", "y_hat"}
+    assert len(calibration) == 4 * 168 - 1
+    assert not bool(
+        ((calibration["unique_id"] == "yellow") & (calibration["ds"] == flagged_ds)).any()
+    )
+    assert calibration["y"].dtype == "float64"
+    assert calibration["y_hat"].dtype == "float64"
+
+
+@pytest.mark.parametrize("flag_column", ["is_dst_missing", "is_dst_fold"])
+def test_august_walk_forward_excludes_flagged_rows_from_metrics(flag_column: str) -> None:
+    """August metrics ignore flagged rows while updates still consume the imputed value.
+
+    Args:
+        flag_column: DST flag column to set on the flagged August row.
+    """
+    train_val: pd.DataFrame = channel_frame("2026-07-01", 24 * 31)
+    august: pd.DataFrame = channel_frame("2026-08-01", 24 * 12)
+    flagged_ds: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    august["is_dst_missing"] = False
+    august["is_dst_fold"] = False
+    mask: pd.Series = (august["unique_id"] == "yellow") & (august["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    extreme: pd.DataFrame = august.copy()
+    extreme.loc[mask, flag_column] = True
+    extreme.loc[mask, "y"] = 777.0
+    normal: pd.DataFrame = august.copy()
+    normal.loc[mask, flag_column] = True
+    normal.loc[mask, "y"] = 20.0
+    forecast: FakeWindowForecast = FakeWindowForecast(train_val["ds"].max())
+    result: Any = august_walk_forward(
+        forecast,
+        train_val,
+        extreme,
+        CONFIG_168,
+        model_name="family",
+        max_origins=4,
+    )
+    baseline_forecast: FakeWindowForecast = FakeWindowForecast(train_val["ds"].max())
+    baseline: Any = august_walk_forward(
+        baseline_forecast,
+        train_val,
+        normal,
+        CONFIG_168,
+        model_name="family",
+        max_origins=4,
+    )
+    assert result.metrics == baseline.metrics
+    assert not bool(
+        (
+            (result.predictions["unique_id"] == "yellow") & (result.predictions["ds"] == flagged_ds)
+        ).any()
+    )
+    assert all(list(item.columns) == ["unique_id", "ds", "y"] for item in forecast.updates)
+    updated: list[pd.DataFrame] = [
+        item
+        for item in forecast.updates
+        if bool(((item["unique_id"] == "yellow") & (item["ds"] == flagged_ds)).any())
+    ]
+    assert updated
+    updated_row: pd.DataFrame = updated[0].loc[
+        (updated[0]["unique_id"] == "yellow") & (updated[0]["ds"] == flagged_ds)
+    ]
+    assert float(updated_row["y"].iloc[0]) == 777.0

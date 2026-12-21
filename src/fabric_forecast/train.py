@@ -30,6 +30,7 @@ from fabric_forecast.reconcile import (
 )
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import mase_by_series, wape
+from fabric_forecast.series import OBSERVATION_FLAG_COLUMNS, filter_for_metrics
 from fabric_forecast.tune import (
     AutomlFactory,
     build_automlforecast,
@@ -58,6 +59,34 @@ _AUTOML_ONLY_FIT_KEYS: frozenset[str] = frozenset(
         "weight_col",
     }
 )
+
+
+def _observation_columns(frame: pd.DataFrame, columns: Sequence[str]) -> list[str]:
+    """Return model columns plus the DST/missing flags present in ``frame``.
+
+    Args:
+        frame: Source frame that may carry the series flags.
+        columns: Base model columns to keep.
+
+    Returns:
+        The base columns followed by the available flag columns.
+    """
+    flags: list[str] = [flag for flag in OBSERVATION_FLAG_COLUMNS if flag in frame.columns]
+    return [*columns, *flags]
+
+
+def _observed_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows flagged ``is_dst_missing`` or ``is_dst_fold`` when present.
+
+    Args:
+        frame: Observation frame that may carry the series flags.
+
+    Returns:
+        A copy without flagged rows; frames without flag columns pass through.
+    """
+    if not any(flag in frame.columns for flag in OBSERVATION_FLAG_COLUMNS):
+        return frame.copy()
+    return filter_for_metrics(frame)
 
 
 def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.DataFrame:
@@ -296,17 +325,21 @@ def build_calibration_frame(
     estimator) is cloned and refit on the data before the last ``weeks`` weeks;
     the held-out window is then predicted and merged with the realized target.
     The result is the calibration input for the reconciled conformal intervals.
+    Flagged ``is_dst_missing``/``is_dst_fold`` rows stay in the gap-free model
+    input (with their imputed values) but are excluded from the returned
+    calibration observations.
 
     Args:
         champion: Fitted final ``MLForecast``.
-        frame: Train plus validation rows (``unique_id``, ``ds``, ``y``).
+        frame: Train plus validation rows (``unique_id``, ``ds``, ``y`` and
+            optionally the DST/missing flags).
         model_name: Model column to select.
         weeks: Held-out calibration length in weeks.
 
     Returns:
-        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows; ``y`` and ``y_hat``
-        are cast to ``float64`` so the Delta table keeps a stable schema across
-        model families.
+        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows without flagged
+        observations; ``y`` and ``y_hat`` are cast to ``float64`` so the Delta
+        table keeps a stable schema across model families.
 
     Raises:
         ValueError: If the calibration split leaves no rows or the model column
@@ -316,7 +349,12 @@ def build_calibration_frame(
         raise ValueError("weeks must be positive")
     end: pd.Timestamp = pd.Timestamp(frame["ds"].max())
     start: pd.Timestamp = end - pd.Timedelta(hours=weeks * 7 * 24) + pd.Timedelta(hours=1)
-    fit_frame: pd.DataFrame = frame.loc[frame["ds"] < start]
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(frame, base_columns)
+    input_columns: list[str] = [
+        column for column in frame.columns if column not in OBSERVATION_FLAG_COLUMNS
+    ]
+    fit_frame: pd.DataFrame = frame.loc[frame["ds"] < start, input_columns]
     calibration_window: pd.DataFrame = frame.loc[frame["ds"] >= start]
     if fit_frame.empty or calibration_window.empty:
         raise ValueError("the calibration split leaves no rows")
@@ -330,12 +368,14 @@ def build_calibration_frame(
         predictions[["unique_id", "ds", model_name]]
         .rename(columns={model_name: "y_hat"})
         .merge(
-            calibration_window[["unique_id", "ds", "y"]],
+            calibration_window[observation_columns],
             on=["unique_id", "ds"],
             how="inner",
         )
     )
-    calibration: pd.DataFrame = merged[["unique_id", "ds", "y", "y_hat"]].copy()
+    calibration: pd.DataFrame = (
+        _observed_rows(merged).loc[:, ["unique_id", "ds", "y", "y_hat"]].copy()
+    )
     calibration["y"] = calibration["y"].astype("float64")
     calibration["y_hat"] = calibration["y_hat"].astype("float64")
     return calibration
@@ -441,24 +481,32 @@ def august_walk_forward(
     target-hour series that mixes origins, so the later Diebold-Mariano and
     ``R_k`` windows are not independent across overlapping origin horizons; the
     overlap is documented in ``docs/runbook.md`` rather than adjusted here.
+    Model updates keep the imputed gap-free August rows, while rows flagged
+    ``is_dst_missing`` or ``is_dst_fold`` are excluded from the returned
+    predictions and from the August MASE/WAPE observations.
 
     Args:
         champion: Model fitted on ``train + val``.
-        train_val: Rows used for the final fit.
-        august: Realized August rows.
+        train_val: Rows used for the final fit (may carry the DST/missing flags).
+        august: Realized August rows (may carry the DST/missing flags).
         config: Forecast configuration.
         model_name: Model column to select.
         step_hours: Distance between origins.
         max_origins: Optional cap for tests and smoke runs.
 
     Returns:
-        Walk-forward predictions and metrics.
+        Walk-forward predictions without flagged observations and metrics.
 
     Raises:
         ValueError: If there is no origin with a full product window.
     """
     train_end: pd.Timestamp = pd.Timestamp(train_val["ds"].max())
     august_end: pd.Timestamp = pd.Timestamp(august["ds"].max())
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(august, base_columns)
+    input_columns: list[str] = [
+        column for column in august.columns if column not in OBSERVATION_FLAG_COLUMNS
+    ]
     first_origin: pd.Timestamp = train_end + timedelta(hours=config.d_max_hours + 1)
     origins: list[pd.Timestamp] = []
     origin: pd.Timestamp = first_origin
@@ -480,7 +528,7 @@ def august_walk_forward(
         )
         finalized: pd.Timestamp = pd.Timestamp(forecast_origin.last_finalized)
         new_rows: pd.DataFrame = august.loc[
-            (august["ds"] > last_seen) & (august["ds"] <= finalized)
+            (august["ds"] > last_seen) & (august["ds"] <= finalized), input_columns
         ]
         if not new_rows.empty:
             champion.update(new_rows, validate_new_data=True)
@@ -488,18 +536,20 @@ def august_walk_forward(
         path: pd.DataFrame = forecast_path(champion, forecast_origin, model_name=model_name)
         path = path.rename(columns={model_name: "y_hat"})
         merged: pd.DataFrame = path[["unique_id", "ds", "y_hat"]].merge(
-            august[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+            august[observation_columns], on=["unique_id", "ds"], how="inner"
         )
         frames.append(merged)
     predictions: pd.DataFrame = pd.concat(frames, ignore_index=True).drop_duplicates(
         subset=["unique_id", "ds"], keep="last"
     )
-    by_series: pd.DataFrame = mase_by_series(predictions, predictions, train_val)
+    observed: pd.DataFrame = _observed_rows(predictions).loc[:, ["unique_id", "ds", "y_hat", "y"]]
+    scale_source: pd.DataFrame = _observed_rows(train_val).loc[:, base_columns]
+    by_series: pd.DataFrame = mase_by_series(observed, observed, scale_source)
     metrics: dict[str, float] = {"august_mase_mean": float(by_series["mase"].mean())}
     for _, row in by_series.iterrows():
         metrics[f"august_mase_{row['series']}"] = float(row["mase"])
-    metrics.update(wape_by_level(predictions, predictions))
-    return WalkForwardResult(predictions=predictions, metrics=metrics)
+    metrics.update(wape_by_level(observed, observed))
+    return WalkForwardResult(predictions=observed, metrics=metrics)
 
 
 RESIDUAL_COLUMNS: tuple[str, ...] = (
@@ -539,13 +589,17 @@ def build_interval_residuals(
     Origins are weekly issuance hours whose full ``product_horizon`` window is
     realized inside the frame. The champion configuration is reused without
     retuning: it is refit from scratch every ``refit_weeks`` origins and updated
-    with the new observations between refits.
+    with the new observations between refits. Rows flagged ``is_dst_missing``
+    or ``is_dst_fold`` keep their imputed values in the model fit/update inputs
+    but are excluded from residual observations; an origin whose product window
+    contains a flagged row is skipped as incomplete.
 
     Args:
         champion: Fitted champion (``MLForecast``-compatible with ``fit``,
             ``update`` and ``predict``).
         frame: Calibration history with ``unique_id``, ``ds`` and ``y`` for the
-            four channels; no test-month rows.
+            four channels (optionally with the DST/missing flags); no test-month
+            rows.
         config: Forecast configuration (horizon, D_max, frequency).
         model_name: Model column produced by ``predict``.
         model_version: Registered model version the residuals belong to.
@@ -570,7 +624,9 @@ def build_interval_residuals(
     required: set[str] = {"unique_id", "ds", "y"}
     if not required <= set(frame.columns):
         raise ValueError(f"frame needs columns: {', '.join(sorted(required))}")
-    data: pd.DataFrame = frame.loc[:, ["unique_id", "ds", "y"]].copy()
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(frame, base_columns)
+    data: pd.DataFrame = frame.loc[:, observation_columns].copy()
     data["unique_id"] = data["unique_id"].astype(str)
     data["ds"] = pd.to_datetime(data["ds"], utc=True)
     data["y"] = data["y"].astype("float64")
@@ -612,7 +668,7 @@ def build_interval_residuals(
         )
         finalized: pd.Timestamp = pd.Timestamp(forecast_origin.last_finalized)
         if model is None or index % refit_weeks == 0:
-            fit_frame: pd.DataFrame = data.loc[data["ds"] <= finalized, ["unique_id", "ds", "y"]]
+            fit_frame: pd.DataFrame = data.loc[data["ds"] <= finalized, base_columns]
             if fit_frame.empty:
                 continue
             model = copy.deepcopy(champion)
@@ -621,8 +677,7 @@ def build_interval_residuals(
         else:
             if last_seen is not None:
                 new_rows: pd.DataFrame = data.loc[
-                    (data["ds"] > last_seen) & (data["ds"] <= finalized),
-                    ["unique_id", "ds", "y"],
+                    (data["ds"] > last_seen) & (data["ds"] <= finalized), base_columns
                 ]
                 if not new_rows.empty:
                     model.update(new_rows, validate_new_data=True)
@@ -632,8 +687,9 @@ def build_interval_residuals(
             :, ["unique_id", "ds", "h", "target_hour_utc", model_name]
         ].rename(columns={model_name: "y_hat"})
         merged: pd.DataFrame = path_rows.merge(
-            data.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+            data.loc[:, observation_columns], on=["unique_id", "ds"], how="inner"
         )
+        merged = _observed_rows(merged)
         if len(merged) != expected_rows:
             continue
         merged["origin"] = origin_ts

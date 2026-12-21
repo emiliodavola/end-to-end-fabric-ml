@@ -120,6 +120,23 @@ def test_fold_hour_is_excluded_without_counting_as_missing() -> None:
     assert float(observed["y"].sum()) == 24.0
 
 
+def test_filter_for_metrics_excludes_either_dst_flag() -> None:
+    """Rows flagged missing or fold are both excluded from observations."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "unique_id": ["yellow", "yellow", "yellow"],
+            "ds": pd.to_datetime(
+                ["2026-01-01 00:00", "2026-01-01 01:00", "2026-01-01 02:00"], utc=True
+            ),
+            "y": [1.0, 2.0, 3.0],
+            "is_dst_missing": [False, True, False],
+            "is_dst_fold": [False, False, True],
+        }
+    )
+    observed: pd.DataFrame = filter_for_metrics(frame)
+    assert observed["y"].tolist() == [1.0]
+
+
 def test_local_calendar_features_come_from_new_york() -> None:
     """Weekday and hour are derived from local wall time."""
     series: pd.DataFrame = build_model_series(

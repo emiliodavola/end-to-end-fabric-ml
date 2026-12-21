@@ -1600,6 +1600,175 @@ def test_evaluate_august_holdout_runs_the_walk_forward() -> None:
     assert logger.runs[-1]["metrics"]["august_mase_mean"] == 0.5
 
 
+def test_fit_champion_carries_dst_flags_while_model_inputs_stay_imputed() -> None:
+    """The refit keeps imputed inputs and carries DST flags for later filtering."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    flagged_ds: pd.Timestamp = pd.Timestamp("2026-01-15 12:00", tz="UTC")
+    mask: pd.Series = (raw_series["unique_id"] == "yellow") & (raw_series["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    raw_series.loc[mask, "y"] = 0.0
+    raw_series.loc[mask, "is_dst_missing"] = True
+    raw_series.loc[mask, "is_dst_fold"] = True
+    captured: dict[str, pd.DataFrame] = {}
+
+    def fit_final_fn(
+        train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
+    ) -> Any:
+        """Capture the model input frame and return a fake champion.
+
+        Args:
+            train_and_val: Refit rows.
+            config_arg: Forecast configuration.
+            budget: Tuning budget.
+            kwargs: Selection keywords.
+
+        Returns:
+            A fake champion.
+        """
+        del config_arg, budget, kwargs
+        captured["fit"] = train_and_val.copy()
+        return make_champion("model")
+
+    result: Any = fit_champion(
+        raw_series,
+        config,
+        config.tuning["smoke"],
+        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best_selected={"mlf_init_params": {"lags": [24, 168]}},
+        fit_final_fn=fit_final_fn,
+    )
+    fit_input: pd.DataFrame = captured["fit"]
+    assert list(fit_input.columns) == ["unique_id", "ds", "y"]
+    fit_row: pd.DataFrame = fit_input.loc[
+        (fit_input["unique_id"] == "yellow") & (fit_input["ds"] == flagged_ds)
+    ]
+    assert float(fit_row["y"].iloc[0]) > 0.0
+    assert {"is_dst_missing", "is_dst_fold"} <= set(result.train_and_val.columns)
+    carried: pd.DataFrame = result.train_and_val.loc[
+        (result.train_and_val["unique_id"] == "yellow") & (result.train_and_val["ds"] == flagged_ds)
+    ]
+    assert bool(carried["is_dst_missing"].iloc[0]) is True
+    assert bool(carried["is_dst_fold"].iloc[0]) is True
+    assert float(carried["y"].iloc[0]) == float(fit_row["y"].iloc[0])
+
+
+def test_evaluate_august_holdout_carries_dst_flags_to_the_walk_forward() -> None:
+    """The August frame carries flags and imputed values while actuals stay observed."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    flagged_ds: pd.Timestamp = pd.Timestamp("2026-03-10 12:00", tz="UTC")
+    mask: pd.Series = (raw_series["unique_id"] == "yellow") & (raw_series["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    raw_series.loc[mask, "y"] = 0.0
+    raw_series.loc[mask, "is_dst_missing"] = True
+    baseline_source: pd.DataFrame = pd.DataFrame({"series": [], "ds": [], "y_lag7": []})
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    flavor: FakeFlavor = FakeFlavor()
+    captured: dict[str, pd.DataFrame] = {}
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Capture the August frame and return fixed metrics.
+
+        Args:
+            model: Champion model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result object.
+        """
+        del model, frame, config_arg, model_name
+        captured["august"] = august.copy()
+        return SimpleNamespace(
+            predictions=pd.DataFrame(
+                {
+                    "unique_id": ["yellow"],
+                    "ds": [pd.Timestamp("2026-03-02", tz="UTC")],
+                    "y": [1.0],
+                    "y_hat": [1.1],
+                }
+            ),
+            metrics={"august_mase_mean": 0.5},
+        )
+
+    def monitoring_windows_fn(
+        predictions: pd.DataFrame,
+        actuals: pd.DataFrame,
+        baseline_source_frame: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Capture the actuals and return one synthetic complete window.
+
+        Args:
+            predictions: Walk-forward predictions.
+            actuals: Realized rows.
+            baseline_source_frame: Lag-7 baseline history.
+
+        Returns:
+            A window frame accepted by ``aggregate_r_k``.
+        """
+        del predictions, baseline_source_frame
+        captured["actuals"] = actuals.copy()
+        return pd.DataFrame(
+            {
+                "series": ["yellow"],
+                "level": ["hour"],
+                "window_start": [pd.Timestamp("2026-03-02", tz="UTC")],
+                "hours": [24],
+                "actual": [100.0],
+                "predicted": [90.0],
+                "baseline": [110.0],
+                "r_k": [0.8],
+                "complete": [True],
+            }
+        )
+
+    holdout: Any = evaluate_august_holdout(
+        raw_series,
+        train_and_val,
+        baseline_source,
+        config,
+        make_champion("model"),
+        champion_name="model_model",
+        scheme_name="A",
+        best_scheme_name="A",
+        best_family="good",
+        candidate_uri="models:/demand/5",
+        serving_block={},
+        version=5,
+        logger=logger,
+        client=client,
+        flavor=flavor,
+        registered_model="demand",
+        walk_forward_fn=walk_forward_fn,
+        monitoring_windows_fn=monitoring_windows_fn,
+    )
+    assert holdout.holdout_available is True
+    august: pd.DataFrame = captured["august"]
+    assert {"is_dst_missing", "is_dst_fold"} <= set(august.columns)
+    august_row: pd.DataFrame = august.loc[
+        (august["unique_id"] == "yellow") & (august["ds"] == flagged_ds)
+    ]
+    assert bool(august_row["is_dst_missing"].iloc[0]) is True
+    assert float(august_row["y"].iloc[0]) > 0.0
+    actuals: pd.DataFrame = captured["actuals"]
+    assert list(actuals.columns) == ["unique_id", "ds", "y"]
+    assert not bool(((actuals["unique_id"] == "yellow") & (actuals["ds"] == flagged_ds)).any())
+
+
 def test_apply_promotion_guard_promotes_and_archives_the_previous_champion() -> None:
     """A winning challenger becomes the champion alias and archives the old version."""
     now: datetime = datetime(2026, 9, 1, 12, tzinfo=UTC)
