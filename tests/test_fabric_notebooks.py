@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,23 @@ def test_fabric_notebooks_keep_the_required_marker_layout() -> None:
         assert trailing_metadata > cell_indexes[-1], path
         assert lines[trailing_metadata - 1] == "", f"{path}: missing blank before metadata"
         assert lines[trailing_metadata - 2] == "", f"{path}: need two blanks before metadata"
+
+
+def test_dataplatform_notebooks_pin_utc_session_timezone_before_io() -> None:
+    """Every data-platform notebook pins the Spark timezone to UTC before reads/writes."""
+    notebooks: list[Path] = sorted((ROOT / "fabric" / "dataplatform").rglob("notebook-content.py"))
+    assert notebooks
+    pin: str = 'spark.conf.set("spark.sql.session.timeZone", "UTC")'
+    operation: re.Pattern[str] = re.compile(
+        r"\b(?:open|os\.makedirs)\s*\(|\bspark\.|\bmssparkutils\.|\brun_[a-z_]+\s*\("
+    )
+    for path in notebooks:
+        lines: list[str] = path.read_text(encoding="utf-8").splitlines()
+        pin_indexes: list[int] = [index for index, line in enumerate(lines) if line.strip() == pin]
+        assert len(pin_indexes) == 1, path
+        pin_index: int = pin_indexes[0]
+        for index, line in enumerate(lines[:pin_index]):
+            assert not operation.search(line), f"{path}:{index + 1}: {line}"
 
 
 def test_no_generated_caches_under_fabric() -> None:

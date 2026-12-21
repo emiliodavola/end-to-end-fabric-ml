@@ -37,6 +37,7 @@ RESULT_DIR: str = "/lakehouse/default/Files/_silver_log"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
 D_MAX_SECONDS: int = 2 * 60 * 60
 
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 if not os.path.exists(CONFIG_PATH):

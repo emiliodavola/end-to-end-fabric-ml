@@ -36,6 +36,7 @@ RESULT_DIR: str = "/lakehouse/default/Files/_validation"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
 FH_HV_TOTAL_TOLERANCE: float = 1.0
 
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 with open(CONFIG_PATH, encoding="utf-8") as config_handle:

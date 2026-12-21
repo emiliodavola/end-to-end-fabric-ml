@@ -42,6 +42,7 @@ LANDING_DIR: str = "/lakehouse/default/Files/_landing"
 RESULT_DIR: str = "/lakehouse/default/Files/_ingest_log"
 LOG_TABLE: str = "bronze_ingest_log"
 
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(LANDING_DIR, exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
 
