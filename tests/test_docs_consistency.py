@@ -242,6 +242,42 @@ def test_current_state_dates_and_claims_are_current() -> None:
             assert phrase not in text, f"{relative} still contains {phrase!r}"
 
 
+def test_repository_inventories_list_modules_scripts_items_and_docs() -> None:
+    """Module, script, item and docs inventories match the repository contents."""
+    modules: list[str] = sorted(
+        path.name for path in (ROOT / "src" / "fabric_forecast").glob("*.py")
+    )
+    assert modules
+    runbook: str = _read("docs/runbook.md")
+    missing_modules: list[str] = [name for name in modules if name not in runbook]
+    assert missing_modules == [], f"docs/runbook.md omits modules: {missing_modules}"
+    scripts: list[str] = sorted(path.name for path in (ROOT / "scripts").glob("*.py"))
+    assert scripts
+    for relative in ("AGENTS.md", "docs/runbook.md", "docs/architecture-decisions.md"):
+        text: str = _read(relative)
+        missing_scripts: list[str] = [name for name in scripts if name not in text]
+        assert missing_scripts == [], f"{relative} omits scripts: {missing_scripts}"
+    item_names: list[str] = sorted(
+        {
+            path.name.split(".", 1)[0]
+            for path in (ROOT / "fabric").rglob("*")
+            if path.is_dir()
+            and (path.name.endswith(".Notebook") or path.name.endswith(".Environment"))
+        }
+    )
+    assert item_names
+    for relative in ("AGENTS.md", "docs/runbook.md", "docs/architecture-decisions.md"):
+        text = _read(relative)
+        missing_items: list[str] = [name for name in item_names if name not in text]
+        assert missing_items == [], f"{relative} omits items: {missing_items}"
+    # docs/drills/*.md are dated evidence records, not top-level docs index entries.
+    docs: list[str] = sorted(path.name for path in (ROOT / "docs").glob("*.md"))
+    assert docs
+    readme: str = _read("README.md")
+    missing_docs: list[str] = [f"docs/{name}" for name in docs if f"docs/{name}" not in readme]
+    assert missing_docs == [], f"README.md omits docs: {missing_docs}"
+
+
 def test_security_gate_docs_record_enforced_state_without_pending_todos() -> None:
     """Security docs record the enforced gates and no pending UI TODO."""
     runbook: str = _normalized(_read("docs/runbook.md"))

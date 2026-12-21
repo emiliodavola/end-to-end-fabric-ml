@@ -84,6 +84,8 @@ ledger helper, not a CLI recipe.
 - [`docs/runbook.md`](docs/runbook.md) — current state, verified commands, gotchas, next steps.
 - [`docs/render-deployment.md`](docs/render-deployment.md) — end-to-end Render dashboard deployment runbook (Azure SPN, Fabric SQL hosts, Render Blueprint/secrets, GitHub Actions, troubleshooting).
 - [`docs/process-diagram.md`](docs/process-diagram.md) — code-derived end-to-end pipeline diagrams (control plane, medallion, replay, forecast) and the remaining work to finish the PoC.
+- [`docs/interval-calibration.md`](docs/interval-calibration.md) — origin-bootstrap prediction intervals: rolling-origin residuals, coherence and coverage/pinball report.
+- [`docs/conformal-cross-temporal.md`](docs/conformal-cross-temporal.md) — design sketch of a manual cross-temporal conformal alternative (not implemented).
 - [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) — Fabric item format, publishing and parameterization.
 - [`docs/fabric-versions.md`](docs/fabric-versions.md) — generated snapshot of the Fabric platform versions in use.
 - [`AGENTS.md`](AGENTS.md) — conventions and hard rules for AI coding agents.
