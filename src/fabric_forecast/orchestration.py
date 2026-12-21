@@ -827,9 +827,13 @@ def fit_champion(
     models: Mapping[str, Any] | None = None,
     fit_final_fn: Callable[..., Any] = fit_final,
     fit_candidate_fn: Callable[..., Any] = fit_weekly_lag_candidate,
-    evaluate_base_fn: Callable[..., dict[str, float]] = evaluate_base,
 ) -> ChampionFit:
     """Refit the selected configuration and apply the weekly-lag candidate.
+
+    The candidate is scored with the configured selection objective: its
+    validation predictions are reconciled with the winning method and scored by
+    :func:`fabric_forecast.select.evaluate_reconciliation_levels` on the
+    configured ``primary_metric`` and levels, not base hourly MASE alone.
 
     Args:
         raw_series: Complete channel model series.
@@ -840,7 +844,6 @@ def fit_champion(
         models: Optional family mapping passed to the final refit.
         fit_final_fn: Final refit override for tests.
         fit_candidate_fn: Weekly-lag candidate override for tests.
-        evaluate_base_fn: Candidate evaluation override for tests.
 
     Returns:
         The fitted champion and its split frames.
@@ -878,15 +881,29 @@ def fit_champion(
     weekly: bool = weekly_lag_present(final_selected)
     candidate_used: bool = False
     if not weekly:
-        candidate_train: Any = fit_candidate_fn(train_fit, config, champion.models_[champion_name])
-        candidate_metrics: dict[str, float] = evaluate_base_fn(
-            candidate_train, val, train, model_name="weekly_lag"
+        best_reconciliation: str = str(best["reconciliation"])
+        candidate_train: Any = fit_candidate_fn(
+            train_fit, config, champion.models_[champion_name], budget=budget
         )
-        if candidate_metrics["mase_mean"] <= float(best["mase_mean"]):
+        candidate_predictions: pd.DataFrame = predict_window(
+            candidate_train, val, model_name="weekly_lag"
+        )
+        candidate_reconciled: pd.DataFrame = reconcile_validation_predictions(
+            candidate_predictions, method=best_reconciliation
+        )
+        candidate_metrics: dict[str, float] = evaluate_reconciliation_levels(
+            val[["unique_id", "ds", "y"]],
+            candidate_reconciled,
+            train,
+            levels=config.selection.levels,
+            primary_metric=config.selection.primary_metric,
+        )
+        if float(candidate_metrics["selection_score"]) <= float(best["selection_score"]):
             champion = fit_candidate_fn(
                 train_and_val[TRAIN_MODEL_COLUMNS],
                 config,
                 champion.models_[champion_name],
+                budget=budget,
             )
             champion_name = "weekly_lag"
             weekly = True

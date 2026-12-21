@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fabric_forecast.config import ForecastConfig, SplitScheme, load_forecast_config
+from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
+from fabric_forecast.horizon import ForecastOrigin, forecast_path
 from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
@@ -351,10 +352,46 @@ def test_weekly_lag_candidate_fits_with_the_explicit_lag() -> None:
     """The explicit candidate is a fitted MLForecast with lags [24, 168]."""
     from sklearn.linear_model import LinearRegression
 
+    config: ForecastConfig = replace(CONFIG, raw_steps=24, product_horizon=21)
+    budget: TuningBudget = replace(CONFIG.tuning["smoke"], n_windows=2)
     train: pd.DataFrame = channel_frame("2026-01-01", 400)
-    candidate: Any = fit_weekly_lag_candidate(train, CONFIG, LinearRegression())
+    candidate: Any = fit_weekly_lag_candidate(train, config, LinearRegression(), budget=budget)
     assert "weekly_lag" in candidate.models_
     assert not candidate.predict(24).empty
+
+
+def test_weekly_lag_candidate_calibrates_prediction_intervals(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """The candidate uses the final model's interval config and emits interval columns.
+
+    Args:
+        recwarn: Pytest warnings recorder fixture.
+    """
+    from sklearn.linear_model import LinearRegression
+
+    config: ForecastConfig = replace(CONFIG, raw_steps=24, product_horizon=21)
+    budget: TuningBudget = replace(CONFIG.tuning["smoke"], n_windows=2)
+    train: pd.DataFrame = channel_frame("2026-01-01", 400)
+    candidate: Any = fit_weekly_lag_candidate(train, config, LinearRegression(), budget=budget)
+    issuance: pd.Timestamp = pd.Timestamp(train["ds"].max()) + pd.Timedelta(
+        hours=config.d_max_hours + 1
+    )
+    origin: ForecastOrigin = ForecastOrigin(
+        issuance_hour=issuance.to_pydatetime(),
+        d_max_hours=config.d_max_hours,
+        product_horizon=config.product_horizon,
+    )
+    path: pd.DataFrame = forecast_path(
+        candidate, origin, model_name="weekly_lag", level=list(config.intervals)
+    )
+    expected: set[str] = {
+        f"weekly_lag-{bound}-{level}" for bound in ("lo", "hi") for level in config.intervals
+    }
+    assert expected <= set(path.columns)
+    assert not [
+        str(item.message) for item in recwarn if "prediction intervals" in str(item.message).lower()
+    ]
 
 
 def test_august_walk_forward_updates_without_refitting() -> None:

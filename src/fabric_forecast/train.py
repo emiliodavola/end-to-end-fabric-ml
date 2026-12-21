@@ -403,18 +403,25 @@ def fit_weekly_lag_candidate(
     config: ForecastConfig,
     estimator: Any,
     *,
+    budget: TuningBudget,
     model_name: str = "weekly_lag",
 ) -> Any:
     """Fit an explicit ``lags=[24, 168]`` candidate.
+
+    The candidate is fitted with the same conformal ``prediction_intervals``
+    configuration as :func:`fit_final` so
+    :func:`fabric_forecast.horizon.forecast_path` produces interval columns when
+    the candidate becomes the champion.
 
     Args:
         train: In-sample rows.
         config: Forecast configuration.
         estimator: Fitted estimator to clone for the candidate.
+        budget: Tuning budget supplying the conformal prediction-interval config.
         model_name: Candidate column name.
 
     Returns:
-        A fitted ``MLForecast`` with the weekly lag.
+        A fitted ``MLForecast`` with the weekly lag and calibrated intervals.
     """
     from mlforecast import MLForecast
     from mlforecast.lag_transforms import RollingMean
@@ -426,7 +433,10 @@ def fit_weekly_lag_candidate(
         lag_transforms={1: [RollingMean(24)], 24: [RollingMean(168)]},
         date_features=["hour", "dayofweek", "month"],
     )
-    candidate.fit(train)
+    candidate.fit(
+        train,
+        prediction_intervals=prediction_intervals(budget.n_windows, config.raw_steps),
+    )
     return candidate
 
 

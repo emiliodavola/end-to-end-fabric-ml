@@ -51,7 +51,9 @@ from fabric_forecast.orchestration import (
     write_summary_json,
 )
 from fabric_forecast.reconcile import SERVICES, cross_sectional_frame
+from fabric_forecast.select import evaluate_reconciliation_levels
 from fabric_forecast.series import filter_for_metrics
+from fabric_forecast.train import reconcile_validation_predictions, window_frame
 from fabric_forecast.watermark import Watermark
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -901,6 +903,25 @@ def make_champion(family: str) -> Any:
     return SimpleNamespace(models_={f"{family}_model": object()})
 
 
+def configured_metric_config() -> ForecastConfig:
+    """Build a compact config with a non-default selection objective.
+
+    Returns:
+        A configuration whose selection scores WAPE across the day level with
+        MINT OLS reconciliation.
+    """
+    base: ForecastConfig = small_config()
+    return replace(
+        base,
+        selection=replace(
+            base.selection,
+            primary_metric="wape",
+            levels=("day",),
+            reconciliation=("mint_ols",),
+        ),
+    )
+
+
 def test_load_interval_residuals_filters_and_prunes_before_collection() -> None:
     """Serving residuals are filtered by version/method and pruned before ``toPandas``."""
     frame: pd.DataFrame = pd.DataFrame(
@@ -1172,11 +1193,58 @@ def test_run_selection_ranks_the_lower_error_family() -> None:
     assert list(result.report["family"]) == ["good", "bad"]
 
 
-def test_fit_champion_uses_the_weekly_lag_candidate_when_better() -> None:
-    """The weekly-lag candidate is fitted on train+val only when it wins."""
-    config: ForecastConfig = small_config()
+def test_fit_champion_uses_the_weekly_lag_candidate_when_better(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The candidate wins on the configured selection score even when base MASE loses.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    config: ForecastConfig = configured_metric_config()
     raw_series: pd.DataFrame = hourly_channel_frame()
+    val_frame: pd.DataFrame = (
+        filter_for_metrics(window_frame(config.splits["A"], raw_series, "val"))
+        .loc[:, ["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
     calls: list[str] = []
+    recorded: dict[str, Any] = {}
+    real_evaluate: Any = evaluate_reconciliation_levels
+    real_reconcile: Any = reconcile_validation_predictions
+
+    def recording_evaluate(*args: Any, **kwargs: Any) -> dict[str, float]:
+        """Record the configured selection objective and delegate.
+
+        Args:
+            *args: Positional arguments of the scoring call.
+            **kwargs: Keyword arguments of the scoring call.
+
+        Returns:
+            The real selection metrics.
+        """
+        recorded["evaluate_kwargs"] = dict(kwargs)
+        return real_evaluate(*args, **kwargs)
+
+    def recording_reconcile(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Record the reconciliation method and delegate.
+
+        Args:
+            *args: Positional arguments of the reconciliation call.
+            **kwargs: Keyword arguments of the reconciliation call.
+
+        Returns:
+            The real reconciled predictions.
+        """
+        recorded["reconcile_method"] = kwargs.get("method")
+        return real_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.evaluate_reconciliation_levels", recording_evaluate
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.reconcile_validation_predictions", recording_reconcile
+    )
 
     def fit_final_fn(
         train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
@@ -1196,63 +1264,63 @@ def test_fit_champion_uses_the_weekly_lag_candidate_when_better() -> None:
         calls.append("final")
         return make_champion("model")
 
-    def fit_candidate_fn(train: pd.DataFrame, config_arg: ForecastConfig, estimator: Any) -> Any:
-        """Return a weekly-lag candidate and record the fit frame size.
+    def fit_candidate_fn(
+        train: pd.DataFrame,
+        config_arg: ForecastConfig,
+        estimator: Any,
+        *,
+        budget: Any | None = None,
+    ) -> Any:
+        """Return a calibrated weekly-lag candidate and record the fit frame size.
 
         Args:
             train: Candidate training rows.
             config_arg: Forecast configuration.
             estimator: Estimator cloned from the champion.
+            budget: Tuning budget.
 
         Returns:
-            A fake weekly-lag champion.
+            A fake weekly-lag forecast over the validation window.
         """
-        del config_arg, estimator
+        del config_arg, estimator, budget
         calls.append(f"candidate:{len(train)}")
-        return SimpleNamespace(models_={"weekly_lag": object()})
-
-    def evaluate_base_fn(
-        forecast: Any,
-        actuals: pd.DataFrame,
-        train: pd.DataFrame,
-        *,
-        model_name: str,
-    ) -> dict[str, float]:
-        """Return a winning MASE for the candidate.
-
-        Args:
-            forecast: Candidate forecast.
-            actuals: Validation rows.
-            train: Training rows.
-            model_name: Model column name.
-
-        Returns:
-            Candidate metrics.
-        """
-        del forecast, actuals, train, model_name
-        return {"mase_mean": 1.0}
+        return FakeFittedForecast(val_frame, "weekly_lag", 1.0)
 
     result: Any = fit_champion(
         raw_series,
         config,
         config.tuning["smoke"],
-        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "mint_ols",
+            "mase_mean": 0.0,
+            "selection_score": 1.0,
+        },
         best_selected={"mlf_init_params": {"lags": [24]}},
         fit_final_fn=fit_final_fn,
         fit_candidate_fn=fit_candidate_fn,
-        evaluate_base_fn=evaluate_base_fn,
     )
     assert result.candidate_used is True
     assert result.weekly is True
     assert result.champion_name == "weekly_lag"
     assert calls[0] == "final"
     assert len([call for call in calls if call.startswith("candidate:")]) == 2
+    assert recorded["evaluate_kwargs"]["primary_metric"] == "wape"
+    assert recorded["evaluate_kwargs"]["levels"] == ("day",)
+    assert recorded["reconcile_method"] == "mint_ols"
 
 
 def test_fit_champion_keeps_the_selected_champion_when_candidate_is_worse() -> None:
-    """A worse weekly-lag candidate leaves the selected champion untouched."""
-    config: ForecastConfig = small_config()
+    """The candidate loses on the configured selection score even when base MASE wins."""
+    config: ForecastConfig = configured_metric_config()
     raw_series: pd.DataFrame = hourly_channel_frame()
+    val_frame: pd.DataFrame = (
+        filter_for_metrics(window_frame(config.splits["A"], raw_series, "val"))
+        .loc[:, ["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
+    calls: list[str] = []
 
     def fit_final_fn(
         train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
@@ -1269,56 +1337,51 @@ def test_fit_champion_keeps_the_selected_champion_when_candidate_is_worse() -> N
             A fake champion.
         """
         del train_and_val, config_arg, budget, kwargs
+        calls.append("final")
         return make_champion("model")
 
-    def fit_candidate_fn(train: pd.DataFrame, config_arg: ForecastConfig, estimator: Any) -> Any:
-        """Return a weekly-lag candidate.
+    def fit_candidate_fn(
+        train: pd.DataFrame,
+        config_arg: ForecastConfig,
+        estimator: Any,
+        *,
+        budget: Any | None = None,
+    ) -> Any:
+        """Return a weekly-lag candidate over the validation window.
 
         Args:
             train: Candidate training rows.
             config_arg: Forecast configuration.
             estimator: Estimator cloned from the champion.
+            budget: Tuning budget.
 
         Returns:
-            A fake weekly-lag champion.
+            A fake weekly-lag forecast over the validation window.
         """
-        del train, config_arg, estimator
-        return SimpleNamespace(models_={"weekly_lag": object()})
-
-    def evaluate_base_fn(
-        forecast: Any,
-        actuals: pd.DataFrame,
-        train: pd.DataFrame,
-        *,
-        model_name: str,
-    ) -> dict[str, float]:
-        """Return a losing MASE for the candidate.
-
-        Args:
-            forecast: Candidate forecast.
-            actuals: Validation rows.
-            train: Training rows.
-            model_name: Model column name.
-
-        Returns:
-            Candidate metrics.
-        """
-        del forecast, actuals, train, model_name
-        return {"mase_mean": 5.0}
+        del config_arg, estimator, budget
+        calls.append(f"candidate:{len(train)}")
+        return FakeFittedForecast(val_frame, "weekly_lag", 5.0)
 
     result: Any = fit_champion(
         raw_series,
         config,
         config.tuning["smoke"],
-        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "mint_ols",
+            "mase_mean": 1e9,
+            "selection_score": 0.0,
+        },
         best_selected={"mlf_init_params": {"lags": [24]}},
         fit_final_fn=fit_final_fn,
         fit_candidate_fn=fit_candidate_fn,
-        evaluate_base_fn=evaluate_base_fn,
     )
     assert result.candidate_used is False
     assert result.weekly is False
     assert result.champion_name == "model_model"
+    assert calls[0] == "final"
+    assert len([call for call in calls if call.startswith("candidate:")]) == 1
 
 
 def test_register_champion_logs_and_resolves_the_version(
