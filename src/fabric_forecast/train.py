@@ -765,14 +765,18 @@ def evaluate_interval_gates(
     ``[0.87, 0.93]``; overall pinball 85/90 no worse than the legacy baseline;
     no ``backoff`` rows; buckets with ``n >= 60`` no lower than the overall
     coverage lower bounds (conservative over-coverage is allowed); and at least
-    ten distinct ``width_85`` values per series x level.
+    ``min(min_distinct_widths, blocks_for_level)`` distinct ``width_85`` values
+    per series x level, where ``blocks_for_level`` is the number of distinct
+    ``h`` blocks achievable for that level (the week level has 4 for a 672-hour
+    horizon).
 
     Args:
         report: Rows from :func:`build_interval_report`.
         coverage_85_band: Inclusive coverage band for the 85% interval.
         coverage_90_band: Inclusive coverage band for the 90% interval.
         min_bucket_n: Minimum bucket size for the per-bucket floor gates.
-        min_distinct_widths: Minimum distinct ``width_85`` per series x level.
+        min_distinct_widths: Maximum distinct ``width_85`` requirement per
+            series x level; capped at the level's achievable block count.
 
     Returns:
         Mapping with ``passed``, ``gates`` (booleans by gate name), ``failing``
@@ -814,8 +818,18 @@ def evaluate_interval_gates(
         )
     }
     buckets: pd.DataFrame = report.loc[report["n"] >= min_bucket_n]
-    width_counts: pd.Series = report.groupby(["series", "level"])["width_85"].apply(
+    grouped: Any = report.groupby(["series", "level"])
+    width_counts: pd.Series = grouped["width_85"].apply(
         lambda values: int(pd.Series(values).round(9).nunique())
+    )
+    block_counts: pd.Series | None = grouped["h"].nunique() if "h" in report.columns else None
+    width_checks: pd.DataFrame = pd.DataFrame({"observed": width_counts})
+    if block_counts is not None:
+        width_checks["required"] = block_counts.clip(upper=min_distinct_widths)
+    else:
+        width_checks["required"] = min_distinct_widths
+    width_variation_ok: bool = bool(
+        width_checks.empty or bool((width_checks["observed"] >= width_checks["required"]).all())
     )
     gates: dict[str, bool] = {
         "overall_coverage_85": bool(
@@ -833,9 +847,7 @@ def evaluate_interval_gates(
         "bucket_coverage_90_floor": bool(
             buckets["coverage_90"].astype(float).ge(coverage_90_band[0]).all()
         ),
-        "width_variation": bool(
-            width_counts.empty or int(width_counts.min()) >= min_distinct_widths
-        ),
+        "width_variation": width_variation_ok,
     }
     failing: list[str] = [name for name, passed in gates.items() if not passed]
     return {

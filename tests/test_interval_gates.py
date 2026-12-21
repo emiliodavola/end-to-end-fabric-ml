@@ -41,6 +41,41 @@ def _passing_report() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _report_with_week_widths(week_widths: list[float]) -> pd.DataFrame:
+    """Add week-level rows with the given widths to the passing report.
+
+    Args:
+        week_widths: Distinct or repeated ``width_85`` values for the week rows.
+
+    Returns:
+        Report with the original hour rows plus four week rows per series.
+    """
+    base: pd.DataFrame = _passing_report()
+    week_rows: list[dict[str, Any]] = []
+    for series in ("yellow", "green"):
+        for index, width in enumerate(week_widths):
+            week_rows.append(
+                {
+                    "series": series,
+                    "level": "week",
+                    "h": index,
+                    "hour_of_day": index,
+                    "weekday_iso": 1,
+                    "n": 100,
+                    "width_85": float(width),
+                    "width_90": float(width + 1.0),
+                    "coverage_85": 0.85,
+                    "coverage_90": 0.90,
+                    "pinball_85": 10.0,
+                    "pinball_90": 12.0,
+                    "pinball_legacy_85": 11.0,
+                    "pinball_legacy_90": 13.0,
+                    "backoff": False,
+                }
+            )
+    return pd.concat([base, pd.DataFrame(week_rows)], ignore_index=True)
+
+
 def test_interval_gates_pass_for_a_balanced_report() -> None:
     """All documented gates pass on a balanced report."""
     result: dict[str, Any] = evaluate_interval_gates(_passing_report())
@@ -78,6 +113,44 @@ def test_interval_gates_each_failure_is_reported() -> None:
         result: dict[str, Any] = evaluate_interval_gates(report)
         assert result["passed"] is False, gate_name
         assert gate_name in result["failing"], result
+
+
+def test_width_variation_is_level_aware_for_week() -> None:
+    """Four distinct week widths meet the achievable week-level threshold."""
+    report: pd.DataFrame = _report_with_week_widths([1.0, 2.0, 3.0, 4.0])
+    result: dict[str, Any] = evaluate_interval_gates(report)
+    assert result["passed"] is True
+    assert result["failing"] == []
+    assert result["gates"]["width_variation"] is True
+
+
+def test_width_variation_still_fails_below_level_threshold() -> None:
+    """Insufficient variation fails at week and hour levels."""
+    week_report: pd.DataFrame = _report_with_week_widths([5.0, 5.0, 5.0, 5.0])
+    week_result: dict[str, Any] = evaluate_interval_gates(week_report)
+    assert week_result["passed"] is False
+    assert week_result["gates"]["width_variation"] is False
+    assert "width_variation" in week_result["failing"]
+
+    hour_report: pd.DataFrame = _passing_report()
+    for series in ("yellow", "green"):
+        mask: pd.Series = (hour_report["series"] == series) & (hour_report["h"] == 9)
+        hour_report.loc[mask, "width_85"] = 9.0
+    hour_result: dict[str, Any] = evaluate_interval_gates(hour_report)
+    assert hour_result["passed"] is False
+    assert hour_result["gates"]["width_variation"] is False
+    assert "width_variation" in hour_result["failing"]
+
+
+def test_width_variation_preserves_default_threshold_without_h_column() -> None:
+    """Reports without an ``h`` column keep the default distinct-width threshold."""
+    report: pd.DataFrame = _passing_report().drop(columns=["h"])
+    assert evaluate_interval_gates(report)["gates"]["width_variation"] is True
+    flat: pd.DataFrame = report.copy()
+    flat["width_85"] = 5.0
+    result: dict[str, Any] = evaluate_interval_gates(flat)
+    assert result["passed"] is False
+    assert result["gates"]["width_variation"] is False
 
 
 def test_promotion_refuses_a_failing_interval_gate() -> None:

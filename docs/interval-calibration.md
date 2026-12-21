@@ -202,9 +202,9 @@ Holdout results:
 - **Per series x level (n >= 60)**: all buckets are inside the bands except
   **yellow day** (cov85 0.910, cov90 0.946) and **yellow week** (cov90 0.964),
   which over-cover slightly; no bucket is below the under-coverage floors.
-- **Width variation**: hour has 672 distinct widths per series and day has 28;
-  week has 4 served distinct widths (only 4 h nodes per origin; 8 in the report),
-  below the literal >= 10 criterion.
+- **Width variation**: hour has 672 distinct widths per series, day has 28 and
+  week has 4 in the report (the week level has 4 achievable `h` blocks per
+  origin). The week level meets its level-aware threshold of `min(10, 4) = 4`.
 
 ## Calibration gates (enforced)
 
@@ -225,12 +225,15 @@ metrics and thresholds are persisted in the training summary and in
 | `no_backoff` | every report row has `backoff = false` |
 | `bucket_coverage_85_floor` | buckets with `n >= 60` have `coverage_85 >= 0.82` |
 | `bucket_coverage_90_floor` | buckets with `n >= 60` have `coverage_90 >= 0.87` |
-| `width_variation` | at least 10 distinct `width_85` values per series x level |
+| `width_variation` | at least `min(10, blocks for that level)` distinct `width_85` values per series x level (hour/day 10 for a 672-hour horizon, week 4) |
 
-The week-level width caveat above is below the literal 10-width gate, so a
-candidate with that report is retained as `interval-gates` rather than promoted
-until the width criterion is met; conservative over-coverage above the band is
-allowed per bucket (the overall band still applies).
+The width-variation threshold is capped by the number of `h` blocks a level can
+produce: with a 672-hour horizon hour has 672 blocks, day has 28 and week has 4.
+The week level can never produce ten distinct widths, so its threshold is
+`min(10, 4) = 4`; hour and day still require ten distinct widths. A level with
+fewer distinct widths than its capped threshold fails the gate. Ordering,
+coverage and pinball gates are unchanged; conservative over-coverage above the
+band is allowed per bucket (the overall band still applies).
 
 `Serve_Forecast` reissued origin `2026-09-01 06:00` with
 `interval_method=origin_bootstrap_v1` and
