@@ -33,10 +33,15 @@ def test_window_is_defined_once_and_consumed_without_divergent_defaults() -> Non
         "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py",
         "fabric/dataplatform/ops/Validate_Silver.Notebook/notebook-content.py",
         "fabric/dataplatform/gold/Build_Gold.Notebook/notebook-content.py",
+        "fabric/dataplatform/ops/Validate_Gold.Notebook/notebook-content.py",
     ):
         text: str = (ROOT / notebook).read_text(encoding="utf-8")
         assert "window.json" in text, notebook
         assert 'config.get("start_month"' not in text, notebook
+    validate_gold: str = (
+        ROOT / "fabric/dataplatform/ops/Validate_Gold.Notebook/notebook-content.py"
+    ).read_text(encoding="utf-8")
+    assert "window_path=WINDOW_PATH" in validate_gold
 
 
 def test_window_config_rejects_missing_bounds(tmp_path: Path) -> None:
@@ -118,12 +123,15 @@ def test_shared_gold_builder_reads_window_json_without_gold_json_months(
     assert "end_month" not in gold
 
 
-def test_validate_gold_preserves_gold_json_window_fallback() -> None:
-    """Validate_Gold keeps its historical gold.json fallback rather than window.json."""
-    window: window_config.IngestionWindow = window_config.load_window()
+def test_validate_gold_reads_window_json_for_its_month_range(tmp_path: Path) -> None:
+    """Validate_Gold resolves its month range from window.json like Build_Gold.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    window_path: Path = tmp_path / "window.json"
+    window_path.write_text('{"start_month": "2024-01", "end_month": "2024-02"}\n', encoding="utf-8")
     gold: dict[str, Any] = json.loads((ROOT / "conf" / "gold.json").read_text(encoding="utf-8"))
-    resolved: dict[str, Any] = gold_validate.resolve_validation_config(gold)
-    assert (resolved["start_month"], resolved["end_month"]) == (
-        window.start_month,
-        window.end_month,
-    )
+    loaded: dict[str, Any] = gold_common.load_ingestion_window(str(window_path))
+    resolved: dict[str, Any] = gold_validate.resolve_validation_config(gold, loaded)
+    assert (resolved["start_month"], resolved["end_month"]) == ("2024-01", "2024-02")

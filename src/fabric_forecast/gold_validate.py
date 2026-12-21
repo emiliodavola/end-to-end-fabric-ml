@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from fabric_forecast.gold_common import (
     GOLD_TABLES,
     latest_silver_month,
     load_gold_config,
+    load_ingestion_window,
     resolve_effective_end_month,
     write_json,
 )
@@ -45,6 +47,8 @@ from fabric_forecast.validation import VALID_SERVICES
 if TYPE_CHECKING:
     from pyspark.sql import Column, DataFrame
 
+# Last-resort months for legacy callers that pass neither window.json nor
+# legacy gold.json months; resolve_validation_config warns when they are used.
 DEFAULT_VALIDATION_START_MONTH: str = "2019-02"
 DEFAULT_VALIDATION_END_MONTH: str = "2026-07"
 
@@ -73,30 +77,61 @@ __all__: list[str] = [
 ]
 
 
-def resolve_validation_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Resolve the Validate_Gold settings from its historical gold.json contract.
+def resolve_validation_config(
+    config: dict[str, Any],
+    window: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve the Validate_Gold settings from gold.json and the window config.
 
-    Validate_Gold reads ``gold.json`` only and falls back to the configured
-    default months when the file omits them, unlike ``Build_Gold``, which reads
-    ``window.json``. This preserves that observed contract rather than silently
-    changing it.
+    When ``window`` is supplied (the normal notebook path, loaded from
+    ``window.json`` like ``Build_Gold``), its ``start_month``/``end_month`` are
+    authoritative and validated. Legacy callers that omit ``window`` keep the
+    historical ``gold.json`` month keys; the hardcoded default months are only
+    used when those keys are absent too, and that fallback emits a
+    ``RuntimeWarning`` naming the missing ``window.json``.
 
     Args:
         config: Parsed ``conf/gold.json`` mapping.
+        window: Optional parsed ``window.json`` mapping with ``start_month``
+            and ``end_month``.
 
     Returns:
         A mapping with the resolved service list, horizon, ``D_max`` and months.
+
+    Raises:
+        ValueError: If ``window`` omits a month bound or its range is reversed
+            or malformed.
     """
     raw_services: Any = config.get("services") or []
     services: list[str] = [str(name) for name in raw_services if str(name).strip()]
     if not services:
         services = list(VALID_SERVICES)
+    if window is not None:
+        start_month: str = str(window.get("start_month", "")).strip()
+        end_month: str = str(window.get("end_month", "")).strip()
+        if not start_month or not end_month:
+            raise ValueError("window requires start_month and end_month")
+        month_range(start_month, end_month)
+    else:
+        config_start: str = str(config.get("start_month", "")).strip()
+        config_end: str = str(config.get("end_month", "")).strip()
+        if not config_start or not config_end:
+            warnings.warn(
+                "Validate_Gold received no window.json and gold.json omits the month "
+                "range; falling back to default months "
+                f"{DEFAULT_VALIDATION_START_MONTH}..{DEFAULT_VALIDATION_END_MONTH}. "
+                "Upload conf/window.json to lh_gold/Files/_config.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        start_month = config_start or DEFAULT_VALIDATION_START_MONTH
+        end_month = config_end or DEFAULT_VALIDATION_END_MONTH
     return {
         "services": services,
         "horizon_hours": int(config.get("horizon_hours", DEFAULT_HORIZON_HOURS)),
         "d_max_hours": int(config.get("d_max_hours", DEFAULT_D_MAX_HOURS)),
-        "start_month": str(config.get("start_month", DEFAULT_VALIDATION_START_MONTH)),
-        "end_month": str(config.get("end_month", DEFAULT_VALIDATION_END_MONTH)),
+        "start_month": start_month,
+        "end_month": end_month,
     }
 
 
@@ -522,11 +557,18 @@ def check_hourly(
     }
 
 
-def check_daily(spark: Any) -> dict[str, Any]:
+def check_daily(spark: Any, replay_month: str | None = None) -> dict[str, Any]:
     """Check that every daily row equals the sum of its existing hourly slots.
+
+    The full-table coherence check always covers every persisted month. When
+    ``replay_month`` is supplied (the effective end month extends past the
+    configured window because silver holds a replay month), the payload also
+    reports that month's rows and mismatches so replay-month daily
+    reconciliation is explicit in the validation result.
 
     Args:
         spark: Spark session injected by the Fabric notebook runtime.
+        replay_month: Optional ``YYYY-MM`` replay month to report explicitly.
 
     Returns:
         A check payload.
@@ -547,12 +589,34 @@ def check_daily(spark: Any) -> dict[str, Any]:
     bad_sums: int = joined.where(F.col("trips") != F.col("hourly_trips")).count()
     bad_slots: int = joined.where(F.col("hour_slots") != F.col("hourly_slots")).count()
     invalid_slots: int = daily.where(~F.col("hour_slots").isin(23, 24)).count()
+    replay_rows: int = 0
+    replay_bad_sums: int = 0
+    replay_bad_slots: int = 0
+    if replay_month:
+        replay_scope: Column = F.date_format("date", "yyyy-MM") == replay_month
+        replay_rows = daily.where(replay_scope).count()
+        replay_bad_sums = joined.where(
+            replay_scope & (F.col("trips") != F.col("hourly_trips"))
+        ).count()
+        replay_bad_slots = joined.where(
+            replay_scope & (F.col("hour_slots") != F.col("hourly_slots"))
+        ).count()
     return {
-        "ok": bad_sums == 0 and bad_slots == 0 and invalid_slots == 0,
+        "ok": (
+            bad_sums == 0
+            and bad_slots == 0
+            and invalid_slots == 0
+            and replay_bad_sums == 0
+            and replay_bad_slots == 0
+        ),
         "rows": daily.count(),
         "bad_sums": bad_sums,
         "bad_slots": bad_slots,
         "invalid_slots": invalid_slots,
+        "replay_month": replay_month,
+        "replay_rows": replay_rows,
+        "replay_bad_sums": replay_bad_sums,
+        "replay_bad_slots": replay_bad_slots,
     }
 
 
@@ -803,8 +867,15 @@ def run_gold_validation(
     silver_table: str,
     reference_dir: str,
     result_dir: str,
+    window_path: str | None = None,
 ) -> dict[str, Any]:
     """Run the full Validate_Gold workflow and persist its result.
+
+    ``window.json`` is loaded the same way as ``Build_Gold`` when
+    ``window_path`` is supplied, and its start/effective-end months drive the
+    grid, sample-month reconciliation and expected coverage. The effective end
+    month extends to the latest replay month in silver; that replay month is
+    reconciled hourly against silver and explicitly in the daily check.
 
     Args:
         spark: Spark session injected by the Fabric notebook runtime.
@@ -812,17 +883,24 @@ def run_gold_validation(
         silver_table: Fully qualified silver trips table name.
         reference_dir: Lakehouse directory holding the reference CSVs.
         result_dir: Lakehouse directory for ``gold_validation.json``.
+        window_path: Optional Lakehouse Files path of ``window.json``; supplied
+            by the notebook so validation shares the canonical window.
 
     Returns:
         The validation result payload that was written.
 
     Raises:
-        FileNotFoundError: If ``gold.json`` is missing.
+        FileNotFoundError: If ``gold.json`` or the supplied ``window.json`` is
+            missing.
+        ValueError: If the window configuration is malformed.
         RuntimeError: If gold tables are missing, a check fails, or any check
             raises (after writing the failure result and re-raising).
     """
     config: dict[str, Any] = load_gold_config(config_path)
-    resolved: dict[str, Any] = resolve_validation_config(config)
+    window: dict[str, Any] | None = (
+        load_ingestion_window(window_path) if window_path is not None else None
+    )
+    resolved: dict[str, Any] = resolve_validation_config(config, window)
     services: list[str] = list(resolved["services"])
     horizon_hours: int = int(resolved["horizon_hours"])
     d_max_hours: int = int(resolved["d_max_hours"])
@@ -833,7 +911,8 @@ def run_gold_validation(
     grid_start: datetime
     grid_end: datetime
     grid_start, grid_end = month_range_bounds(start_month, effective_end_month)
-    sample_month: str = end_month
+    sample_month: str = effective_end_month
+    replay_month: str | None = effective_end_month if effective_end_month != end_month else None
     result: dict[str, Any] = {}
     try:
         missing_tables: list[str] = [
@@ -865,9 +944,9 @@ def run_gold_validation(
             grid_start,
             grid_end,
             start_month,
-            end_month,
+            effective_end_month,
         )
-        daily: dict[str, Any] = check_daily(spark)
+        daily: dict[str, Any] = check_daily(spark, replay_month)
         dst: dict[str, Any] = check_dst(spark, grid_start, grid_end)
         features: dict[str, Any] = check_features(
             spark,
@@ -877,7 +956,7 @@ def run_gold_validation(
             grid_start,
             grid_end,
         )
-        expected_months: list[str] = expected_coverage_months(start_month, end_month)
+        expected_months: list[str] = expected_coverage_months(start_month, effective_end_month)
         silver_months: set[str] = silver_coverage_months(spark, silver_table, services)
         gold_months: set[str] = gold_coverage_months(spark)
         coverage: dict[str, Any] = build_coverage(expected_months, silver_months, gold_months)

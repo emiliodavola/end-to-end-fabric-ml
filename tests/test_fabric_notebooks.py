@@ -157,6 +157,8 @@ def test_dataplatform_validation_completeness_and_coverage_gates() -> None:
     assert "expected_origins" in validate_gold
     assert "missing_origins" in validate_gold
     assert "expected_coverage" in validate_gold
+    assert "window.json" in validate_gold
+    assert "window_path=WINDOW_PATH" in validate_gold
 
 
 def test_dataplatform_parameterization_covers_validate_replay() -> None:

@@ -197,9 +197,11 @@ mirror is only a CI fixture.
 
 The **ingestion** window runs from 2019-02 (the first month with the complete four-channel
 hierarchy) to 2026-07, plus the August replay. The canonical values live once in
-`conf/window.json`; manifest, ingest, silver, and gold consume that window (the same file is
-uploaded to each lakehouse `_config` before running those notebooks; missing `window.json` fails
-fast). The dataset's 2011-01 → 2019-01 total-only history
+`conf/window.json`; manifest, ingest, silver, gold build and gold validation consume that window
+(the same file is uploaded to each lakehouse `_config` before running those notebooks; missing
+`window.json` fails fast). `Validate_Gold` extends the effective end month to the latest replay
+month in silver for its sample month, expected coverage and replay-month reconciliation. The
+dataset's 2011-01 → 2019-01 total-only history
 is available but **descoped** (D39). See D28 for the staged ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`
@@ -931,8 +933,11 @@ never calls `to_utc_timestamp`/`from_utc_timestamp`. This is the D19 gold grid.
 
 Verification: the leakage test recomputes the anchor features from demand truncated at `f` and
 requires exact equality; `Validate_Gold` samples origins across the range and fails loudly on any
-mismatch. It also reconciles the hourly table against `silver_trips` for the last month, checks
-`total − Σ channels = 0`, `daily − Σ hourly slots = 0`, the DST flags, and the feature contract.
+mismatch. It loads `window.json` like `Build_Gold` and reconciles the hourly table against
+`silver_trips` for the effective end month (including a replay month present in silver), checks
+`total − Σ channels = 0`, `daily − Σ hourly slots = 0` across all months with the replay month
+reported explicitly, the DST flags, expected coverage through the effective end month, and the
+feature contract.
 Measured on the full critical path: 262,816 hourly rows, 10,952 daily rows, 1,830,528 feature rows
 (2,724 origins × 168 × 4), 0 reconciliation mismatches, 28 fold rows (7 hours × 4 services), 0
 spring-gap rows.
