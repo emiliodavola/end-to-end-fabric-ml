@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +186,80 @@ def _run_app(
     if params:
         app_test.query_params.update(params)
     return app_test.run(timeout=10)
+
+
+def _total_hour_rows() -> pd.DataFrame:
+    """Return the default total-series hourly fixture rows sorted by horizon.
+
+    Returns:
+        Two forecast rows for the ``total`` series at the ``hour`` level.
+    """
+    rows: pd.DataFrame = pd.DataFrame(_PREDICTION_ROWS)
+    return (
+        rows.loc[(rows["series"] == "total") & (rows["level"] == "hour")]
+        .sort_values("h")
+        .reset_index(drop=True)
+    )
+
+
+def _capture_forecast_table(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: pd.DataFrame,
+    *,
+    series: str = "total",
+    level: str = "hour",
+) -> dict[str, Any]:
+    """Render the forecast table while capturing its table and CSV outputs.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        rows: Forecast rows to render.
+        series: Series name passed to the renderer.
+        level: Level name passed to the renderer.
+
+    Returns:
+        Mapping with ``table`` (DataFrame sent to ``st.dataframe``), ``csv``
+        (downloaded bytes) and ``file_name``.
+    """
+    captured: dict[str, Any] = {}
+
+    def fake_expander(*args: Any, **kwargs: Any) -> Any:
+        """Return a context manager for the expander.
+
+        Args:
+            *args: Positional arguments passed to ``st.expander``.
+            **kwargs: Keyword arguments passed to ``st.expander``.
+
+        Returns:
+            A null context manager.
+        """
+        return nullcontext()
+
+    def fake_dataframe(data: Any, **kwargs: Any) -> None:
+        """Capture the table passed to ``st.dataframe``.
+
+        Args:
+            data: Styled table or DataFrame.
+            **kwargs: Keyword arguments passed to ``st.dataframe``.
+        """
+        captured["table"] = data.data if hasattr(data, "data") else data
+
+    def fake_download_button(label: str, *, data: bytes, **kwargs: Any) -> None:
+        """Capture the CSV bytes passed to ``st.download_button``.
+
+        Args:
+            label: Button label.
+            data: CSV payload.
+            **kwargs: Keyword arguments passed to ``st.download_button``.
+        """
+        captured["csv"] = data
+        captured["file_name"] = kwargs.get("file_name")
+
+    monkeypatch.setattr(streamlit_app.st, "expander", fake_expander)
+    monkeypatch.setattr(streamlit_app.st, "dataframe", fake_dataframe)
+    monkeypatch.setattr(streamlit_app.st, "download_button", fake_download_button)
+    streamlit_app.render_forecast_table(rows, series=series, level=level)
+    return captured
 
 
 class FakeToken:
@@ -492,6 +567,82 @@ def test_app_renders_forecast_view_with_mocked_loaders() -> None:
     metric_labels: list[str] = [metric.label for metric in app_test.metric]
     assert "Next 24 h total" in metric_labels
     assert len(app_test.dataframe) == 1
+    rendered_table: pd.DataFrame = app_test.dataframe[0].value
+    assert "target_start_local (America/New_York)" in rendered_table.columns
+    assert "target_end_local (America/New_York)" in rendered_table.columns
+
+
+def test_forecast_table_and_csv_label_timestamp_timezones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The forecast table and CSV headers name the timezone of timestamp columns.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    rows: pd.DataFrame = _total_hour_rows()
+    captured: dict[str, Any] = _capture_forecast_table(monkeypatch, rows)
+    table: pd.DataFrame = captured["table"]
+    assert list(table.columns) == [
+        "target_start_local (America/New_York)",
+        "target_end_local (America/New_York)",
+        "h",
+        "y_hat",
+        "lo_85",
+        "hi_85",
+        "lo_90",
+        "hi_90",
+    ]
+    assert list(table["target_start_local (America/New_York)"]) == [
+        pd.Timestamp("2026-09-01 07:00:00"),
+        pd.Timestamp("2026-09-01 08:00:00"),
+    ]
+    assert list(table["target_end_local (America/New_York)"]) == [
+        "2026-09-01 08:00:00",
+        "2026-09-01 09:00:00",
+    ]
+    csv_lines: list[str] = captured["csv"].decode("utf-8").splitlines()
+    assert csv_lines == [
+        "target_start_local (America/New_York),target_end_local (America/New_York),"
+        "h,y_hat,lo_85,hi_85,lo_90,hi_90",
+        "2026-09-01 07:00:00,2026-09-01 08:00:00,0,100.0,99.0,101.0,98.0,102.0",
+        "2026-09-01 08:00:00,2026-09-01 09:00:00,1,110.0,109.0,111.0,108.0,112.0",
+    ]
+    assert captured["file_name"] == "forecast_total_hour.csv"
+
+
+def test_forecast_table_keeps_local_values_and_download_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timezone labels preserve timestamp values, numeric values and CSV rows.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    rows: pd.DataFrame = _total_hour_rows()
+    captured: dict[str, Any] = _capture_forecast_table(monkeypatch, rows)
+    table: pd.DataFrame = captured["table"]
+    start_column: str = next(
+        column for column in table.columns if column.startswith("target_start_local")
+    )
+    end_column: str = next(
+        column for column in table.columns if column.startswith("target_end_local")
+    )
+    assert list(table[start_column]) == [
+        pd.Timestamp("2026-09-01 07:00:00"),
+        pd.Timestamp("2026-09-01 08:00:00"),
+    ]
+    assert list(table[end_column]) == [
+        "2026-09-01 08:00:00",
+        "2026-09-01 09:00:00",
+    ]
+    assert list(table["y_hat"]) == [100.0, 110.0]
+    assert list(table["hi_90"]) == [102.0, 112.0]
+    csv_lines: list[str] = captured["csv"].decode("utf-8").splitlines()
+    assert len(csv_lines) == 3
+    assert csv_lines[1].split(",")[:3] == ["2026-09-01 07:00:00", "2026-09-01 08:00:00", "0"]
+    assert csv_lines[2].split(",")[:3] == ["2026-09-01 08:00:00", "2026-09-01 09:00:00", "1"]
+    assert captured["file_name"] == "forecast_total_hour.csv"
 
 
 def test_app_renders_compare_origin_forecast_caption() -> None:

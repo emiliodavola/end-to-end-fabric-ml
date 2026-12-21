@@ -1122,7 +1122,7 @@ def render_forecast_table(
     series: str,
     level: str,
 ) -> None:
-    """Render the collapsible slice table with CSV download.
+    """Render the collapsible slice table with timezone-labeled headers and CSV download.
 
     Args:
         rows: Selected slice with optional actuals and comparison columns.
@@ -1143,7 +1143,12 @@ def render_forecast_table(
             )
             if column in display.columns
         ]
-        table: pd.DataFrame = display.loc[:, table_columns]
+        table: pd.DataFrame = display.loc[:, table_columns].rename(
+            columns={
+                "target_start_local": f"target_start_local ({LOCAL_TIMEZONE_LABEL})",
+                "target_end_local": f"target_end_local ({LOCAL_TIMEZONE_LABEL})",
+            }
+        )
         styled: Any = table.style.format(
             {column: format_number for column in numeric},
             na_rep="",
