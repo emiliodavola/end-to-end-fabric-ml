@@ -89,7 +89,7 @@ flowchart TD
   P1 --> S{"origin_count < min_origins?"}
   R1 --> S
   S -- "no" --> B["Draw 'samples' origin indices (seed)\ny_sim[c,h] = point[c,h] + r[o,c,h]"]
-  S -- "yes" --> B2["Backoff: scale_h = median |r|\nnormalize, sample, rescale; backoff=true"]
+  S -- "yes" --> B2["Backoff: sample origin rows directly\nbackoff=true; bounds unchanged"]
   B --> T["total path = sum of channel paths"]
   B2 --> T
   T --> H1["hour: each h"]
@@ -134,11 +134,10 @@ to the simulated paths, not to the bounds.
 ## Backoff and validation
 
 - If the number of common origins is **fewer than `min_origins`**, the function
-  marks every row `backoff = true` and samples **normalized** scores instead:
-  per channel and per `h`, `scale = median(|r|)` (a zero scale is replaced by
-  1), the residuals are divided by the scale, sampled and multiplied back. This
-  keeps the shape when the origin count is small and makes the limitation
-  visible to the caller.
+  marks every row `backoff = true` and still samples the origin residual rows
+  directly with the same bounds: the flag is informational only and performs no
+  normalization or rescaling. It makes the small-origin limitation visible to
+  the caller.
 - **Zero** common origins, a missing channel, an incomplete `h = 1..H` coverage,
   a horizon not divisible by 168, non-finite inputs or an unknown level raise
   `ValueError`; the caller never serves uncalibrated bounds silently.
@@ -156,6 +155,15 @@ to the simulated paths, not to the bounds.
   `model_version`/`interval_method`) and `_train_log/interval_report.json`
   (`build_interval_report`), and records `interval_method` in the training
   summary.
+- Residual observations exclude DST/missing rows. `build_interval_residuals`
+  carries `is_dst_missing`/`is_dst_fold` from the model series, keeps the
+  imputed gap-free values only in the model fit/update inputs, drops flagged
+  rows from residual observations and skips an origin whose product window
+  contains a flagged row (an incomplete window cannot calibrate). The legacy
+  `build_calibration_frame` likewise drops flagged held-out observations, and
+  `august_walk_forward` excludes flagged rows from the August MASE/WAPE
+  observations while model updates still consume the imputed values. This
+  matches the `series.py` `filter_for_metrics` contract.
 - `reconcile_cross_temporal` accepts `interval_method` (`legacy` default in the
   library, or `origin_bootstrap_v1`), plus `interval_residuals`,
   `interval_samples`, `interval_seed` and `min_origins`. With

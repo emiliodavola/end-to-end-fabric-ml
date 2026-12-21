@@ -681,6 +681,36 @@ attempts and is then quarantined. The separate serving watermark lease in `forec
 future), an empty pre-split slot is an empty slice, and the plan ends at `2026-09-01 02:45` so
 clock-only September slots finalize the last three August hours (21:00-23:00).
 
+**Quarantined slices and stuck windows (S7/#219)**: a failed slice retries up to `RETRY_CAP`
+attempts; once the cap is reached the row becomes `quarantined` and `next_actionable` skips it.
+A quarantined row keeps the window incomplete and blocks gold from its local slot hour onward, so
+the watermark never advances past a missing hour. The cycle summary reports `status: "partial"`,
+`stuck: true`, `quarantined` and `quarantined_keys` (UTC `slice_id` plus `service`), and
+`progress.json` carries the same stuck fields; `scripts/status.py --profile dataplatform --json`
+exposes them under `replay.summary` / `replay.progress` (and `replay.ledger.counts.quarantined`).
+Post-run validation still runs when rows are quarantined and returns `ok: false` with the
+mismatched `missing` hours, `quarantined_keys` and an `incomplete_hours` range per affected
+service.
+
+To recover a stuck window:
+
+1. Fix the root cause (inspect `failures` in `summary.json` and the source chunk under
+   `Files/_replay/<service>/`).
+2. Requeue the quarantined rows by running `Replay_Month` with
+   `--params "REQUEUE_QUARANTINED:bool=true"`:
+
+   ```powershell
+   uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook" --params "REQUEUE_QUARANTINED:bool=true" --json
+   ```
+
+   The helper `fabric_forecast.replay_month.requeue_quarantined(spark, ledger_table=...)` is the
+   programmatic equivalent. Both reset only `quarantined` rows to `pending` with `attempts = 0`
+   and cleared timestamps/run id; the same cycle retries them. If the CLI rejects the parameter
+   type, set `REQUEUE_QUARANTINED = True` in the notebook, redeploy, run, and set it back to
+   `False`.
+3. Re-run the normal cycle (or let the schedule fire). Gold resumes from the earliest unblocked
+   hour and validation returns `ok: true` once the window is complete.
+
 **Rename (2026-12-14, #71)**: the runner was renamed to `Replay_Month` (month-agnostic; code and
 defaults unchanged) and deployed. The previous item and its disabled schedule `7845ecad` were
 removed; recreate the schedule with `--item replay` only when the replay runs again.
@@ -1084,9 +1114,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    Check `lh_silver/Files/_validation/silver_validation.json`; `status` must be `passed`.
    `conf/silver.json` configures the validation sample (`sample_month=2026-07`,
    `duplicate_service=green`) and gates: validity `>= 0.95`, unknown-zone rate `<= 0.10`
-   (pickup and dropoff), duplicate rate `<= 0.001`. `Build_Silver` also gates validity and
-   unknown-zone rates per month before writing; `Ingest_Bronze` rejects cast-null drift above
-   `ingest.json quality.max_cast_null_drift` (`0.01`).
+   (pickup and dropoff), duplicate rate `<= 0.001`. `Validate_Silver` also reconciles replay
+   silver with its source chunks and ledger: the ledger rows in scope must be `done` and chunk
+   pickup-month counts must match silver, exposed as the `replay_reconciliation_ok` gate and the
+   `replay` payload in `silver_validation.json` (the check is skipped when no replay ledger rows
+   exist). `Build_Silver` also gates validity and unknown-zone rates per month before writing;
+   `Ingest_Bronze` rejects cast-null drift above `ingest.json quality.max_cast_null_drift` (`0.01`).
 7. **Build and validate gold (subset first, then full)**. Gold reads
    `lh_silver.dbo.silver_trips` and writes five tables in one full-overwrite pass.
    a. **Subset drill** (yellow + fhvhv, 2026-07): upload a subset `gold.json`:
