@@ -189,6 +189,41 @@ def _run_app(
     return app_test.run(timeout=10)
 
 
+def _run_all_series_app(
+    *,
+    extra: str = "",
+    params: dict[str, str] | None = None,
+) -> AppTest:
+    """Run the Forecast view with the all-series toggle enabled.
+
+    Args:
+        extra: Optional top-level Python lines overriding mocked loaders.
+        params: Query parameters set before the first run.
+
+    Returns:
+        The re-executed AppTest instance showing small multiples.
+    """
+    app_test: AppTest = _run_app(extra=extra, params=params)
+    app_test.toggle(key="compare_all_series").set_value(True)
+    return app_test.run(timeout=10)
+
+
+def _legend_markdown(app_test: AppTest) -> str:
+    """Return the rendered chart legend HTML from an executed AppTest.
+
+    Args:
+        app_test: Executed AppTest instance.
+
+    Returns:
+        The legend markdown HTML, or an empty string when no legend rendered.
+    """
+    for item in app_test.markdown:
+        value: str = str(item.value)
+        if "85% interval" in value and "Forecast" in value:
+            return value
+    return ""
+
+
 def _total_hour_rows() -> pd.DataFrame:
     """Return the default total-series hourly fixture rows sorted by horizon.
 
@@ -667,6 +702,66 @@ def test_app_renders_compare_origin_forecast_caption() -> None:
     assert not app_test.error
     captions: str = " ".join(str(item.value) for item in app_test.caption)
     assert "Comparison vs origin 2026-08-25 06:00 UTC" in captions
+
+
+def test_all_series_legend_hides_actuals_when_the_actuals_frame_is_empty() -> None:
+    """An empty actuals frame renders no Actuals legend entry in small multiples."""
+    extra: str = """app.load_actuals = lambda *args, **kwargs: pd.DataFrame(
+    columns=["origin", "series", "level", "h", "y"]
+)"""
+    app_test: AppTest = _run_all_series_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    legend: str = _legend_markdown(app_test)
+    assert legend
+    assert "Forecast" in legend
+    assert "Actuals" not in legend
+
+
+def test_all_series_legend_hides_comparison_when_no_rows_match() -> None:
+    """A comparison frame with no matching rows renders no Comparison legend entry."""
+    extra: str = """_base_load = app.load
+
+
+def load_with_unmatched_compare(origin=None, *, series=None, level=None):
+    if origin == OTHER_ORIGIN:
+        return PREDICTIONS.assign(origin=OTHER_ORIGIN, series="ghost")
+    return _base_load(origin, series=series, level=level)
+
+
+app.load = load_with_unmatched_compare"""
+    app_test: AppTest = _run_all_series_app(extra=extra, params={"origin2": _OTHER_ORIGIN})
+    assert not app_test.exception
+    assert not app_test.error
+    legend: str = _legend_markdown(app_test)
+    assert legend
+    assert "Forecast" in legend
+    assert "Comparison origin" not in legend
+
+
+def test_all_series_legend_shows_entries_for_non_null_values() -> None:
+    """Populated actuals and comparison frames still show both legend entries."""
+    app_test: AppTest = _run_all_series_app(params={"origin2": _OTHER_ORIGIN})
+    assert not app_test.exception
+    assert not app_test.error
+    legend: str = _legend_markdown(app_test)
+    assert "Actuals" in legend
+    assert "Comparison origin" in legend
+
+
+def test_single_series_legend_still_matches_non_null_values() -> None:
+    """Single-series mode keeps deriving legend entries from non-null values."""
+    populated: AppTest = _run_app(params={"origin2": _OTHER_ORIGIN})
+    populated_legend: str = _legend_markdown(populated)
+    assert "Actuals" in populated_legend
+    assert "Comparison origin" in populated_legend
+    empty_extra: str = """app.load_actuals = lambda *args, **kwargs: pd.DataFrame(
+    columns=["origin", "series", "level", "h", "y"]
+)"""
+    empty: AppTest = _run_app(extra=empty_extra, params={"origin2": _OTHER_ORIGIN})
+    empty_legend: str = _legend_markdown(empty)
+    assert "Actuals" not in empty_legend
+    assert "Comparison origin" in empty_legend
 
 
 def test_app_renders_accuracy_view_with_metrics_and_comparison() -> None:

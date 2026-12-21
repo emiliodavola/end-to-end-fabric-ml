@@ -1417,17 +1417,31 @@ def render_forecast_view(
         st.caption(_no_overlap_message(selected_origin))
 
     if show_all_series:
-        has_compare_all: bool = secondary_frame is not None
-        render_legend(has_actual=actuals_frame is not None, has_compare=has_compare_all)
-        columns: list[Any] = list(st.columns(2, gap="medium"))
-        for index, series_name in enumerate(series_available):
-            series_rows: pd.DataFrame = series_rows_for_display(
-                level_frame,
-                series_name=series_name,
-                level=selected_level,
-                actuals_frame=actuals_frame,
-                secondary_frame=secondary_frame,
+        series_frames: list[tuple[str, pd.DataFrame]] = [
+            (
+                series_name,
+                series_rows_for_display(
+                    level_frame,
+                    series_name=series_name,
+                    level=selected_level,
+                    actuals_frame=actuals_frame,
+                    secondary_frame=secondary_frame,
+                ),
             )
+            for series_name in series_available
+        ]
+        has_actual_all: bool = any(
+            "y" in series_rows.columns and bool(series_rows["y"].notna().any())
+            for _, series_rows in series_frames
+        )
+        has_compare_all: bool = any(
+            "y_hat_compare" in series_rows.columns
+            and bool(series_rows["y_hat_compare"].notna().any())
+            for _, series_rows in series_frames
+        )
+        render_legend(has_actual=has_actual_all, has_compare=has_compare_all)
+        columns: list[Any] = list(st.columns(2, gap="medium"))
+        for index, (series_name, series_rows) in enumerate(series_frames):
             series_domain: tuple[float, float] = series_y_domain(series_rows)
             with columns[index % 2]:
                 chart: Any = build_forecast_chart(
