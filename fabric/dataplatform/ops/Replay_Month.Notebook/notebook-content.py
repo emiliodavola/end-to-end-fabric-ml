@@ -33,6 +33,7 @@ RETRY_CAP: int = 3
 LEASE_MINUTES: int = 15
 STOP_ON_ERROR: bool = True
 RUN_ID: str = ""
+REQUEUE_QUARANTINED: bool = False
 REPLAY_ROOT: str = "Files/_replay"
 TABLE_SUFFIX: str = ""
 
@@ -92,6 +93,7 @@ CONFIG: ReplayConfig = ReplayConfig(
     d_max_hours=D_MAX_HOURS,
     clock_every_rows=CLOCK_EVERY_ROWS,
     progress_every_rows=PROGRESS_EVERY_ROWS,
+    requeue_quarantined=REQUEUE_QUARANTINED,
 )
 
 try:

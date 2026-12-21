@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 import replay
 
+from fabric_forecast import replay as shared_replay
+
 UTC: Any = UTC
 START: datetime = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
 
@@ -210,3 +212,55 @@ def test_batch_limit_matches_the_replay_mode() -> None:
         replay.batch_limit("other", 4)
     with pytest.raises(ValueError):
         replay.batch_limit("slot", 0)
+
+
+def test_requeue_resets_a_quarantined_row_and_makes_it_actionable() -> None:
+    """A quarantined row is reset to pending with a fresh attempt budget."""
+    rows: Any = replay.initial_ledger(_plan())
+    running: Any = replay.mark_running(rows[0], run_id="run-1", now=START)
+    failed: Any = replace(
+        replay.mark_failed(running, now=START + timedelta(minutes=1)),
+        attempts=3,
+    )
+    quarantined: Any = replay.quarantine(failed)
+    requeued: Any = shared_replay.requeue(quarantined)
+    assert requeued.status is replay.ReplayStatus.PENDING
+    assert requeued.attempts == 0
+    assert requeued.started_at is None
+    assert requeued.ended_at is None
+    assert requeued.run_id is None
+    assert requeued.key == quarantined.key
+    rows = replay.apply_row(rows, requeued)
+    assert replay.next_actionable(rows, now=START) == requeued
+
+
+def test_requeue_rejects_rows_that_are_not_quarantined() -> None:
+    """The reset helper only touches quarantined rows."""
+    rows: Any = replay.initial_ledger(_plan())
+    with pytest.raises(ValueError) as pending_error:
+        shared_replay.requeue(rows[0])
+    assert "quarantined" in str(pending_error.value)
+    done: Any = replay.mark_done(rows[0], now=START)
+    with pytest.raises(ValueError):
+        shared_replay.requeue(done)
+
+
+def test_stuck_window_reports_quarantined_keys_in_ledger_order() -> None:
+    """A stuck window exposes the quarantined keys and affected services."""
+    rows: Any = replay.initial_ledger(_plan())
+    assert shared_replay.stuck_window(rows) == {
+        "stuck": False,
+        "quarantined": 0,
+        "quarantined_keys": [],
+        "services": [],
+    }
+    rows = replay.apply_row(rows, replay.quarantine(rows[1]))
+    rows = replay.apply_row(rows, replay.quarantine(rows[0]))
+    stuck: Any = shared_replay.stuck_window(rows)
+    assert stuck["stuck"] is True
+    assert stuck["quarantined"] == 2
+    assert stuck["services"] == ["yellow", "green"]
+    assert stuck["quarantined_keys"] == [
+        {"slice_id": START.isoformat(), "service": "yellow"},
+        {"slice_id": START.isoformat(), "service": "green"},
+    ]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -36,7 +37,10 @@ from fabric_forecast.replay import (
     merge_ledger,
     next_actionable,
     quarantine,
+    quarantined_keys,
+    requeue,
     service_list,
+    stuck_window,
     summarize,
     window_complete,
 )
@@ -115,13 +119,17 @@ __all__: list[str] = [
     "WATERMARK_FIELDS",
     "ReplayConfig",
     "build_plan",
+    "build_validation_result",
     "canonical_frame",
     "claim_ledger",
     "clock_merge_sql",
     "clock_schema",
     "column_or_null",
     "daily_merge_sql",
+    "incomplete_hours",
     "ledger_claim_sql",
+    "ledger_requeue_sql",
+    "ledger_row_from_record",
     "ledger_schema",
     "ledger_write_sql",
     "load_ledger",
@@ -129,6 +137,7 @@ __all__: list[str] = [
     "process_row",
     "read_slice",
     "read_watermark",
+    "requeue_quarantined",
     "run_ledger",
     "run_slice",
     "unfinished_horizon",
@@ -179,6 +188,8 @@ class ReplayConfig:
         d_max_hours: Maximum accepted trip duration in hours.
         clock_every_rows: Heartbeat clock cadence in processed rows.
         progress_every_rows: Progress file cadence in processed rows.
+        requeue_quarantined: Reset quarantined ledger rows to pending before
+            the cycle so the retired slices are retried.
     """
 
     replay_start: str
@@ -205,6 +216,7 @@ class ReplayConfig:
     d_max_hours: int = DEFAULT_D_MAX_HOURS
     clock_every_rows: int = CLOCK_EVERY_ROWS
     progress_every_rows: int = PROGRESS_EVERY_ROWS
+    requeue_quarantined: bool = False
 
 
 def ledger_schema() -> Any:
@@ -287,6 +299,27 @@ def ledger_write_sql(table: str, view: str) -> str:
         "AND target.service = source.service "
         "WHEN MATCHED AND target.run_id = source.run_id THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def ledger_requeue_sql(table: str, view: str) -> str:
+    """Return the quarantined-row requeue MERGE.
+
+    The guard only resets rows that are still ``quarantined``, so a row that
+    another run already claimed, completed or retired is never rewound.
+
+    Args:
+        table: Target ledger Delta table.
+        view: Temporary view holding the requeued rows.
+
+    Returns:
+        The SQL text.
+    """
+    return (
+        f"MERGE INTO {table} AS target USING {view} AS source "
+        "ON target.slice_id = source.slice_id "
+        "AND target.service = source.service "
+        "WHEN MATCHED AND target.status = 'quarantined' THEN UPDATE SET *"
     )
 
 
@@ -418,6 +451,7 @@ def write_progress(
     silver_rows: int = sum(int(item.get("silver_rows", 0)) for item in processed)
     gold_rows: int = sum(int(item.get("gold_rows", 0)) for item in processed)
     last_slice: str | None = max((str(item.get("slice_id")) for item in processed), default=None)
+    stuck: dict[str, Any] = stuck_window(ledger)
     payload: dict[str, Any] = {
         "run_id": run_id,
         "batch_mode": batch_mode,
@@ -428,6 +462,8 @@ def write_progress(
         "gold_rows": gold_rows,
         "failed": len(failures),
         "ledger": summarize(ledger),
+        "stuck": stuck["stuck"],
+        "quarantined_keys": stuck["quarantined_keys"],
         "updated_at": datetime.now(UTC).isoformat(),
     }
     atomic_write_json(f"{result_dir}/progress.json", payload, indent=2)
@@ -789,6 +825,29 @@ def write_gold(
     return len(hours)
 
 
+def ledger_row_from_record(record: Any) -> LedgerRow:
+    """Build a ledger row from a persisted Spark record or mapping.
+
+    Args:
+        record: Mapping or Spark ``Row`` with the ledger columns.
+
+    Returns:
+        The parsed ledger row with UTC-normalized timestamps.
+    """
+    started: Any = record["started_at"]
+    ended: Any = record["ended_at"]
+    return LedgerRow(
+        slice_id=as_utc(record["slice_id"]),
+        service=str(record["service"]),
+        slice_start=as_utc(record["slice_start"]),
+        status=ReplayStatus(str(record["status"])),
+        attempts=int(record["attempts"] or 0),
+        started_at=None if started is None else as_utc(started),
+        ended_at=None if ended is None else as_utc(ended),
+        run_id=None if record["run_id"] is None else str(record["run_id"]),
+    )
+
+
 def load_ledger(
     spark: Any,
     plan: ReplayPlan,
@@ -811,22 +870,58 @@ def load_ledger(
         return initial_ledger(plan)
     existing: list[LedgerRow] = []
     for record in spark.read.table(ledger_table).collect():
-        started: Any = record["started_at"]
-        ended: Any = record["ended_at"]
-        row: LedgerRow = LedgerRow(
-            slice_id=as_utc(record["slice_id"]),
-            service=str(record["service"]),
-            slice_start=as_utc(record["slice_start"]),
-            status=ReplayStatus(str(record["status"])),
-            attempts=int(record["attempts"] or 0),
-            started_at=None if started is None else as_utc(started),
-            ended_at=None if ended is None else as_utc(ended),
-            run_id=None if record["run_id"] is None else str(record["run_id"]),
-        )
+        row: LedgerRow = ledger_row_from_record(record)
         if row.status is ReplayStatus.FAILED and row.attempts >= retry_cap:
             row = quarantine(row)
         existing.append(row)
     return merge_ledger(plan, existing)
+
+
+def requeue_quarantined(
+    spark: Any,
+    *,
+    ledger_table: str,
+    service: str = "",
+) -> list[dict[str, str]]:
+    """Reset quarantined ledger rows to pending so the next cycle retries them.
+
+    This is the operator recovery path for a stuck window: only rows persisted
+    with status ``quarantined`` are staged as pending (zero attempts, cleared
+    timestamps and run id), and the MERGE guard keeps a concurrently updated
+    row untouched. Requeuing never writes gold and never advances the watermark.
+
+    Args:
+        spark: Active Spark session.
+        ledger_table: Replay ledger table name.
+        service: Optional validated channel filter; empty requeues every service.
+
+    Returns:
+        The requeued keys, each ``{"slice_id": ISO-8601 UTC, "service": name}``.
+    """
+    if not spark.catalog.tableExists(ledger_table):
+        return []
+    service_name: str = service.strip().lower()
+    if service_name:
+        service_name = validate_service(service_name)
+    staged_rows: list[LedgerRow] = []
+    for record in spark.read.table(ledger_table).collect():
+        row: LedgerRow = ledger_row_from_record(record)
+        if row.status is not ReplayStatus.QUARANTINED:
+            continue
+        if service_name and row.service != service_name:
+            continue
+        staged_rows.append(requeue(row))
+    if not staged_rows:
+        return []
+    payload: list[dict[str, Any]] = [ledger_payload(row) for row in staged_rows]
+    frame: DataFrame = spark.createDataFrame(payload, schema=ledger_schema())
+    view: str = f"_replay_requeue_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(ledger_requeue_sql(ledger_table, view))
+    return [
+        {"slice_id": as_utc(row.slice_id).isoformat(), "service": row.service}
+        for row in staged_rows
+    ]
 
 
 def write_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> None:
@@ -1207,6 +1302,11 @@ def run_ledger(spark: Any, config: ReplayConfig) -> dict[str, Any]:
         The cycle summary with the per-status ledger counts.
     """
     plan: ReplayPlan = build_plan(config)
+    requeued: list[dict[str, str]] = (
+        requeue_quarantined(spark, ledger_table=config.ledger_table)
+        if config.requeue_quarantined
+        else []
+    )
     ledger: list[LedgerRow] = load_ledger(
         spark, plan, ledger_table=config.ledger_table, retry_cap=config.retry_cap
     )
@@ -1301,8 +1401,11 @@ def run_ledger(spark: Any, config: ReplayConfig) -> dict[str, Any]:
             )
     ledger_counts: dict[str, int] = summarize(ledger)
     quarantined: int = int(ledger_counts.get(ReplayStatus.QUARANTINED.value, 0))
+    stuck: dict[str, Any] = stuck_window(ledger)
     post_run: dict[str, Any] = (
-        validate_replay_window(spark, plan, config=config) if processed and quarantined == 0 else {}
+        validate_replay_window(spark, plan, config=config, ledger=ledger)
+        if processed or quarantined > 0
+        else {}
     )
     status: str = (
         "ok" if not failures and quarantined == 0 and bool(post_run.get("ok", True)) else "partial"
@@ -1325,10 +1428,100 @@ def run_ledger(spark: Any, config: ReplayConfig) -> dict[str, Any]:
         },
         "processed": processed,
         "failures": failures,
+        "requeued": requeued,
         "quarantined": quarantined,
+        "stuck": stuck["stuck"],
+        "quarantined_keys": stuck["quarantined_keys"],
         "post_run_validation": post_run,
         "ledger": ledger_counts,
         "complete": window_complete(ledger),
+    }
+
+
+def incomplete_hours(
+    rows: Iterable[LedgerRow],
+    *,
+    replay_end: str,
+    d_max_hours: int = DEFAULT_D_MAX_HOURS,
+    timezone: str = TIMEZONE,
+) -> list[dict[str, Any]]:
+    """Return the hour ranges blocked by quarantined ledger rows.
+
+    A quarantined slice blocks gold from its local slot hour through the last
+    finalized hour of the window, so post-run validation can name the hours
+    that remain incomplete instead of skipping the check.
+
+    Args:
+        rows: Ledger rows.
+        replay_end: Last configured replay slot label for the window.
+        d_max_hours: Maximum accepted trip duration in hours.
+        timezone: IANA timezone of the replay slots.
+
+    Returns:
+        One entry per affected service with ``service``, ``from_hour``,
+        ``through_hour`` and ``hour_count``, in first blocked order.
+    """
+    through_hour: datetime = finalized_local_hour(
+        replay_end, timezone=timezone, d_max_hours=d_max_hours
+    )
+    ordered_services: list[str] = []
+    starts: dict[str, datetime] = {}
+    for row in rows:
+        if row.status is not ReplayStatus.QUARANTINED:
+            continue
+        label: str = local_label(as_utc(row.slice_id), timezone=timezone)
+        blocked_hour: datetime = slot_from_label(label).replace(minute=0, second=0, microsecond=0)
+        if row.service not in starts:
+            ordered_services.append(row.service)
+            starts[row.service] = blocked_hour
+        elif blocked_hour < starts[row.service]:
+            starts[row.service] = blocked_hour
+    ranges: list[dict[str, Any]] = []
+    for service in ordered_services:
+        from_hour: datetime = starts[service]
+        if from_hour > through_hour:
+            continue
+        hour_count: int = int((through_hour - from_hour).total_seconds() // 3600) + 1
+        ranges.append(
+            {
+                "service": service,
+                "from_hour": from_hour.isoformat(),
+                "through_hour": through_hour.isoformat(),
+                "hour_count": hour_count,
+            }
+        )
+    return ranges
+
+
+def build_validation_result(
+    missing: list[dict[str, Any]],
+    ledger: Iterable[LedgerRow],
+    *,
+    replay_end: str,
+    d_max_hours: int = DEFAULT_D_MAX_HOURS,
+) -> dict[str, Any]:
+    """Build the post-run validation payload, including stuck-window state.
+
+    Args:
+        missing: Source/gold mismatches found by the validation scan.
+        ledger: Ledger rows for the replay window.
+        replay_end: Last configured replay slot label for the window.
+        d_max_hours: Maximum accepted trip duration in hours.
+
+    Returns:
+        Payload with ``ok``, ``missing``, ``quarantined_keys`` and
+        ``incomplete_hours``.
+    """
+    rows: list[LedgerRow] = list(ledger)
+    keys: list[dict[str, str]] = quarantined_keys(rows)
+    incomplete: list[dict[str, Any]] = incomplete_hours(
+        rows, replay_end=replay_end, d_max_hours=d_max_hours
+    )
+    return {
+        "ok": not missing and not keys,
+        "missing": missing,
+        "quarantined_keys": keys,
+        "incomplete_hours": incomplete,
     }
 
 
@@ -1337,6 +1530,7 @@ def validate_replay_window(
     plan: ReplayPlan,
     *,
     config: ReplayConfig,
+    ledger: Iterable[LedgerRow] | None = None,
 ) -> dict[str, Any]:
     """Compare replay source slices with gold for the replay month.
 
@@ -1344,18 +1538,27 @@ def validate_replay_window(
         spark: Active Spark session.
         plan: Replay plan in scope.
         config: Replay configuration.
+        ledger: Optional ledger rows; quarantined rows are reported as
+            incomplete hours and fail the check.
 
     Returns:
-        Check payload with ``ok`` and missing source-hour keys.
+        Check payload with ``ok``, missing source-hour keys, quarantined keys
+        and incomplete hour ranges.
     """
     from pyspark.sql import functions as F
 
+    rows: list[LedgerRow] = list(ledger) if ledger is not None else []
     not_before: datetime
     not_after: datetime
     not_before, not_after = replay_month_bounds(config.replay_start)
     missing: list[dict[str, Any]] = []
     if not spark.catalog.tableExists(config.gold_table):
-        return {"ok": False, "missing": [{"reason": "gold table missing"}]}
+        return build_validation_result(
+            [{"reason": "gold table missing"}],
+            rows,
+            replay_end=config.replay_end,
+            d_max_hours=config.d_max_hours,
+        )
     for service in plan.services:
         source_path: str = f"{config.replay_root}/{service}"
         if not os.path.exists(f"/lakehouse/default/{source_path}"):
@@ -1393,7 +1596,12 @@ def validate_replay_window(
                     "gold_trips": int(row["gold_trips"]),
                 }
             )
-    return {"ok": not missing, "missing": missing}
+    return build_validation_result(
+        missing,
+        rows,
+        replay_end=config.replay_end,
+        d_max_hours=config.d_max_hours,
+    )
 
 
 def main(spark: Any, config: ReplayConfig) -> dict[str, Any]:
@@ -1437,6 +1645,7 @@ def main(spark: Any, config: ReplayConfig) -> dict[str, Any]:
         summary["finished_at"] = datetime.now(UTC).isoformat()
         if summary.get("blocked") and not summary.get("processed"):
             write_summary(summary, result_dir=config.result_dir, filename="blocked.json")
-            return summary
+            if not summary.get("stuck"):
+                return summary
     write_summary(summary, result_dir=config.result_dir)
     return summary

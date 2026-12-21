@@ -45,7 +45,10 @@ __all__: list[str] = [
     "merge_ledger",
     "next_actionable",
     "quarantine",
+    "quarantined_keys",
+    "requeue",
     "service_list",
+    "stuck_window",
     "summarize",
     "window_complete",
 ]
@@ -458,6 +461,33 @@ def quarantine(row: LedgerRow) -> LedgerRow:
     return replace(row, status=ReplayStatus.QUARANTINED)
 
 
+def requeue(row: LedgerRow) -> LedgerRow:
+    """Return a quarantined row reset to pending for a new attempt budget.
+
+    Only quarantined rows can be reset; pending, running, failed, missing and
+    done rows are rejected so an operator recovery never rewinds active work.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        A pending copy with zero attempts and cleared timestamps and run id.
+
+    Raises:
+        ValueError: If the row is not quarantined.
+    """
+    if row.status is not ReplayStatus.QUARANTINED:
+        raise ValueError(f"only quarantined rows can be requeued; got {row.status.value}")
+    return replace(
+        row,
+        status=ReplayStatus.PENDING,
+        attempts=0,
+        started_at=None,
+        ended_at=None,
+        run_id=None,
+    )
+
+
 def apply_row(rows: Iterable[LedgerRow], updated: LedgerRow) -> list[LedgerRow]:
     """Return the ledger with the row of the same key replaced.
 
@@ -484,6 +514,41 @@ def summarize(rows: Iterable[LedgerRow]) -> dict[str, int]:
     for row in rows:
         counts[row.status.value] += 1
     return counts
+
+
+def quarantined_keys(rows: Iterable[LedgerRow]) -> list[dict[str, str]]:
+    """Return the ledger keys of quarantined rows, in ledger order.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        Each quarantined key as ``{"slice_id": ISO-8601 UTC, "service": name}``.
+    """
+    return [
+        {"slice_id": as_utc(row.slice_id).isoformat(), "service": row.service}
+        for row in rows
+        if row.status is ReplayStatus.QUARANTINED
+    ]
+
+
+def stuck_window(rows: Iterable[LedgerRow]) -> dict[str, Any]:
+    """Describe quarantined rows that keep the replay window incomplete.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        A mapping with ``stuck``, ``quarantined``, ``quarantined_keys`` and
+        ``services`` in ledger order.
+    """
+    quarantined: list[LedgerRow] = [row for row in rows if row.status is ReplayStatus.QUARANTINED]
+    return {
+        "stuck": bool(quarantined),
+        "quarantined": len(quarantined),
+        "quarantined_keys": quarantined_keys(quarantined),
+        "services": list(dict.fromkeys(row.service for row in quarantined)),
+    }
 
 
 def window_complete(rows: Iterable[LedgerRow]) -> bool:
