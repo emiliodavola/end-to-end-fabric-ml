@@ -5,7 +5,7 @@
 
 ## Status snapshot
 
-- **Updated**: 2026-12-18
+- **Updated**: 2026-12-21
 - **Tenant**: `estudiantes.untref.edu.ar` (UNTREF student tenant)
 - **Account**: student account (no Entra directory roles)
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active
@@ -20,7 +20,8 @@
     ├── bronze/   lh_bronze (schema-enabled) + Ingest_Bronze notebook
     ├── silver/   lh_silver (schema-enabled)
     ├── gold/     lh_gold (schema-enabled)
-    └── ops/      reserved for pipelines / monitoring
+    └── ops/      ops notebooks (CDF, validations, replay, maintenance)
+                  + Dataplatform_Environment.Environment
     ```
 - **Lakehouses (one per medallion layer, D33)**: `lh_bronze`, `lh_silver`, `lh_gold`, each inside its
   layer folder. All are **schema-enabled** (`enableSchemas=true`); the default `dbo` schema is
@@ -167,6 +168,7 @@ fabric/             # item definitions in Git format, one profile per workspace
       Prepare_Replay.Notebook/
       Replay_Month.Notebook/
       Validate_Replay.Notebook/
+      Maintenance.Notebook/
       Dataplatform_Environment.Environment/  # Runtime 2.0, minimal pandas/numpy + shared wheel
         .platform
         Libraries/PublicLibraries/environment.yml
@@ -198,6 +200,10 @@ scripts/
   silver_ledger.py  # compatibility shim re-exporting fabric_forecast.silver
   gold_helpers.py   # compatibility shim re-exporting fabric_forecast.validation/timegrid
   replay.py         # compatibility shim re-exporting fabric_forecast.replay
+  replay_split.py   # compatibility shim re-exporting fabric_forecast.replay_split
+  replay_silver.py  # compatibility shim re-exporting fabric_forecast.replay_silver
+  replay_gold.py    # compatibility shim re-exporting fabric_forecast.replay_gold
+  atomic_io.py      # atomic writes for generated repository artifacts
   fabric_cli.py     # single fab wrapper (timeout, bounded read retries, JSON envelope)
   fabric_config.py  # profile paths and config-driven scheduling/status sections
   upload_configs.py # idempotent profile config/reference upload via fab cp -f
@@ -208,6 +214,7 @@ scripts/
   status.py         # read-only workspace/items/runs/serving summary (paths from conf)
   check_conventions.py  # AGENTS.md rules 8-9 and 15 docstring/annotation/minimal-notebook checker
   destroy.py        # guarded workspace teardown (exact name + --yes)
+  destroy_all.py    # guarded Render + Fabric full teardown
   dashboard.py      # dashboard data contract over the SQL endpoint
   evaluate_intervals.py  # coverage/pinball report over gold_predictions + gold_demand_hourly
   ml_registry.py    # ensure the MLflow experiment/model live in ml/registry
@@ -222,7 +229,8 @@ render.yaml         # Render free Docker web service Blueprint (#87)
 odd/
   tasks/            # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
                     # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
-                    # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
+                    # dataplatform-profile, dataplatform-reliability, docs-consistency,
+                    # full-teardown, gold-layer,
                     # hourly-forecast, interval-calibration, monitoring, render-deployment,
                     # shared-tooling, notebook-functions-refactor
 tests/              # pytest (scripts, forecast library, notebooks, provisioning)
@@ -232,6 +240,11 @@ docs/               # documentation
   architecture-decisions.md     # decision record
   fabric-item-deployment.md     # notebook .py format, fabric-cicd publishing, parameterization
   fabric-versions.md            # generated snapshot of Fabric platform versions
+  interval-calibration.md       # origin-bootstrap prediction intervals
+  conformal-cross-temporal.md   # manual cross-temporal conformal design sketch (not implemented)
+  render-deployment.md          # Render dashboard deployment runbook
+  process-diagram.md            # code-derived end-to-end process diagrams
+  drills/                       # dated drill evidence records
 ```
 
 ## Setup from scratch (verified)
@@ -263,8 +276,11 @@ uv run fab ls "ws_dataplatform_dev.Workspace" --json
 winget install --id Microsoft.AzureCLI -e
 az login --allow-no-subscriptions
 
-# 9. Publish the item definitions from Git (create-or-update)
-uv run python scripts/deploy.py
+# 9. Publish the Environment first, then the item definitions from Git (create-or-update).
+#    The Environment must exist before notebooks because parameter.yml resolves its id
+#    at publish time. A full Environment publish can take 20+ minutes.
+uv run python scripts/deploy.py --profile dataplatform --types Environment
+uv run python scripts/deploy.py --profile dataplatform --types Notebook
 
 # 10. Upload the ingestion config to the bronze lakehouse.
 #     fabric-cicd deploys item definitions, not Files/: this is a separate, idempotent copy.
@@ -333,14 +349,21 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 
 `ws_analytics_dev` is a separate consumer workspace that reads `lh_gold` by four-part reference,
 without copying data. Its lakehouse is `ml/lh_analytics` (schema-enabled, for ML artifacts only;
-gold facts stay in `lh_gold`). The analytics notebooks are self-contained and the generated
-`fabric/analytics/parameter.yml` is the only deployment input.
+gold facts stay in `lh_gold`). The analytics notebooks are thin shared-wheel callers: each attaches
+`Forecast_Environment` (Runtime 2.0 with the pinned Nixtla stack and the built `fabric_forecast`
+wheel) and imports the shared library, and the consumer needs `conf/forecast.json` uploaded to
+`lh_analytics/Files/_config/forecast.json`. The generated `fabric/analytics/parameter.yml`
+rewrites each notebook's `environmentId`/`workspaceId`, so publish the Environment before the
+notebooks. The five notebooks are `Analytics_Smoke`, `Validate_Analytics`, `Train_Forecast`,
+`Serve_Forecast` and `Monitor_Forecast`.
 
 ```powershell
 # Provision the workspace, the ml/ops folders, ml/lh_analytics, ml/registry and the parameter file.
 uv run python scripts/bootstrap.py --profile analytics
 
-# Publish all analytics notebooks (smoke, validation, training and serving).
+# Publish the Environment first, then all analytics notebooks (smoke, validation, training,
+# serving and monitoring).
+uv run python scripts/deploy.py --profile analytics --types Environment
 uv run python scripts/deploy.py --profile analytics --types Notebook
 
 # Run the smoke (reads gold, writes analytics_smoke + summary.json), then the validation.
@@ -416,6 +439,7 @@ uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_anal
 
 | Module | Responsibility |
 |---|---|
+| `__init__.py` | package metadata (`__version__ = "0.1.0"`) |
 | `config.py` | load and validate `conf/forecast.json` (splits A/B/C, CV, selection, `raw_steps=675`, `product_horizon=672`) |
 | `horizon.py` | `ForecastOrigin` (`H`, `f=H-3h`, `H+1`, 675) and `forecast_path` (predict 675, keep the last 672) |
 | `series.py` | `gold_demand_hourly` → complete UTC hourly grid; New York calendar features; fall-back convention |
@@ -427,6 +451,18 @@ uv run fab cp "conf/forecast.json" "ws_analytics_dev.Workspace/ml.Folder/lh_anal
 | `job.py` | deterministic hourly pipeline (`forecast_path → reconcile → schema`) |
 | `watermark.py` | `H = f + (D_max + 1)`, lag and lease |
 | `orchestration.py` | notebook orchestration phases (selection, promotion, baseline/version handling, calibration/residual wiring, summaries) with narrow Spark/MLflow adapters and Spark pushdown reads |
+| `monitoring.py` | `R_k` 24-hour windows, completeness/alerts and D22 guarded promotion |
+| `intervals.py` | empirical coverage, width and pinball metrics with level/series/h/calendar grouping |
+| `serving_store.py` | watermark lease MERGE, replay-clock read and partitioned `gold_predictions` writes |
+| `analytics_checks.py` | analytics smoke and validation boundary checks |
+| `ingest.py`, `ingest_spark.py` | bronze manifest/audit contracts and the Spark ingestion adapter |
+| `silver.py`, `silver_spark.py` | silver canonical columns, build ledger, validation contracts and Spark build adapter |
+| `quality.py` | silver quality gates, configured thresholds and cast-null drift checks |
+| `gold_common.py`, `gold_build.py`, `gold_validate.py`, `gold_features.py` | gold config/path contracts, builder, validator and leakage-checked feature expressions |
+| `cdf.py`, `cdf_spark.py` | Delta change-data-feed contracts and Spark adapters |
+| `maintenance.py`, `maintenance_spark.py` | Delta `OPTIMIZE`/`VACUUM` plans and Spark maintenance adapter |
+| `replay.py`, `replay_split.py`, `replay_prepare.py`, `replay_silver.py`, `replay_gold.py`, `replay_month.py`, `replay_validate.py` | replay ledger/lease planner, slot split and preparation, silver/gold slice writes, month orchestration and equivalence validation |
+| `validation.py`, `timegrid.py` | identifier/path/config validators and New York calendar/DST/origin helpers |
 
 The local test environment installs the same versions through the `forecast` dependency group:
 
@@ -997,10 +1033,15 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    schema-enabled lakehouses, `Files/_config` directories, `Files/reference` in `lh_gold`, and the
    generated `fabric/dataplatform/parameter.yml` with the current workspace and lakehouse ids. It
    defaults to `--profile dataplatform` (reads `conf/dataplatform.toml`).
-2. **Deploy**: `uv run python scripts/deploy.py --types Notebook` publishes the notebooks from
-   `fabric/dataplatform/`. `deploy.py` requires `fabric/dataplatform/parameter.yml`; a fresh clone
-   must run bootstrap first. Deploying definitions does not upload runtime files; step 3 uploads
-   `window.json` before any job runs.
+2. **Deploy the Environment, then the notebooks**:
+   ```powershell
+   uv run python scripts/deploy.py --profile dataplatform --types Environment
+   uv run python scripts/deploy.py --profile dataplatform --types Notebook
+   ```
+   The Environment is published first because the generated `parameter.yml` resolves
+   `$items.Environment.Dataplatform_Environment.$id` at publish time. `deploy.py` requires
+   `fabric/dataplatform/parameter.yml`; a fresh clone must run bootstrap first. Deploying
+   definitions does not upload runtime files; step 3 uploads `window.json` before any job runs.
 3. **Upload the configs and reference data** (bootstrap created the directories; the copies are
    idempotent):
    ```powershell

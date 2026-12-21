@@ -60,5 +60,10 @@ over-cover conservatively; no bucket below the floors. Width variation: hour 672
 series and day 28; week has 4 distinct (only 4 h nodes per origin; report 8) below the literal
 >=10 criterion. `Serve_Forecast` reissued origin `2026-09-01 06:00` with
 `interval_method=origin_bootstrap_v1` and `calibration_run_id=41827ce9-dea3-44c4-b229-2bfa5b2aa368`
-(3,520 rows: 3,360 hour + 140 day + 20 week). Diagnostics cleaned up; PR #76 remains open and #70
-stays open pending the calibration-tuning decision.
+(3,520 rows: 3,360 hour + 140 day + 20 week). Diagnostics cleaned up; at that time PR #76 was
+still open and #70 stayed open pending the calibration-tuning decision (L6 records the merge and
+closure).
+
+L6 (2026-12-16): PR #76 is merged (2026-12-16) and issue #70 is closed; L5 is a historical
+snapshot. The interval-calibration tuning follow-up (yellow day/week over-coverage and the
+week-level width count) remains an optional follow-up rather than an open issue.

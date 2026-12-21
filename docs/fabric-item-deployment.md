@@ -5,7 +5,7 @@
 > rules in [`../AGENTS.md`](../AGENTS.md).
 >
 > Verified against: fabric-cicd 1.4+, Fabric notebook item definition (REST API) and Fabric
-> notebook Git integration docs, 2026-12-03.
+> notebook Git integration docs; repository state reviewed 2026-12-21.
 > Units: comma thousands, dot decimals. Dates are ISO (`YYYY-MM-DD`).
 
 ## 1. What `fabric-cicd` does

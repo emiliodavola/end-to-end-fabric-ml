@@ -47,13 +47,17 @@ def test_justfile_recipes_are_documented_and_scripts_exist() -> None:
             recipes.append(match.group(1))
     documented_recipes: list[str] = [name for name in recipes if name != "default"]
     assert documented_recipes
-    for relative in ("AGENTS.md", "docs/runbook.md"):
+    for relative in ("README.md", "AGENTS.md", "docs/runbook.md"):
         text: str = _read(relative)
         for name in documented_recipes:
             pattern: re.Pattern[str] = re.compile(
                 rf"(?<![A-Za-z0-9-]){re.escape(name)}(?![A-Za-z0-9-])"
             )
             assert pattern.search(text), f"{relative} does not mention just recipe {name}"
+    readme: str = _read("README.md")
+    invoked_recipes: set[str] = set(re.findall(r"(?m)^just ([a-z][a-z0-9-]*)", readme))
+    assert invoked_recipes
+    assert invoked_recipes <= set(recipes), sorted(invoked_recipes - set(recipes))
     scripts: set[str] = set(re.findall(r"scripts/[A-Za-z0-9_]+\.py", justfile))
     assert scripts
     for script in sorted(scripts):
@@ -138,7 +142,11 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
     """Removed drift claims do not return to the current-state docs."""
     checks: dict[str, tuple[str, ...]] = {
         "README.md": ("remote deploy pending", "dashboard hosting (Render"),
-        "docs/runbook.md": ("local today",),
+        "docs/runbook.md": (
+            "local today",
+            "analytics notebooks are self-contained",
+            "smoke, validation, training and serving",
+        ),
         "docs/fabric-item-deployment.md": (
             "Monitoring (D10) and the August replay (D9) follow",
             "scopes the rules to `Train_Forecast` and `Serve_Forecast`",
@@ -158,6 +166,120 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
         text: str = _normalized(_read(relative))
         for phrase in phrases:
             assert phrase not in text, f"{relative} still contains {phrase!r}"
+
+
+def test_setup_docs_publish_environments_before_notebooks() -> None:
+    """Setup, from-zero and analytics docs publish each Environment before notebooks."""
+    runbook: str = _read("docs/runbook.md")
+    setup: str = runbook.split("## Setup from scratch (verified)", 1)[1].split(
+        "## Analytics consumer workspace (D33)", 1
+    )[0]
+    from_zero: str = runbook.split("## From zero to gold", 1)[1].split("### Rebuild gold only", 1)[
+        0
+    ]
+    analytics: str = runbook.split("## Analytics consumer workspace (D33)", 1)[1].split(
+        "## Forecast Environment (Runtime 2.0)", 1
+    )[0]
+    sections: tuple[tuple[str, str, str, str], ...] = (
+        ("setup", setup, "dataplatform", "Notebook"),
+        ("from zero to gold", from_zero, "dataplatform", "Notebook"),
+        ("analytics consumer", analytics, "analytics", "Notebook"),
+    )
+    for label, text, profile, notebook in sections:
+        environment_command: str = f"scripts/deploy.py --profile {profile} --types Environment"
+        notebook_command: str = f"scripts/deploy.py --profile {profile} --types {notebook}"
+        assert environment_command in text, f"{label} omits {environment_command}"
+        assert notebook_command in text, f"{label} omits {notebook_command}"
+        assert text.index(environment_command) < text.index(notebook_command), label
+    agents: str = _normalized(_read("AGENTS.md"))
+    for profile in ("dataplatform", "analytics"):
+        assert f"scripts/deploy.py --profile {profile} --types Environment" in agents
+    readme: str = _normalized(_read("README.md"))
+    assert readme.index("just deploy analytics Environment") < readme.index(
+        "just deploy analytics Notebook"
+    )
+
+
+def test_analytics_consumer_docs_describe_shared_environment() -> None:
+    """Analytics docs describe thin shared-wheel callers and the monitoring notebook."""
+    section: str = _normalized(
+        _read("docs/runbook.md")
+        .split("## Analytics consumer workspace (D33)", 1)[1]
+        .split("## Forecast Environment (Runtime 2.0)", 1)[0]
+    )
+    assert "thin shared-wheel callers" in section
+    assert "Forecast_Environment" in section
+    assert "Files/_config/forecast.json" in section
+    assert "self-contained" not in section
+    notebooks: tuple[str, ...] = (
+        "Analytics_Smoke",
+        "Validate_Analytics",
+        "Train_Forecast",
+        "Serve_Forecast",
+        "Monitor_Forecast",
+    )
+    for notebook in notebooks:
+        assert notebook in section, notebook
+
+
+def test_current_state_dates_and_claims_are_current() -> None:
+    """Stale dates, horizon, runtime comments and open-item claims stay fixed."""
+    runbook: str = _read("docs/runbook.md")
+    updated: re.Match[str] | None = re.search(
+        r"^- \*\*Updated\*\*: (\d{4}-\d{2}-\d{2})$", runbook, re.MULTILINE
+    )
+    assert updated is not None
+    latest_entry: str = max(re.findall(r"^\| (\d{4}-\d{2}-\d{2}) \|", runbook, re.MULTILINE))
+    assert updated.group(1) >= latest_entry
+    stale: dict[str, tuple[str, ...]] = {
+        "docs/fabric-item-deployment.md": ("docs, 2026-12-03.",),
+        "docs/architecture-decisions.md": ("the product window is `H+1…H+168`",),
+        "pyproject.toml": ("The Fabric runtime is not pinned yet",),
+        "conf/analytics.toml": ("`ml` holds the lakehouse and the smoke notebook",),
+        "odd/tasks/interval-calibration.md": ("PR #76 remains open",),
+        "odd/tasks/notebook-functions-refactor.md": ("await separate authorization",),
+        "README.md": ("#39/D26",),
+    }
+    for relative, phrases in stale.items():
+        text: str = _normalized(_read(relative))
+        for phrase in phrases:
+            assert phrase not in text, f"{relative} still contains {phrase!r}"
+
+
+def test_repository_inventories_list_modules_scripts_items_and_docs() -> None:
+    """Module, script, item and docs inventories match the repository contents."""
+    modules: list[str] = sorted(
+        path.name for path in (ROOT / "src" / "fabric_forecast").glob("*.py")
+    )
+    assert modules
+    runbook: str = _read("docs/runbook.md")
+    missing_modules: list[str] = [name for name in modules if name not in runbook]
+    assert missing_modules == [], f"docs/runbook.md omits modules: {missing_modules}"
+    scripts: list[str] = sorted(path.name for path in (ROOT / "scripts").glob("*.py"))
+    assert scripts
+    for relative in ("AGENTS.md", "docs/runbook.md", "docs/architecture-decisions.md"):
+        text: str = _read(relative)
+        missing_scripts: list[str] = [name for name in scripts if name not in text]
+        assert missing_scripts == [], f"{relative} omits scripts: {missing_scripts}"
+    item_names: list[str] = sorted(
+        {
+            path.name.split(".", 1)[0]
+            for path in (ROOT / "fabric").rglob("*")
+            if path.is_dir()
+            and (path.name.endswith(".Notebook") or path.name.endswith(".Environment"))
+        }
+    )
+    assert item_names
+    for relative in ("AGENTS.md", "docs/runbook.md", "docs/architecture-decisions.md"):
+        text = _read(relative)
+        missing_items: list[str] = [name for name in item_names if name not in text]
+        assert missing_items == [], f"{relative} omits items: {missing_items}"
+    # docs/drills/*.md are dated evidence records, not top-level docs index entries.
+    docs: list[str] = sorted(path.name for path in (ROOT / "docs").glob("*.md"))
+    assert docs
+    readme: str = _read("README.md")
+    missing_docs: list[str] = [f"docs/{name}" for name in docs if f"docs/{name}" not in readme]
+    assert missing_docs == [], f"README.md omits docs: {missing_docs}"
 
 
 def test_security_gate_docs_record_enforced_state_without_pending_todos() -> None:

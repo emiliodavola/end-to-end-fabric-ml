@@ -58,13 +58,14 @@ API key, service ID, readiness probe and optional dashboard access control (`DAS
 winget install Casey.Just   # or brew install just / apt install just
 just --list
 just bootstrap
-just deploy analytics Notebook
 just deploy analytics Environment
+just deploy analytics Notebook
 just status analytics
 just status-all
 just upload-configs dataplatform
 just maintenance dataplatform
 just destroy dataplatform ws_dataplatform_dev -- --yes
+just destroy-all -- --yes
 just versions
 just test
 just lint
@@ -84,6 +85,8 @@ ledger helper, not a CLI recipe.
 - [`docs/runbook.md`](docs/runbook.md) — current state, verified commands, gotchas, next steps.
 - [`docs/render-deployment.md`](docs/render-deployment.md) — end-to-end Render dashboard deployment runbook (Azure SPN, Fabric SQL hosts, Render Blueprint/secrets, GitHub Actions, troubleshooting).
 - [`docs/process-diagram.md`](docs/process-diagram.md) — code-derived end-to-end pipeline diagrams (control plane, medallion, replay, forecast) and the remaining work to finish the PoC.
+- [`docs/interval-calibration.md`](docs/interval-calibration.md) — origin-bootstrap prediction intervals: rolling-origin residuals, coherence and coverage/pinball report.
+- [`docs/conformal-cross-temporal.md`](docs/conformal-cross-temporal.md) — design sketch of a manual cross-temporal conformal alternative (not implemented).
 - [`docs/fabric-item-deployment.md`](docs/fabric-item-deployment.md) — Fabric item format, publishing and parameterization.
 - [`docs/fabric-versions.md`](docs/fabric-versions.md) — generated snapshot of the Fabric platform versions in use.
 - [`AGENTS.md`](AGENTS.md) — conventions and hard rules for AI coding agents.
@@ -101,9 +104,10 @@ tuned with `raw_steps=675`.
   2019-02 → 2026-07 (the 2011–2019 backfill is descoped). Details in the
   [decision record](docs/architecture-decisions.md) and the
   [dataset notes](docs/nyc-tlc-dataset-notes.md).
-- **Open**: the retraining dispatch to the challenger pipeline and the trial close (#39/D26).
-  The dashboard is hosted on Render at <https://fabric-forecast-dashboard.onrender.com>. Interval
-  calibration (#70) is live on the serving (`origin_bootstrap_v1`,
+- **Open**: the retraining dispatch to the challenger pipeline, the optional gold feature-rebuild
+  stage and interval-calibration tuning, and the trial close (D26). The dashboard is hosted on
+  Render at <https://fabric-forecast-dashboard.onrender.com>. Interval calibration (#70) is live
+  on the serving (`origin_bootstrap_v1`,
   2026-12-16); yellow day/week over-cover slightly and week has fewer than 10 distinct widths. The August replay completed on 2026-12-13; the cross-month
   stray fix (#72) restored the dropped trips and makes the replay match the bulk gold. The August
   evaluation ran on 2026-12-15 (champion retained by the D22 guard) and `Monitor_Forecast` is live on

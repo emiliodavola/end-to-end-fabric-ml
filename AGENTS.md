@@ -128,21 +128,24 @@ Reproducibility requires both to be declared. A perfect local lockfile with an u
 LICENSE        # MIT
 SECURITY.md    # private vulnerability reporting
 fabric/        # Fabric item definitions in Git format, one profile per workspace
-               # dataplatform/ (bronze/ silver/ gold/ ops/) and analytics/ (ml/ ops/)
-               # dataplatform/ops: Validate_Gold, Prepare_Replay, Replay_Month,
-               #                   Dataplatform_Environment.Environment
-               # analytics/ml: Analytics_Smoke, Train_Forecast, Serve_Forecast,
-               #               Monitor_Forecast, Forecast_Environment.Environment, ml/registry
-               #               (demand.MLExperiment / demand.MLModel)
+               # dataplatform/: bronze/ (Ingest_Bronze), silver/ (Build_Silver),
+               #               gold/ (Build_Gold), ops/ (Enable_Bronze_CDF, Validate_Silver,
+               #               Validate_Gold, Prepare_Replay, Replay_Month, Validate_Replay,
+               #               Maintenance, Dataplatform_Environment.Environment)
+               # analytics/: ml/ (Analytics_Smoke, Train_Forecast, Serve_Forecast,
+               #               Monitor_Forecast, Forecast_Environment.Environment,
+               #               ml/registry: demand.MLExperiment / demand.MLModel),
+               #               ops/ (Validate_Analytics)
 conf/          # dataplatform.toml, analytics.toml, window.json, manifest.csv, ingest.json,
                # silver.json, gold.json, forecast.json, forecast-requirements.{in,lock},
                # fabric-versions.json, reference/
-scripts/       # bootstrap, deploy, manifest, window_config, ingest_helpers, quality_helpers,
-               # silver_ledger, gold_helpers, ml_registry, schedule_forecast, versions, replay
-               # (ledger + slot planner), fabric_cli, fabric_config, month_utils, capacity_utils,
-               # upload_configs, maintenance, maintenance_helpers, status, destroy, destroy_all,
-               # dashboard, evaluate_intervals, check_conventions
-               # planned: ingest
+scripts/       # bootstrap.py, deploy.py, manifest.py, window_config.py, ingest_helpers.py,
+               # quality_helpers.py, silver_ledger.py, gold_helpers.py, ml_registry.py,
+               # schedule_forecast.py, versions.py, replay.py, replay_split.py,
+               # replay_silver.py, replay_gold.py, atomic_io.py, fabric_cli.py,
+               # fabric_config.py, month_utils.py, capacity_utils.py, upload_configs.py,
+               # maintenance.py, maintenance_helpers.py, status.py, destroy.py,
+               # destroy_all.py, dashboard.py, evaluate_intervals.py, check_conventions.py
 app/           # external Streamlit dashboard over the SQL endpoint
 Dockerfile     # Render image: Python 3.12, ODBC Driver 18, app group + shared package
 .dockerignore  # excludes secrets, generated configs and non-runtime files
@@ -151,11 +154,14 @@ render.yaml    # Render free Docker web service Blueprint (#87)
 src/fabric_forecast/  # shared forecast and data-platform library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
                # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
-               # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
+               # dataplatform-profile, dataplatform-reliability, docs-consistency,
+               # full-teardown, gold-layer,
                # hourly-forecast, interval-calibration, monitoring, render-deployment,
                # shared-tooling, notebook-functions-refactor
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning
-docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions
+docs/          # runbook, ADR, dataset notes, item deployment, fabric-versions,
+               # interval-calibration, conformal-cross-temporal, render-deployment,
+               # process-diagram, drills/
 justfile       # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
                # pending: ingest | drill (replay.py is a library, not a CLI recipe)
 ```
@@ -183,8 +189,9 @@ uv run fab auth login                           # user; SPN for CI
 uv run fab ls
 uv run python scripts/bootstrap.py              # dataplatform: workspace + folders + lakehouses
 uv run python scripts/bootstrap.py --profile analytics   # consumer workspace + lh_analytics + ml/registry
-uv run python scripts/deploy.py                 # fabric-cicd create-or-update (Notebooks)
-uv run python scripts/deploy.py --profile analytics --types Environment
+uv run python scripts/deploy.py --profile dataplatform --types Environment   # publish Dataplatform_Environment first
+uv run python scripts/deploy.py --profile dataplatform --types Notebook
+uv run python scripts/deploy.py --profile analytics --types Environment      # publish Forecast_Environment first
 uv run python scripts/deploy.py --profile analytics --types Notebook
 uv run python scripts/ml_registry.py            # idempotent ml/registry check
 uv run python scripts/versions.py               # Fabric platform version manifest

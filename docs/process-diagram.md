@@ -5,8 +5,8 @@
 > the configuration under `conf/`. Where the prose docs and the code disagree, the code
 > wins; this diagram was read from the code, not from the other `.md` files.
 >
-> Branch scope: current branch `refactor/notebook-shared-logic` (#191), on top of `main`
-> after #195, with the live Fabric workspaces at the 2026-12-19 rollout.
+> Scope: `main` after #196 (the #191 notebook/shared-logic refactor merged), with the live
+> Fabric workspaces at the 2026-12-19 rollout.
 > Snapshot: 2026-12-19.
 
 ## Legend

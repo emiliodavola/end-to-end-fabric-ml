@@ -2,7 +2,7 @@
 
 Objective: move all reusable logic out of Fabric notebooks into `src/fabric_forecast`, make Data Platform notebooks able to import the shared package in Fabric, enforce minimal notebooks in `AGENTS.md` and `scripts/check_conventions.py`, and preserve behavior and output schemas.
 
-Branch: `refactor/notebook-shared-logic`. Delivery: work-unit commits on this branch; live Fabric deployment and PR creation await separate authorization. Test runner: `uv run pytest`.
+Branch: `refactor/notebook-shared-logic` (merged in PR #196 on 2026-12-19). Delivery: work-unit commits on this branch; the live Fabric deployment completed 2026-12-19 (T9, L5). Test runner: `uv run pytest`.
 
 ## Specs
 
