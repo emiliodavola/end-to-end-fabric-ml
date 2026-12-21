@@ -190,6 +190,50 @@ def test_window_frame_uses_inclusive_months() -> None:
     assert len(window_frame(scheme, frame, "test")) > 0
 
 
+def test_window_frame_uses_new_york_local_month_at_boundary() -> None:
+    """UTC month boundaries belong to the New York local month."""
+    scheme: Any = SplitScheme(
+        name="test",
+        train_start="2026-05",
+        train_end="2026-05",
+        val_start="2026-06",
+        val_end="2026-06",
+        test_start="2026-07",
+        test_end="2026-07",
+    )
+    # EDT (UTC-4): 03:30 UTC on June 1 is 23:30 on May 31 in New York;
+    # 04:30 UTC on June 1 is 00:30 on June 1 in New York.
+    summer: pd.DataFrame = pd.DataFrame(
+        {"ds": pd.to_datetime(["2026-06-01 03:30", "2026-06-01 04:30"], utc=True)}
+    )
+    assert window_frame(scheme, summer, "train")["ds"].tolist() == [
+        pd.Timestamp("2026-06-01 03:30", tz="UTC")
+    ]
+    assert window_frame(scheme, summer, "val")["ds"].tolist() == [
+        pd.Timestamp("2026-06-01 04:30", tz="UTC")
+    ]
+    # EST (UTC-5): 04:30 UTC on January 1 is 23:30 on December 31 in New York;
+    # 05:30 UTC on January 1 is 00:30 on January 1 in New York.
+    winter_scheme: Any = SplitScheme(
+        name="test",
+        train_start="2025-12",
+        train_end="2025-12",
+        val_start="2026-01",
+        val_end="2026-01",
+        test_start="2026-02",
+        test_end="2026-02",
+    )
+    winter: pd.DataFrame = pd.DataFrame(
+        {"ds": pd.to_datetime(["2026-01-01 04:30", "2026-01-01 05:30"], utc=True)}
+    )
+    assert window_frame(winter_scheme, winter, "train")["ds"].tolist() == [
+        pd.Timestamp("2026-01-01 04:30", tz="UTC")
+    ]
+    assert window_frame(winter_scheme, winter, "val")["ds"].tolist() == [
+        pd.Timestamp("2026-01-01 05:30", tz="UTC")
+    ]
+
+
 def test_predict_window_returns_the_model_column() -> None:
     """The helper selects the model column and renames it to y_hat."""
     train: pd.DataFrame = channel_frame("2026-01-01", 48)

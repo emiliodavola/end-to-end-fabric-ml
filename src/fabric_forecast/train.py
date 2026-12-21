@@ -69,7 +69,7 @@ def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.Data
         kind: ``train``, ``val`` or ``test``.
 
     Returns:
-        Rows whose UTC month is inside the inclusive window.
+        Rows whose New York local month is inside the inclusive window.
 
     Raises:
         ValueError: If ``kind`` is unknown.
@@ -78,7 +78,7 @@ def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.Data
         raise ValueError(f"unknown window: {kind}")
     start: str = str(getattr(scheme, f"{kind}_start"))
     end: str = str(getattr(scheme, f"{kind}_end"))
-    months: pd.Series = frame["ds"].dt.strftime("%Y-%m")
+    months: pd.Series = frame["ds"].dt.tz_convert(NEW_YORK_TIMEZONE).dt.strftime("%Y-%m")
     mask: pd.Series = (months >= start) & (months <= end)
     return frame.loc[mask].copy()
 
@@ -1245,8 +1245,8 @@ def scheme_window(scheme: SplitScheme, frame: pd.DataFrame) -> pd.DataFrame:
         frame: Model series with ``ds``.
 
     Returns:
-        Rows whose UTC month is inside ``[train_start, train_end]``.
+        Rows whose New York local month is inside ``[train_start, train_end]``.
     """
-    months: pd.Series = frame["ds"].dt.strftime("%Y-%m")
+    months: pd.Series = frame["ds"].dt.tz_convert(NEW_YORK_TIMEZONE).dt.strftime("%Y-%m")
     mask: pd.Series = (months >= scheme.train_start) & (months <= scheme.train_end)
     return frame.loc[mask].copy()
