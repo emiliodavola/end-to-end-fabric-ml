@@ -12,6 +12,11 @@ deletion is destructive and deliberately not part of this script. The profile
 defaults to ``dataplatform`` so the future analytics workspace can use its own
 ``fabric/analytics/`` root and ``conf/analytics.toml``.
 
+Before publishing, the generated ``parameter.yml`` must match the target
+workspace: its recorded workspace name must equal the configured workspace and
+its recorded workspace id must equal the live workspace id. A stale file is
+rejected with a message to rerun ``scripts/bootstrap.py``.
+
 Authentication uses ``DefaultAzureCredential``: an Azure CLI session
 (``az login``), a service principal in ``AZURE_*`` environment variables, or a
 managed identity, whichever is available. ``fab auth login`` is not an Azure
@@ -22,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +52,9 @@ AZURE_CLI_SUBPATH: tuple[str, ...] = ("Microsoft SDKs", "Azure", "CLI2", "wbin")
 ENVIRONMENT_ITEM_TYPE: str = "Environment"
 ENVIRONMENT_SUFFIX: str = ".Environment"
 CUSTOM_LIBRARIES_PARTS: tuple[str, ...] = ("Libraries", "CustomLibraries")
+PARAMETER_METADATA_PATTERN: re.Pattern[str] = re.compile(
+    r"^#\s*(?P<key>workspace_name|workspace_id|generated_at):\s*(?P<value>.+?)\s*$"
+)
 
 
 def profile_root(profile: str) -> Path:
@@ -269,6 +278,73 @@ def parse_types(value: str) -> list[str]:
     return types
 
 
+def parameter_metadata(text: str) -> dict[str, str]:
+    """Extract workspace identity metadata from ``parameter.yml`` header comments.
+
+    ``fabric-cicd`` rejects unknown top-level YAML keys, so bootstrap records
+    the target workspace name, workspace id and generation timestamp as leading
+    YAML comments that ``yaml.safe_load`` ignores.
+
+    Args:
+        text: Full ``parameter.yml`` content.
+
+    Returns:
+        Mapping of recognized metadata keys to their trimmed values.
+    """
+    metadata: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped: str = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        match: re.Match[str] | None = PARAMETER_METADATA_PATTERN.match(stripped)
+        if match:
+            metadata[match.group("key")] = match.group("value")
+    return metadata
+
+
+def validate_parameter_workspace(
+    path: Path,
+    workspace_name: str,
+    live_workspace_id: str | None = None,
+) -> None:
+    """Validate the target workspace recorded in a generated ``parameter.yml``.
+
+    Args:
+        path: Generated ``parameter.yml`` path.
+        workspace_name: Workspace display name targeted by the deploy.
+        live_workspace_id: Live workspace id resolved from Fabric, when checked.
+
+    Raises:
+        SystemExit: If the file cannot be read, lacks workspace metadata, or
+            records a workspace name/id that differs from the target.
+    """
+    try:
+        text: str = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"cannot read {path}: {exc}") from exc
+    metadata: dict[str, str] = parameter_metadata(text)
+    recorded_name: str = metadata.get("workspace_name", "")
+    recorded_id: str = metadata.get("workspace_id", "")
+    if not recorded_name or not recorded_id:
+        raise SystemExit(
+            f"{path} has no workspace metadata (`workspace_name`/`workspace_id`); "
+            "rerun scripts/bootstrap.py to regenerate it"
+        )
+    if recorded_name != workspace_name:
+        raise SystemExit(
+            f"{path} was generated for workspace {recorded_name!r}, not {workspace_name!r}; "
+            "rerun scripts/bootstrap.py to regenerate it"
+        )
+    if live_workspace_id is not None and recorded_id != live_workspace_id:
+        raise SystemExit(
+            f"{path} was generated for workspace id {recorded_id!r}, but "
+            f"{workspace_name!r} resolves to live id {live_workspace_id!r}; "
+            "rerun scripts/bootstrap.py to regenerate it"
+        )
+
+
 def validate_parameter_file(path: Path, environment: str) -> None:
     """Validate that every ``parameter.yml`` rule defines the environment key.
 
@@ -329,8 +405,9 @@ def workspace_options(
 
     Raises:
         SystemExit: If the workspace name is missing, the profile root or
-            parameter file is absent, or the environment key is not defined on
-            every parameter rule.
+            parameter file is absent, the recorded workspace metadata is missing
+            or stale, or the environment key is not defined on every parameter
+            rule.
     """
     root: Path = FABRIC_DIR if fabric_dir is None else fabric_dir
     workspace_name: str = str(config.get("workspace", "")).strip()
@@ -341,6 +418,7 @@ def workspace_options(
     parameter_path: Path = root / "parameter.yml"
     if not parameter_path.is_file():
         raise SystemExit(f"missing {parameter_path}; run scripts/bootstrap.py first")
+    validate_parameter_workspace(parameter_path, workspace_name)
     validate_parameter_file(parameter_path, environment)
     return {
         "workspace_name": workspace_name,
@@ -428,6 +506,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Built {wheel.name} and staged it in {len(staged)} Environment item(s).")
     credential: DefaultAzureCredential = DefaultAzureCredential()
     workspace: FabricWorkspace = FabricWorkspace(token_credential=credential, **options)
+    validate_parameter_workspace(
+        fabric_dir / "parameter.yml",
+        str(options["workspace_name"]),
+        live_workspace_id=str(workspace.workspace_id),
+    )
     print(
         f"Publishing {options['item_type_in_scope']} to "
         f"{options['workspace_name']} ({options['environment']})..."
