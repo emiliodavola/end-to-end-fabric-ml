@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -434,3 +437,931 @@ def test_replay_notebook_exposes_the_requeue_parameter() -> None:
         replay_end="2026-08-01T0600",
     )
     assert config.requeue_quarantined is False
+
+
+class _ColumnEquals:
+    """Equality predicate for the fake Spark ``where`` filter."""
+
+    def __init__(self, name: str, expected: Any) -> None:
+        """Store the column name and expected value.
+
+        Args:
+            name: Column name.
+            expected: Expected value.
+        """
+        self.name: str = name
+        self.expected: Any = expected
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        """Return whether a row matches the equality predicate.
+
+        Args:
+            row: Candidate row mapping.
+
+        Returns:
+            ``True`` when the column equals the expected value.
+        """
+        return bool(row.get(self.name) == self.expected)
+
+
+class _FakeLiteral:
+    """Literal value wrapper for the fake Spark functions."""
+
+    def __init__(self, value: Any) -> None:
+        """Store the literal value.
+
+        Args:
+            value: Literal value.
+        """
+        self.value: Any = value
+
+
+class _FakeColumn:
+    """Column handle supporting the equality comparisons used by ledger reads."""
+
+    def __init__(self, name: str) -> None:
+        """Store the column name.
+
+        Args:
+            name: Column name.
+        """
+        self.name: str = name
+
+    def __eq__(self, other: object) -> Any:
+        """Compare the column to a value or literal.
+
+        Args:
+            other: Expected value or ``_FakeLiteral``.
+
+        Returns:
+            The equality predicate.
+        """
+        value: Any = other.value if isinstance(other, _FakeLiteral) else other
+        return _ColumnEquals(self.name, value)
+
+
+def _fake_col(name: str) -> _FakeColumn:
+    """Return a fake Spark column handle.
+
+    Args:
+        name: Column name.
+
+    Returns:
+        The column handle.
+    """
+    return _FakeColumn(name)
+
+
+def _fake_lit(value: Any) -> _FakeLiteral:
+    """Return a fake Spark literal.
+
+    Args:
+        value: Literal value.
+
+    Returns:
+        The literal wrapper.
+    """
+    return _FakeLiteral(value)
+
+
+class _ReadFrame:
+    """Filterable frame double for reading a fake table."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        """Store a copy of the rows.
+
+        Args:
+            rows: Rows to serve.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+
+    def where(self, predicate: _ColumnEquals) -> _ReadFrame:
+        """Filter rows by a predicate.
+
+        Args:
+            predicate: Column equality predicate.
+
+        Returns:
+            A frame with matching rows.
+        """
+        return _ReadFrame([row for row in self._rows if predicate.matches(row)])
+
+    def collect(self) -> list[dict[str, Any]]:
+        """Return the frame rows.
+
+        Returns:
+            The stored row mappings.
+        """
+        return self._rows
+
+
+class _BackendState:
+    """Shared in-memory tables for concurrent fake Spark sessions."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        """Store copies of the shared tables.
+
+        Args:
+            tables: Table rows keyed by table name.
+        """
+        self.tables: dict[str, list[dict[str, Any]]] = {
+            name: [dict(row) for row in rows] for name, rows in tables.items()
+        }
+
+
+class _PayloadWriter:
+    """Delta writer double for payload frames."""
+
+    def __init__(self, rows: list[dict[str, Any]], state: _BackendState) -> None:
+        """Store the rows and shared backend state.
+
+        Args:
+            rows: Rows to write.
+            state: Shared fake table state.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self._state: _BackendState = state
+
+    def format(self, format_name: str) -> _PayloadWriter:
+        """Accept the output format.
+
+        Args:
+            format_name: Format name.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def saveAsTable(self, table: str) -> None:
+        """Persist the payload rows into shared table state.
+
+        Args:
+            table: Target table name.
+        """
+        self._state.tables.setdefault(table, []).extend(dict(row) for row in self._rows)
+
+
+class _PayloadFrame:
+    """Frame double for rows staged by ``createDataFrame``."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        state: _BackendState,
+        views: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Store staged rows, shared state and the temp-view registry.
+
+        Args:
+            rows: Staged row payloads.
+            state: Shared fake table state.
+            views: Temp-view registry.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self._state: _BackendState = state
+        self._views: dict[str, list[dict[str, Any]]] = views
+
+    def createOrReplaceTempView(self, view: str) -> None:
+        """Register the staged rows as a temporary view.
+
+        Args:
+            view: View name.
+        """
+        self._views[view] = [dict(row) for row in self._rows]
+
+    @property
+    def write(self) -> _PayloadWriter:
+        """Return a writer bound to the staged rows.
+
+        Returns:
+            The payload writer.
+        """
+        return _PayloadWriter(self._rows, self._state)
+
+
+class _MemorySpark:
+    """Fake Spark session over shared ledger and silver tables."""
+
+    def __init__(self, state: _BackendState) -> None:
+        """Bind the session to shared state.
+
+        Args:
+            state: Shared table state.
+        """
+        self.state: _BackendState = state
+        self.views: dict[str, list[dict[str, Any]]] = {}
+        self.statements: list[str] = []
+        self.after_delete: Callable[[], None] | None = None
+        self.catalog: Any = SimpleNamespace(tableExists=self._table_exists)
+        self.read: Any = SimpleNamespace(table=self._read_table)
+
+    def _table_exists(self, name: str) -> bool:
+        """Return whether a fake table exists.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            ``True`` when the table is in shared state.
+        """
+        return name in self.state.tables
+
+    def _read_table(self, name: str) -> _ReadFrame:
+        """Read rows from a fake table.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            The table frame.
+        """
+        return _ReadFrame(self.state.tables.get(name, []))
+
+    def createDataFrame(
+        self,
+        data: list[dict[str, Any]],
+        schema: Any = None,
+    ) -> _PayloadFrame:
+        """Create a staged payload frame.
+
+        Args:
+            data: Row payloads.
+            schema: Ignored schema.
+
+        Returns:
+            The staged frame.
+        """
+        return _PayloadFrame(data, self.state, self.views)
+
+    def sql(self, statement: str) -> None:
+        """Execute the fake ledger MERGE or silver DELETE statements.
+
+        Args:
+            statement: Spark SQL text emitted by the replay module.
+
+        Raises:
+            AssertionError: If the statement shape is unexpected.
+        """
+        self.statements.append(statement)
+        if statement.startswith("DELETE FROM "):
+            self._apply_delete(statement)
+            return
+        if statement.startswith("MERGE INTO "):
+            self._apply_merge(statement)
+            return
+        raise AssertionError(f"unexpected SQL: {statement}")
+
+    def _claim_allowed(
+        self,
+        target: dict[str, Any],
+        source: dict[str, Any],
+        lease_minutes: int,
+    ) -> bool:
+        """Return whether the claim MERGE guard allows replacing the target row.
+
+        Args:
+            target: Persisted row.
+            source: Claim row.
+            lease_minutes: Lease lifetime from the SQL statement.
+
+        Returns:
+            ``True`` when the target is claimable.
+        """
+        if str(target.get("status")) == "done":
+            return False
+        if str(target.get("status")) != "running":
+            return True
+        target_started: Any = target.get("started_at")
+        if target_started is None:
+            return True
+        source_started: Any = source.get("started_at")
+        if source_started is None:
+            return False
+        assert isinstance(target_started, datetime)
+        assert isinstance(source_started, datetime)
+        return shared_replay.as_utc(target_started) < shared_replay.as_utc(
+            source_started
+        ) - timedelta(minutes=lease_minutes)
+
+    def _apply_merge(self, statement: str) -> None:
+        """Apply a fake ledger MERGE statement to shared state.
+
+        Args:
+            statement: SQL text.
+
+        Raises:
+            AssertionError: If the statement is not a ledger MERGE shape.
+        """
+        match: re.Match[str] | None = re.match(
+            r"MERGE INTO (\S+) AS target USING (\S+) AS source ", statement
+        )
+        if match is None:
+            raise AssertionError(f"unexpected MERGE: {statement}")
+        table_name: str = match.group(1)
+        view: str = match.group(2)
+        sources: list[dict[str, Any]] = [dict(row) for row in self.views[view]]
+        table: list[dict[str, Any]] = self.state.tables.setdefault(table_name, [])
+        is_claim: bool = "target.status <> 'done'" in statement
+        is_renew: bool = "target.status = 'running'" in statement
+        is_requeue: bool = "target.status = 'quarantined'" in statement
+        is_write: bool = "target.run_id = source.run_id" in statement
+        if not (is_claim or is_renew or is_requeue or is_write):
+            raise AssertionError(f"unexpected MERGE guard: {statement}")
+        lease_match: re.Match[str] | None = re.search(r"INTERVAL (\d+) MINUTES", statement)
+        lease_minutes: int = int(lease_match.group(1)) if lease_match else 0
+        for source in sources:
+            target: dict[str, Any] | None = next(
+                (
+                    row
+                    for row in table
+                    if row.get("slice_id") == source.get("slice_id")
+                    and row.get("service") == source.get("service")
+                ),
+                None,
+            )
+            if is_claim:
+                if target is None:
+                    table.append(dict(source))
+                elif self._claim_allowed(target, source, lease_minutes):
+                    target.clear()
+                    target.update(source)
+            elif is_renew:
+                if (
+                    target is not None
+                    and str(target.get("status")) == "running"
+                    and str(target.get("run_id")) == str(source.get("run_id"))
+                ):
+                    target.clear()
+                    target.update(source)
+            elif is_requeue:
+                if target is not None and str(target.get("status")) == "quarantined":
+                    target.clear()
+                    target.update(source)
+            elif target is None:
+                table.append(dict(source))
+            elif str(target.get("run_id")) == str(source.get("run_id")):
+                target.clear()
+                target.update(source)
+
+    def _apply_delete(self, statement: str) -> None:
+        """Apply the silver slice DELETE to shared state.
+
+        Args:
+            statement: SQL text.
+
+        Raises:
+            AssertionError: If the statement is not the silver delete shape.
+        """
+        match: re.Match[str] | None = re.match(
+            r"DELETE FROM (\S+) WHERE service = '([^']+)' "
+            r"AND year_month IN \(([^)]*)\) "
+            r"AND pickup_ts >= TIMESTAMP '([^']+)' "
+            r"AND pickup_ts < TIMESTAMP '([^']+)'$",
+            statement,
+        )
+        if match is None:
+            raise AssertionError(f"unexpected DELETE: {statement}")
+        table_name: str = match.group(1)
+        service: str = match.group(2)
+        months: set[str] = set(re.findall(r"'([^']+)'", match.group(3)))
+        start: datetime = datetime.fromisoformat(match.group(4))
+        end: datetime = datetime.fromisoformat(match.group(5))
+        table: list[dict[str, Any]] = self.state.tables.get(table_name, [])
+        self.state.tables[table_name] = [
+            row
+            for row in table
+            if not (
+                row.get("service") == service
+                and row.get("year_month") in months
+                and isinstance(row.get("pickup_ts"), datetime)
+                and start <= row["pickup_ts"] < end
+            )
+        ]
+        if self.after_delete is not None:
+            self.after_delete()
+
+
+class _CanonicalDistinct:
+    """Distinct year-month result for the fake canonical frame."""
+
+    def __init__(self, values: list[str]) -> None:
+        """Store the distinct values.
+
+        Args:
+            values: Distinct year_month values.
+        """
+        self._values: list[str] = values
+
+    def collect(self) -> list[dict[str, str]]:
+        """Return the distinct values as row mappings.
+
+        Returns:
+            One mapping per distinct year_month.
+        """
+        return [{"year_month": value} for value in self._values]
+
+
+class _CanonicalSelection:
+    """Selected column result for the fake canonical frame."""
+
+    def __init__(self, values: list[str]) -> None:
+        """Store the selected values.
+
+        Args:
+            values: Column values.
+        """
+        self._values: list[str] = values
+
+    def distinct(self) -> _CanonicalDistinct:
+        """Return the distinct selected values.
+
+        Returns:
+            The distinct result.
+        """
+        return _CanonicalDistinct(sorted(set(self._values)))
+
+
+class _CanonicalWriter:
+    """Delta writer double for the fake canonical frame."""
+
+    def __init__(self, rows: list[dict[str, Any]], state: _BackendState) -> None:
+        """Store rows and the shared table state.
+
+        Args:
+            rows: Canonical rows to write.
+            state: Shared fake table state.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self._state: _BackendState = state
+
+    def mode(self, write_mode: str) -> _CanonicalWriter:
+        """Accept the write mode.
+
+        Args:
+            write_mode: Write mode name.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def partitionBy(self, *columns: str) -> _CanonicalWriter:
+        """Accept the partition columns.
+
+        Args:
+            *columns: Partition column names.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def format(self, format_name: str) -> _CanonicalWriter:
+        """Accept the output format.
+
+        Args:
+            format_name: Format name.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def saveAsTable(self, table: str) -> None:
+        """Append the canonical rows into shared table state.
+
+        Args:
+            table: Target table name.
+        """
+        self._state.tables.setdefault(table, []).extend(dict(row) for row in self._rows)
+
+
+class _CanonicalFrame:
+    """Fake canonical frame supporting ``write_silver`` operations."""
+
+    def __init__(self, rows: list[dict[str, Any]], state: _BackendState) -> None:
+        """Store canonical rows and shared state.
+
+        Args:
+            rows: Canonical row mappings.
+            state: Shared fake table state.
+        """
+        self.rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self.state: _BackendState = state
+
+    def coalesce(self, partitions: int) -> _CanonicalFrame:
+        """Return the frame unchanged.
+
+        Args:
+            partitions: Requested partition count.
+
+        Returns:
+            This frame.
+        """
+        return self
+
+    def count(self) -> int:
+        """Return the canonical row count.
+
+        Returns:
+            The number of rows.
+        """
+        return len(self.rows)
+
+    def select(self, column: str) -> _CanonicalSelection:
+        """Select one column from the frame.
+
+        Args:
+            column: Column name.
+
+        Returns:
+            The selected column result.
+        """
+        return _CanonicalSelection([str(row[column]) for row in self.rows])
+
+    @property
+    def write(self) -> _CanonicalWriter:
+        """Return a writer bound to the canonical rows.
+
+        Returns:
+            The canonical writer.
+        """
+        return _CanonicalWriter(self.rows, self.state)
+
+
+class _FakeDateTime:
+    """Controllable replacement for the replay module's ``datetime`` symbol."""
+
+    current: datetime = datetime(2026, 8, 1, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:
+        """Return the configured current time in the requested timezone.
+
+        Args:
+            tz: Optional target timezone.
+
+        Returns:
+            The configured instant, converted when ``tz`` is given.
+        """
+        return cls.current if tz is None else cls.current.astimezone(tz)
+
+
+def _install_fake_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a minimal fake ``pyspark.sql.functions`` module.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _fake_col
+    functions_module.lit = _fake_lit
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _single_slot_ledger(service: str = "yellow") -> Any:
+    """Build the pending ledger row of a one-slot plan.
+
+    Args:
+        service: Channel name.
+
+    Returns:
+        The pending ledger row.
+    """
+    plan: Any = shared_replay.ReplayPlan(
+        replay_start=slot_to_aware("2026-08-01T0000"),
+        replay_end=slot_to_aware("2026-08-01T0000"),
+        services=(service,),
+    )
+    return shared_replay.initial_ledger(plan)[0]
+
+
+def test_claim_and_renew_keep_exclusive_ownership_until_lease_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live lease blocks a second claim; expiry reclaims and guards renewal.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_pyspark(monkeypatch)
+    pending: Any = _single_slot_ledger()
+    ledger_table: str = "gold_replay_ledger"
+    start: datetime = shared_replay.as_utc(pending.slice_id)
+    state: _BackendState = _BackendState({ledger_table: [shared_replay.ledger_payload(pending)]})
+    spark_a: _MemorySpark = _MemorySpark(state)
+    spark_b: _MemorySpark = _MemorySpark(state)
+    monkeypatch.setattr(shared_month, "ledger_schema", lambda: None)
+    candidate_a: Any = shared_replay.mark_running(pending, run_id="run-a", now=start)
+    assert (
+        shared_month.claim_ledger(spark_a, candidate_a, ledger_table=ledger_table, lease_minutes=15)
+        is True
+    )
+    assert state.tables[ledger_table][0]["run_id"] == "run-a"
+    live_b: Any = shared_replay.mark_running(
+        pending, run_id="run-b", now=start + timedelta(minutes=10)
+    )
+    assert (
+        shared_month.claim_ledger(spark_b, live_b, ledger_table=ledger_table, lease_minutes=15)
+        is False
+    )
+    assert state.tables[ledger_table][0]["run_id"] == "run-a"
+    renewed: Any = shared_replay.renew_lease(
+        candidate_a, run_id="run-a", now=start + timedelta(minutes=5)
+    )
+    assert shared_month.renew_ledger(spark_a, renewed, ledger_table=ledger_table) is True
+    assert state.tables[ledger_table][0]["started_at"] == start + timedelta(minutes=5)
+    foreign: Any = shared_replay.mark_running(
+        pending, run_id="run-b", now=start + timedelta(minutes=6)
+    )
+    assert shared_month.renew_ledger(spark_b, foreign, ledger_table=ledger_table) is False
+    assert state.tables[ledger_table][0]["run_id"] == "run-a"
+    expired_b: Any = shared_replay.mark_running(
+        pending, run_id="run-b", now=start + timedelta(minutes=21)
+    )
+    assert (
+        shared_month.claim_ledger(spark_b, expired_b, ledger_table=ledger_table, lease_minutes=15)
+        is True
+    )
+    assert state.tables[ledger_table][0]["run_id"] == "run-b"
+    assert shared_month.ledger_renew_sql("tbl", "view") == (
+        "MERGE INTO tbl AS target USING view AS source "
+        "ON target.slice_id = source.slice_id "
+        "AND target.service = source.service "
+        "WHEN MATCHED AND target.status = 'running' "
+        "AND target.run_id = source.run_id "
+        "THEN UPDATE SET *"
+    )
+
+
+def test_active_slice_renews_its_lease_while_processing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long slice renews its lease at each stage so a peer cannot reclaim it.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_pyspark(monkeypatch)
+    pending: Any = _single_slot_ledger()
+    ledger_table: str = "gold_replay_ledger"
+    start: datetime = shared_replay.as_utc(pending.slice_id)
+    state: _BackendState = _BackendState({ledger_table: [shared_replay.ledger_payload(pending)]})
+    spark_a: _MemorySpark = _MemorySpark(state)
+    spark_b: _MemorySpark = _MemorySpark(state)
+    monkeypatch.setattr(shared_month, "ledger_schema", lambda: None)
+    _FakeDateTime.current = start + timedelta(minutes=10)
+    monkeypatch.setattr(shared_month, "datetime", _FakeDateTime)
+    candidate_a: Any = shared_replay.mark_running(pending, run_id="run-a", now=start)
+    assert (
+        shared_month.claim_ledger(spark_a, candidate_a, ledger_table=ledger_table, lease_minutes=15)
+        is True
+    )
+    events: list[str] = []
+
+    def fake_write_silver(
+        spark: Any,
+        service: str,
+        label: str,
+        frame: Any,
+        *,
+        silver_table: str,
+        slice_minutes: int = 15,
+        assert_owned: Callable[[], None] | None = None,
+    ) -> int:
+        """Exercise the ownership callback and attempt a concurrent claim.
+
+        Args:
+            spark: Active fake Spark session.
+            service: Channel name.
+            label: Slot label.
+            frame: Fake slice frame.
+            silver_table: Target silver table name.
+            slice_minutes: Slot width in minutes.
+            assert_owned: Ownership callback passed by the runner.
+
+        Returns:
+            A fixed silver row count.
+        """
+        assert assert_owned is not None
+        _FakeDateTime.current = start + timedelta(minutes=16)
+        assert_owned()
+        competitor: Any = shared_replay.mark_running(
+            pending, run_id="run-b", now=start + timedelta(minutes=17)
+        )
+        reclaimed: bool = shared_month.claim_ledger(
+            spark_b,
+            competitor,
+            ledger_table=ledger_table,
+            lease_minutes=15,
+        )
+        events.append("reclaimed" if reclaimed else "blocked")
+        return 3
+
+    config: Any = shared_month.ReplayConfig(
+        replay_start="2026-08-01T0000",
+        replay_end="2026-08-01T0000",
+        services="yellow",
+        silver_table="silver_trips",
+        ledger_table=ledger_table,
+    )
+    monkeypatch.setattr(shared_month, "read_slice", lambda *args, **kwargs: object())
+    monkeypatch.setattr(shared_month, "write_silver", fake_write_silver)
+    monkeypatch.setattr(shared_month, "read_watermark", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "unfinished_horizon", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "hours_from_watermark", lambda *args, **kwargs: [])
+    result: Any = shared_month.process_row(spark_a, candidate_a, "run-a", config=config)
+    assert events == ["blocked"]
+    assert result["silver_rows"] == 3
+    assert result["slice_id"] == shared_replay.as_utc(pending.slice_id).isoformat()
+    persisted: dict[str, Any] = state.tables[ledger_table][0]
+    assert persisted["run_id"] == "run-a"
+    assert persisted["status"] == "running"
+    assert persisted["started_at"] == start + timedelta(minutes=16)
+    renewals: int = sum(
+        1 for statement in spark_a.statements if "target.status = 'running'" in statement
+    )
+    assert renewals >= 2
+
+
+def test_concurrent_claim_and_stale_writer_cannot_duplicate_silver_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reclaimed owner cannot append after the new owner writes the same slice.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_pyspark(monkeypatch)
+    pending: Any = _single_slot_ledger()
+    ledger_table: str = "gold_replay_ledger"
+    silver_table: str = "silver_trips"
+    label: str = "2026-08-01T0000"
+    start: datetime = shared_replay.as_utc(pending.slice_id)
+    stale_rows: list[dict[str, Any]] = [
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 1),
+        },
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 7),
+        },
+    ]
+    canonical_rows: list[dict[str, Any]] = [
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 2),
+        },
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 5),
+        },
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 9),
+        },
+    ]
+    state: _BackendState = _BackendState(
+        {
+            ledger_table: [shared_replay.ledger_payload(pending)],
+            silver_table: stale_rows,
+        }
+    )
+    spark_a: _MemorySpark = _MemorySpark(state)
+    spark_b: _MemorySpark = _MemorySpark(state)
+    monkeypatch.setattr(shared_month, "ledger_schema", lambda: None)
+    monkeypatch.setattr(
+        shared_month,
+        "canonical_frame",
+        lambda frame, service: _CanonicalFrame(canonical_rows, state),
+    )
+    candidate_a: Any = shared_replay.mark_running(pending, run_id="run-a", now=start)
+    assert (
+        shared_month.claim_ledger(spark_a, candidate_a, ledger_table=ledger_table, lease_minutes=15)
+        is True
+    )
+    reclaim_time: datetime = start + timedelta(minutes=32)
+    candidate_b: Any = shared_replay.mark_running(pending, run_id="run-b", now=reclaim_time)
+    a_calls: list[int] = [0]
+
+    def guard_a() -> None:
+        """Renew run-a's lease or fail after run-b reclaims the row."""
+        offset: int = 10 if a_calls[0] == 0 else 16
+        a_calls[0] += 1
+        renewed: Any = shared_replay.renew_lease(
+            candidate_a, run_id="run-a", now=start + timedelta(minutes=offset)
+        )
+        if not shared_month.renew_ledger(spark_a, renewed, ledger_table=ledger_table):
+            raise RuntimeError("lease ownership lost for run-a")
+
+    def guard_b() -> None:
+        """Renew run-b's lease and require ownership."""
+        renewed: Any = shared_replay.renew_lease(candidate_b, run_id="run-b", now=reclaim_time)
+        if not shared_month.renew_ledger(spark_b, renewed, ledger_table=ledger_table):
+            raise RuntimeError("lease ownership lost for run-b")
+
+    def reclaim_and_write() -> None:
+        """Reclaim the expired lease and write the slice as the new owner."""
+        assert (
+            shared_month.claim_ledger(
+                spark_b,
+                candidate_b,
+                ledger_table=ledger_table,
+                lease_minutes=15,
+            )
+            is True
+        )
+        shared_month.write_silver(
+            spark_b,
+            "yellow",
+            label,
+            frame=object(),
+            silver_table=silver_table,
+            assert_owned=guard_b,
+        )
+
+    spark_a.after_delete = reclaim_and_write
+    with pytest.raises(RuntimeError, match="lease ownership lost"):
+        shared_month.write_silver(
+            spark_a,
+            "yellow",
+            label,
+            frame=object(),
+            silver_table=silver_table,
+            assert_owned=guard_a,
+        )
+    assert state.tables[silver_table] == canonical_rows
+    assert state.tables[ledger_table][0]["run_id"] == "run-b"
+    assert state.tables[ledger_table][0]["started_at"] == reclaim_time
+    shared_month.write_silver(
+        spark_b,
+        "yellow",
+        label,
+        frame=object(),
+        silver_table=silver_table,
+        assert_owned=guard_b,
+    )
+    assert state.tables[silver_table] == canonical_rows
+
+
+def test_write_silver_without_guard_replaces_the_slice_idempotently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual slice writes keep delete-then-append without duplicating rows.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    silver_table: str = "silver_trips"
+    stale_rows: list[dict[str, Any]] = [
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 7),
+        }
+    ]
+    canonical_rows: list[dict[str, Any]] = [
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "pickup_ts": datetime(2026, 8, 1, 0, 5),
+        }
+    ]
+    state: _BackendState = _BackendState({silver_table: stale_rows})
+    spark: _MemorySpark = _MemorySpark(state)
+    monkeypatch.setattr(
+        shared_month,
+        "canonical_frame",
+        lambda frame, service: _CanonicalFrame(canonical_rows, state),
+    )
+    first: int = shared_month.write_silver(
+        spark,
+        "yellow",
+        "2026-08-01T0000",
+        frame=object(),
+        silver_table=silver_table,
+    )
+    assert first == 1
+    assert state.tables[silver_table] == canonical_rows
+    second: int = shared_month.write_silver(
+        spark,
+        "yellow",
+        "2026-08-01T0000",
+        frame=object(),
+        silver_table=silver_table,
+    )
+    assert second == 1
+    assert state.tables[silver_table] == canonical_rows

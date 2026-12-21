@@ -46,6 +46,7 @@ __all__: list[str] = [
     "next_actionable",
     "quarantine",
     "quarantined_keys",
+    "renew_lease",
     "requeue",
     "service_list",
     "stuck_window",
@@ -459,6 +460,35 @@ def quarantine(row: LedgerRow) -> LedgerRow:
         The updated row.
     """
     return replace(row, status=ReplayStatus.QUARANTINED)
+
+
+def renew_lease(row: LedgerRow, *, run_id: str, now: datetime) -> LedgerRow:
+    """Return a running row with its lease timestamp extended by its owner.
+
+    Renewal refreshes ``started_at`` so ``next_actionable`` and the ledger claim
+    guard treat the lease as live for another lease window. Only the run that
+    owns a running row can renew it, so a reclaimed row is never extended by its
+    previous owner.
+
+    Args:
+        row: Current ledger row.
+        run_id: Run that must own the row.
+        now: Renewal timestamp.
+
+    Returns:
+        The row with ``started_at`` set to ``now``.
+
+    Raises:
+        ValueError: If ``now`` is naive, the row is not running, or another run
+            owns it.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    if row.status is not ReplayStatus.RUNNING:
+        raise ValueError(f"only running rows can renew a lease; got {row.status.value}")
+    if row.run_id != run_id:
+        raise ValueError(f"row is owned by {row.run_id!r}, not {run_id!r}")
+    return replace(row, started_at=now)
 
 
 def requeue(row: LedgerRow) -> LedgerRow:

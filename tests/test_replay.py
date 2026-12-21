@@ -83,6 +83,40 @@ def test_keys_are_slot_major() -> None:
     ]
 
 
+def test_renew_lease_keeps_an_active_slice_from_being_reclaimed() -> None:
+    """A renewed lease stays live after the original claim window expires."""
+    rows: Any = replay.initial_ledger(_plan())
+    running: Any = replay.mark_running(rows[0], run_id="run-1", now=START)
+    rows = replay.apply_row(rows, running)
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=16)) == running
+    renewed: Any = shared_replay.renew_lease(
+        running, run_id="run-1", now=START + timedelta(minutes=10)
+    )
+    assert renewed.started_at == START + timedelta(minutes=10)
+    assert renewed.status is replay.ReplayStatus.RUNNING
+    assert renewed.attempts == 1
+    assert renewed.ended_at is None
+    assert renewed.run_id == "run-1"
+    assert renewed.key == running.key
+    rows = replay.apply_row(rows, renewed)
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=16)) is None
+    assert replay.next_actionable(rows, now=START + timedelta(minutes=26)) == renewed
+
+
+def test_renew_lease_rejects_other_owners_non_running_rows_and_naive_clock() -> None:
+    """Only the run owning a running row can renew its lease with an aware clock."""
+    rows: Any = replay.initial_ledger(_plan())
+    running: Any = replay.mark_running(rows[0], run_id="run-1", now=START)
+    renewed_at: Any = START + timedelta(minutes=5)
+    with pytest.raises(ValueError):
+        shared_replay.renew_lease(running, run_id="run-2", now=renewed_at)
+    done: Any = replay.mark_done(running, now=renewed_at)
+    with pytest.raises(ValueError):
+        shared_replay.renew_lease(done, run_id="run-1", now=renewed_at)
+    with pytest.raises(ValueError):
+        shared_replay.renew_lease(running, run_id="run-1", now=renewed_at.replace(tzinfo=None))
+
+
 def test_initial_ledger_is_pending_and_ordered() -> None:
     """Fresh rows are pending, keep the plan order and have zero attempts."""
     plan: replay.ReplayPlan = _plan()

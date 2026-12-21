@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -38,6 +38,7 @@ from fabric_forecast.replay import (
     next_actionable,
     quarantine,
     quarantined_keys,
+    renew_lease,
     requeue,
     service_list,
     stuck_window,
@@ -128,6 +129,7 @@ __all__: list[str] = [
     "daily_merge_sql",
     "incomplete_hours",
     "ledger_claim_sql",
+    "ledger_renew_sql",
     "ledger_requeue_sql",
     "ledger_row_from_record",
     "ledger_schema",
@@ -137,6 +139,7 @@ __all__: list[str] = [
     "process_row",
     "read_slice",
     "read_watermark",
+    "renew_ledger",
     "requeue_quarantined",
     "run_ledger",
     "run_slice",
@@ -299,6 +302,29 @@ def ledger_write_sql(table: str, view: str) -> str:
         "AND target.service = source.service "
         "WHEN MATCHED AND target.run_id = source.run_id THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def ledger_renew_sql(table: str, view: str) -> str:
+    """Return the ownership-guarded lease renewal MERGE.
+
+    The renewal only refreshes a row that is still ``running`` and owned by the
+    renewing run, so a reclaimed row is never extended by its previous owner.
+
+    Args:
+        table: Target ledger Delta table.
+        view: Temporary view holding the renewed row.
+
+    Returns:
+        The SQL text.
+    """
+    return (
+        f"MERGE INTO {table} AS target USING {view} AS source "
+        "ON target.slice_id = source.slice_id "
+        "AND target.service = source.service "
+        "WHEN MATCHED AND target.status = 'running' "
+        "AND target.run_id = source.run_id "
+        "THEN UPDATE SET *"
     )
 
 
@@ -717,8 +743,14 @@ def write_silver(
     *,
     silver_table: str,
     slice_minutes: int = DEFAULT_SLICE_MINUTES,
+    assert_owned: Callable[[], None] | None = None,
 ) -> int:
     """Delete and reinsert one slot's canonical silver rows.
+
+    When ``assert_owned`` is provided it runs immediately before each mutation
+    (the first write, the delete and the append). The replay ledger passes a
+    lease heartbeat there, so a slice reclaimed by another run aborts its stale
+    writer before appending duplicate rows.
 
     Args:
         spark: Active Spark session.
@@ -727,6 +759,7 @@ def write_silver(
         frame: Raw chunk rows.
         silver_table: Target silver table name.
         slice_minutes: Slot width in minutes.
+        assert_owned: Optional ownership guard executed before mutations.
 
     Returns:
         The number of canonical rows written.
@@ -735,6 +768,8 @@ def write_silver(
     label_text: str = validate_slice_label(label)
     canonical: DataFrame = canonical_frame(frame, service_name).coalesce(1)
     count: int = canonical.count()
+    if assert_owned is not None:
+        assert_owned()
     if not spark.catalog.tableExists(silver_table):
         canonical.write.partitionBy("service", "year_month").format("delta").saveAsTable(
             silver_table
@@ -743,6 +778,8 @@ def write_silver(
     year_months: list[str] = sorted(
         str(row["year_month"]) for row in canonical.select("year_month").distinct().collect()
     )
+    if assert_owned is not None:
+        assert_owned()
     if year_months:
         spark.sql(
             silver_delete_sql(
@@ -753,6 +790,8 @@ def write_silver(
                 slice_minutes=slice_minutes,
             )
         )
+    if assert_owned is not None:
+        assert_owned()
     canonical.write.mode("append").format("delta").saveAsTable(silver_table)
     return count
 
@@ -941,6 +980,33 @@ def write_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> None:
     spark.sql(ledger_write_sql(ledger_table, view))
 
 
+def _ledger_owned_by(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
+    """Return whether the persisted row is running and owned by this run.
+
+    Args:
+        spark: Active Spark session.
+        row: Running ledger row carrying the candidate ``run_id``.
+        ledger_table: Replay ledger table name.
+
+    Returns:
+        ``True`` only when the stored row is ``running`` for ``row.run_id``.
+    """
+    from pyspark.sql import functions as F
+
+    records: list[Any] = (
+        spark.read.table(ledger_table)
+        .where(F.col("service") == row.service)
+        .where(F.col("slice_id") == F.lit(as_utc(row.slice_id)))
+        .collect()
+    )
+    if not records:
+        return False
+    record: Any = records[0]
+    return str(record["status"]) == ReplayStatus.RUNNING.value and str(record["run_id"]) == str(
+        row.run_id
+    )
+
+
 def claim_ledger(
     spark: Any,
     row: LedgerRow,
@@ -963,8 +1029,6 @@ def claim_ledger(
     Returns:
         ``True`` when this run owns the row.
     """
-    from pyspark.sql import functions as F
-
     frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=ledger_schema())
     if not spark.catalog.tableExists(ledger_table):
         frame.write.format("delta").saveAsTable(ledger_table)
@@ -972,18 +1036,31 @@ def claim_ledger(
     view: str = f"_replay_claim_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
     spark.sql(ledger_claim_sql(ledger_table, view, lease_minutes))
-    records: list[Any] = (
-        spark.read.table(ledger_table)
-        .where(F.col("service") == row.service)
-        .where(F.col("slice_id") == F.lit(as_utc(row.slice_id)))
-        .collect()
-    )
-    if not records:
+    return _ledger_owned_by(spark, row, ledger_table=ledger_table)
+
+
+def renew_ledger(spark: Any, row: LedgerRow, *, ledger_table: str) -> bool:
+    """Renew a running row's lease atomically when this run still owns it.
+
+    The conditional MERGE refreshes ``started_at`` only for a ``running`` row
+    whose ``run_id`` matches, then the row is read back to confirm ownership. A
+    row reclaimed by another run is neither extended nor reported as owned.
+
+    Args:
+        spark: Active Spark session.
+        row: Running ledger row carrying the renewed timestamp.
+        ledger_table: Replay ledger table name.
+
+    Returns:
+        ``True`` only when this run still owns the running row.
+    """
+    if not spark.catalog.tableExists(ledger_table):
         return False
-    record: Any = records[0]
-    return str(record["status"]) == ReplayStatus.RUNNING.value and str(record["run_id"]) == str(
-        row.run_id
-    )
+    frame: DataFrame = spark.createDataFrame([ledger_payload(row)], schema=ledger_schema())
+    view: str = f"_replay_renew_{uuid.uuid4().hex}"
+    frame.createOrReplaceTempView(view)
+    spark.sql(ledger_renew_sql(ledger_table, view))
+    return _ledger_owned_by(spark, row, ledger_table=ledger_table)
 
 
 def read_watermark(spark: Any, service: str, *, watermark_table: str) -> datetime | None:
@@ -1173,6 +1250,7 @@ def run_slice(
     run_id: str,
     *,
     config: ReplayConfig,
+    heartbeat: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run the data path for one service and slot.
 
@@ -1182,6 +1260,8 @@ def run_slice(
         label: Slot label.
         run_id: Cycle run identifier.
         config: Replay configuration with table names and month bounds.
+        heartbeat: Optional lease renewal and ownership check called while the
+            slice is processed and immediately before silver and gold writes.
 
     Returns:
         The slice result.
@@ -1190,6 +1270,8 @@ def run_slice(
     label_text: str = validate_slice_label(label)
     clock_only: bool = is_clock_only(label_text, start_label=config.replay_start)
     silver_rows: int = 0
+    if heartbeat is not None:
+        heartbeat()
     if not clock_only:
         frame: DataFrame | None = read_slice(
             spark, service_name, label_text, replay_root=config.replay_root
@@ -1202,7 +1284,10 @@ def run_slice(
                 frame,
                 silver_table=config.silver_table,
                 slice_minutes=config.slice_minutes,
+                assert_owned=heartbeat,
             )
+    if heartbeat is not None:
+        heartbeat()
     finalized: datetime = finalized_local_hour(
         label_text, timezone=TIMEZONE, d_max_hours=config.d_max_hours
     )
@@ -1223,6 +1308,8 @@ def run_slice(
         if horizon is not None
         else candidate_hours
     )
+    if heartbeat is not None:
+        heartbeat()
     gold_rows: int = (
         write_gold(
             spark,
@@ -1234,6 +1321,8 @@ def run_slice(
         if hours
         else 0
     )
+    if heartbeat is not None:
+        heartbeat()
     daily_rows: int = (
         write_daily(
             spark,
@@ -1246,6 +1335,8 @@ def run_slice(
         else 0
     )
     if hours:
+        if heartbeat is not None:
+            heartbeat()
         write_watermark(
             spark,
             service_name,
@@ -1273,7 +1364,11 @@ def process_row(
     *,
     config: ReplayConfig,
 ) -> dict[str, Any]:
-    """Process one claimed ledger row.
+    """Process one claimed ledger row, renewing its lease while active.
+
+    The heartbeat refreshes ``started_at`` for this run before every mutation
+    and aborts when the ledger row is no longer owned by ``run_id``, so a
+    reclaimed slice cannot be appended by its previous owner.
 
     Args:
         spark: Active Spark session.
@@ -1283,9 +1378,32 @@ def process_row(
 
     Returns:
         The slice result with its ledger key.
+
+    Raises:
+        RuntimeError: If the lease ownership is lost during processing.
     """
+    owner: LedgerRow = row
+
+    def heartbeat() -> None:
+        """Renew this run's lease and fail if ownership was lost.
+
+        Raises:
+            RuntimeError: If the ledger row no longer belongs to this run.
+        """
+        renewed: LedgerRow = renew_lease(owner, run_id=run_id, now=datetime.now(UTC))
+        if not renew_ledger(spark, renewed, ledger_table=config.ledger_table):
+            raise RuntimeError(
+                "replay lease ownership lost for "
+                f"{owner.service} at {as_utc(owner.slice_id).isoformat()}"
+            )
+
     result: dict[str, Any] = run_slice(
-        spark, row.service, local_label(row.slice_id), run_id, config=config
+        spark,
+        row.service,
+        local_label(row.slice_id),
+        run_id,
+        config=config,
+        heartbeat=heartbeat,
     )
     result["slice_id"] = as_utc(row.slice_id).isoformat()
     return result
