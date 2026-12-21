@@ -200,6 +200,10 @@ def execute(plan: DestroyPlan, *, runner: fabric_cli.Runner | None = None) -> di
 
     Returns:
         A summary of what happened.
+
+    Raises:
+        fabric_cli.FabricError: If a Fabric CLI command fails or the generated
+            parameter file cannot be removed.
     """
     report: dict[str, Any] = {
         "workspace": plan.workspace,
@@ -213,7 +217,12 @@ def execute(plan: DestroyPlan, *, runner: fabric_cli.Runner | None = None) -> di
         report["status"] = "removed"
         report["removed"] = True
     if plan.clean_params and plan.parameter_file.exists():
-        plan.parameter_file.unlink()
+        try:
+            plan.parameter_file.unlink()
+        except OSError as exc:
+            raise fabric_cli.FabricError(
+                f"failed to remove parameter file {plan.parameter_file}: {exc}"
+            ) from exc
         report["parameter_removed"] = True
     return report
 
@@ -263,23 +272,36 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         ``0`` on success or an absent workspace, ``2`` when not confirmed,
-        and ``1`` when the CLI fails.
+        and ``1`` when configuration, OS or CLI handling fails.
     """
     args: argparse.Namespace = parse_args(argv)
-    plan: DestroyPlan = build_plan(
-        profile=str(args.profile),
-        workspace=str(args.workspace),
-        allow_unlisted=bool(args.allow_unlisted),
-        allow_production=bool(args.allow_production),
-        clean_params=bool(args.clean_params),
-    )
+    try:
+        plan: DestroyPlan = build_plan(
+            profile=str(args.profile),
+            workspace=str(args.workspace),
+            allow_unlisted=bool(args.allow_unlisted),
+            allow_production=bool(args.allow_production),
+            clean_params=bool(args.clean_params),
+        )
+    except SystemExit as exc:
+        message: str = str(exc)
+        if message:
+            sys.stderr.write(f"{message}\n")
+        return 1
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     print(f"profile: {plan.profile}")
     print(f"workspace: {plan.workspace_path}")
     for command in plan.commands():
         print(f"command: fab {' '.join(command)}")
     if plan.clean_params:
         print(f"parameter file: {plan.parameter_file} (remove)")
-    dependents: list[str] = fabric_config.dependent_profiles(plan.workspace)
+    try:
+        dependents: list[str] = fabric_config.dependent_profiles(plan.workspace)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     if dependents:
         names: str = ", ".join(dependents)
         print(f"warning: destroy the dependent consumer profile(s) first: {names} (reads lh_gold).")
@@ -288,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_PLAN
     try:
         report: dict[str, Any] = execute(plan)
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(json.dumps(report, indent=2) + "\n")

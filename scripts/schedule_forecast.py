@@ -148,6 +148,24 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
     return fabric_config.load_config(profile, CONFIG_DIR)
 
 
+def required_workspace(config: dict[str, Any]) -> str:
+    """Return the configured workspace name or raise a clear error.
+
+    Args:
+        config: Profile TOML mapping.
+
+    Returns:
+        The non-empty target workspace display name.
+
+    Raises:
+        ValueError: If the profile has no ``workspace`` key or it is blank.
+    """
+    workspace: str = str(config.get("workspace", "")).strip()
+    if not workspace:
+        raise ValueError("the profile TOML has no `workspace`")
+    return workspace
+
+
 def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> dict[str, Any]:
     """Build the ``fab job run-sch`` input payload.
 
@@ -380,17 +398,27 @@ def main(
         runner: Optional subprocess runner for tests.
 
     Returns:
-        ``0`` when the schedule command succeeds, ``1`` on validation or CLI
-        failure.
+        ``0`` when the schedule command succeeds, ``1`` on validation, config,
+        OS or CLI failure (never raises ``SystemExit`` for config errors).
     """
-    args: argparse.Namespace = parse_args(argv)
+    try:
+        args: argparse.Namespace = parse_args(argv)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"cannot load scheduling profiles: {exc}\n")
+        return 1
     profile: str = str(args.profile)
     item: str = str(args.item)
     start: str = str(args.start) if args.start else default_start()
-    interval: int = int(args.interval) if args.interval is not None else DEFAULT_INTERVALS[item]
+    if args.interval is not None:
+        interval: int = int(args.interval)
+    elif item in DEFAULT_INTERVALS:
+        interval = DEFAULT_INTERVALS[item]
+    else:
+        sys.stderr.write(f"no default --interval configured for item {item!r}\n")
+        return 1
     try:
         validate_args(profile, item, start, str(args.end), interval)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     try:
@@ -398,13 +426,17 @@ def main(
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"cannot read profile config for {profile!r}: {exc}\n")
         return 1
-    workspace: str = str(config.get("workspace", "")).strip()
-    if not workspace:
-        raise SystemExit("the profile TOML has no `workspace`")
-    payload: dict[str, Any] = schedule_payload(start, str(args.end), interval, str(args.timezone))
+    try:
+        workspace: str = required_workspace(config)
+        payload: dict[str, Any] = schedule_payload(
+            start, str(args.end), interval, str(args.timezone)
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     try:
         item_path: str = str(fabric_config.scheduling_settings(profile, CONFIG_DIR)["items"][item])
-    except ValueError as exc:
+    except (KeyError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     if args.dry_run:
@@ -417,7 +449,7 @@ def main(
         else:
             fab_args = update_command(workspace, schedule_id, payload, item_path)[1:-1]
         envelope: dict[str, Any] = fabric_cli.run_fab(fab_args, runner=runner)
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(json.dumps(envelope) + "\n")

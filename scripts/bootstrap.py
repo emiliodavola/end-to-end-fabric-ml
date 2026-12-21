@@ -546,6 +546,29 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
     return fabric_config.load_config(profile, CONFIG_DIR)
 
 
+def validate_profile_config(config: dict[str, Any]) -> str:
+    """Validate the required bootstrap profile keys before any Fabric call.
+
+    Args:
+        config: Profile TOML mapping.
+
+    Returns:
+        The target workspace display name.
+
+    Raises:
+        ValueError: If the profile has no non-empty ``workspace`` or no
+            ``[parameterization]`` table.
+    """
+    workspace: str = str(config.get("workspace", "")).strip()
+    if not workspace:
+        raise ValueError("the profile TOML has no `workspace`")
+    try:
+        parameterization_block(config)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+    return workspace
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line arguments.
 
@@ -576,6 +599,9 @@ def _bootstrap_profile(profile: str) -> int:
         ``0`` when provisioning succeeds.
     """
     config: dict[str, Any] = load_config(profile)
+    workspace_name: str = validate_profile_config(config)
+    folders: list[str] = configured_folders(config)
+    lakehouse_pairs: list[tuple[str, str]] = configured_lakehouses(config)
 
     capacities: list[dict[str, Any]] = api_values("-X", "get", "capacities")
     capacity: str = select_capacity(
@@ -585,20 +611,19 @@ def _bootstrap_profile(profile: str) -> int:
     )
     print(f"Capacity: {capacity}")
 
-    workspace_path: str = ensure_workspace(str(config["workspace"]), capacity)
+    workspace_path: str = ensure_workspace(workspace_name, capacity)
 
-    for folder in configured_folders(config):
+    for folder in folders:
         ensure_folder(workspace_path, folder)
 
     enable_schemas: bool = bool(config.get("enable_schemas", True))
     lakehouse_paths: dict[str, str] = {}
-    for name, folder in configured_lakehouses(config):
+    for name, folder in lakehouse_pairs:
         lakehouse_paths[name] = ensure_lakehouse(workspace_path, name, folder, enable_schemas)
         ensure_files_config(lakehouse_paths[name])
         if name == "lh_gold":
             ensure_files_reference(lakehouse_paths[name])
 
-    workspace_name: str = str(config["workspace"])
     workspace_id: str = workspace_id_by_name(workspace_name)
     ids: dict[str, str] = lakehouse_ids(workspace_id, list(lakehouse_paths))
     source_workspace: str | None = validate_source_workspace(config)
@@ -622,12 +647,18 @@ def main(argv: list[str] | None = None) -> int:
         argv: Argument list; defaults to ``sys.argv[1:]`` when omitted.
 
     Returns:
-        ``0`` when provisioning succeeds, ``1`` on a profile or Fabric CLI failure.
+        ``0`` when provisioning succeeds, ``1`` on a profile, configuration,
+        OS, or Fabric CLI failure.
     """
     args: argparse.Namespace = parse_args(argv)
     profile: str = str(args.profile)
     try:
         return _bootstrap_profile(profile)
+    except SystemExit as exc:
+        message: str = str(exc)
+        if message:
+            sys.stderr.write(f"{message}\n")
+        return 1
     except (fabric_cli.FabricError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1

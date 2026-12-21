@@ -168,6 +168,77 @@ def test_execute_removes_the_workspace() -> None:
     assert ["fab", "rm", "ws_dataplatform_dev.Workspace", "-f", "--json"] in seen
 
 
+def test_execute_wraps_parameter_unlink_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A parameter cleanup ``OSError`` is wrapped in ``FabricError``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    parameter: Any = tmp_path / "parameter.yml"
+    parameter.write_text("x: y\n", encoding="utf-8")
+    plan: Any = destroy.DestroyPlan(
+        profile="dataplatform",
+        workspace="ws_dataplatform_dev",
+        parameter_file=parameter,
+        clean_params=True,
+    )
+
+    def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        """Raise the simulated unlink failure.
+
+        Args:
+            self: Path being removed.
+            missing_ok: Whether a missing path is ignored.
+        """
+        raise PermissionError("parameter file is locked")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(destroy.fabric_cli.FabricError, match="parameter file is locked"):
+        destroy.execute(plan, runner=_runner([], exists_message="false"))
+
+
+def test_main_missing_profile_file_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing profile TOML returns exit code 1 with stderr output.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    monkeypatch.setattr(destroy, "CONFIG_DIR", tmp_path)
+    result: int = destroy.main(["--workspace", "ws_dataplatform_dev", "--yes"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "dataplatform.toml" in captured.err
+
+
+def test_main_missing_workspace_in_profile_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A profile without ``workspace`` returns exit code 1 instead of ``SystemExit``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "dataplatform.toml").write_text('capacity = ""\n', encoding="utf-8")
+    monkeypatch.setattr(destroy, "CONFIG_DIR", tmp_path)
+    result: int = destroy.main(["--workspace", "ws_dataplatform_dev", "--yes"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "workspace" in captured.err
+
+
 def test_clean_params_removes_the_generated_file(tmp_path: Path) -> None:
     """``--clean-params`` removes a stale generated parameter file.
 

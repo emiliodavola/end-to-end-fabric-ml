@@ -710,6 +710,131 @@ def test_load_config_and_main_reject_profile_traversal(
     assert "invalid profile" in capsys.readouterr().err
 
 
+def test_main_validates_missing_workspace_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A profile without ``workspace`` fails before any Fabric API call.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        'capacity = ""\n[parameterization]\n', encoding="utf-8"
+    )
+    calls: list[str] = []
+
+    def fake_api_values(*args: str) -> list[dict[str, object]]:
+        """Record the API call and return a deterministic capacity.
+
+        Args:
+            *args: Fabric CLI API arguments.
+
+        Returns:
+            A single capacity entry.
+        """
+        calls.append("api")
+        return [{"displayName": "Trial", "sku": "FTL64"}]
+
+    monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(bootstrap, "api_values", fake_api_values)
+    monkeypatch.setattr(bootstrap, "exists", lambda *args: pytest.fail("fabric exists called"))
+    result: int = bootstrap.main(["--profile", "analytics"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert calls == []
+    assert "workspace" in captured.err
+    assert captured.out == ""
+
+
+def test_main_validates_missing_parameterization_before_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A profile without ``[parameterization]`` fails before any Fabric API call.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text('workspace = "ws_analytics_dev"\n', encoding="utf-8")
+    calls: list[str] = []
+
+    def fake_api_values(*args: str) -> list[dict[str, object]]:
+        """Record the API call and return a deterministic capacity.
+
+        Args:
+            *args: Fabric CLI API arguments.
+
+        Returns:
+            A single capacity entry.
+        """
+        calls.append("api")
+        return [{"displayName": "Trial", "sku": "FTL64"}]
+
+    monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(bootstrap, "api_values", fake_api_values)
+    monkeypatch.setattr(bootstrap, "exists", lambda *args: pytest.fail("fabric exists called"))
+    result: int = bootstrap.main(["--profile", "analytics"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert calls == []
+    assert "parameterization" in captured.err
+    assert captured.out == ""
+
+
+def test_main_reports_ambiguous_capacity_without_system_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A capacity guard returns exit code 1 instead of raising ``SystemExit``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        'workspace = "ws_analytics_dev"\n[parameterization]\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(
+        bootstrap,
+        "api_values",
+        lambda *args: _caps(("Trial", "FTL64"), ("Paid", "F2")),
+    )
+    monkeypatch.delenv("FABRIC_CAPACITY", raising=False)
+    result: int = bootstrap.main(["--profile", "analytics"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "Multiple Fabric capacities" in captured.err
+
+
+def test_main_missing_profile_file_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing profile TOML is reported as a clean nonzero exit.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    monkeypatch.setattr(bootstrap, "CONFIG_DIR", tmp_path)
+    result: int = bootstrap.main(["--profile", "missing"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "missing.toml" in captured.err
+
+
 def test_bootstrap_profile_orchestrates_provisioning_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

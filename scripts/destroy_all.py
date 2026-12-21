@@ -546,14 +546,14 @@ def execute(
                 render_report["service_removed"] = bool(
                     render_client.delete_service(plan.render.service_id)
                 )
-        except RenderApiError as exc:
+        except (RenderApiError, OSError) as exc:
             report["error"] = str(exc)
             report["failed_step"] = "render"
             return report
     for fabric_plan in plan.fabric:
         try:
             report["fabric"].append(destroy.execute(fabric_plan, runner=runner))
-        except fabric_cli.FabricError as exc:
+        except (fabric_cli.FabricError, OSError) as exc:
             report["fabric"].append(
                 {
                     "workspace": fabric_plan.workspace,
@@ -614,21 +614,27 @@ def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace = parse_args(argv)
     target: str = str(args.target)
     render_client: RenderClient | None = None
-    if target in ("all", "render"):
-        token: str = os.environ.get("RENDER_API_KEY", "").strip()
-        if not token:
-            sys.stderr.write(
-                "RENDER_API_KEY is required for Render teardown; set it or use --target fabric\n"
-            )
-            return 1
-        render_client = RenderClient(token)
     try:
+        if target in ("all", "render"):
+            token: str = os.environ.get("RENDER_API_KEY", "").strip()
+            if not token:
+                sys.stderr.write(
+                    "RENDER_API_KEY is required for Render teardown; "
+                    "set it or use --target fabric\n"
+                )
+                return 1
+            render_client = RenderClient(token)
         plan: FullTeardownPlan = build_plan(
             target=target,
             render_client=render_client,
             service_name=str(args.render_service_name),
         )
-    except RenderApiError as exc:
+    except SystemExit as exc:
+        message: str = str(exc)
+        if message:
+            sys.stderr.write(f"{message}\n")
+        return 1
+    except (RenderApiError, OSError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     print(f"target: {plan.target}")
@@ -654,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_PLAN
     try:
         report: dict[str, Any] = execute(plan, render_client=render_client)
-    except (RenderApiError, fabric_cli.FabricError, ValueError) as exc:
+    except (RenderApiError, fabric_cli.FabricError, OSError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(json.dumps(report, indent=2) + "\n")

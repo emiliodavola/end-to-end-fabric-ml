@@ -532,6 +532,132 @@ def test_main_dry_run_and_yes_without_key(
     assert "ws_analytics_dev.Workspace" in capsys.readouterr().out
 
 
+def test_execute_records_os_error_from_fabric_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``OSError`` from a Fabric teardown step is recorded in the partial report.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+
+    def fail_execute(
+        _plan: destroy.DestroyPlan,
+        *,
+        runner: destroy.fabric_cli.Runner | None = None,
+    ) -> dict[str, Any]:
+        """Raise the simulated OS error.
+
+        Args:
+            _plan: Teardown plan.
+            runner: Fabric CLI runner.
+
+        Returns:
+            Never returns; raises ``OSError``.
+        """
+        raise OSError("parameter cleanup failed")
+
+    monkeypatch.setattr(destroy_all.destroy, "execute", fail_execute)
+    plan: destroy_all.FullTeardownPlan = destroy_all.build_plan(target="fabric")
+    report: dict[str, Any] = destroy_all.execute(plan)
+    assert report["failed_step"] == "fabric:analytics"
+    assert report["error"] == "parameter cleanup failed"
+    assert report["fabric"][-1]["status"] == "failed"
+
+
+def test_main_prints_partial_report_when_parameter_unlink_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A parameter cleanup failure still prints the partial report and exits 1.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
+    monkeypatch.setattr(destroy, "ROOT", tmp_path)
+    parameter_files: dict[str, Path] = {}
+    for profile in ("analytics", "dataplatform"):
+        path: Path = tmp_path / "fabric" / profile / "parameter.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x: y\n", encoding="utf-8")
+        parameter_files[profile] = path
+    original_unlink: Any = Path.unlink
+
+    def fail_dataplatform_unlink(self: Path, missing_ok: bool = False) -> None:
+        """Refuse to remove the dataplatform parameter file.
+
+        Args:
+            self: Path being removed.
+            missing_ok: Whether a missing path is ignored.
+        """
+        if self == parameter_files["dataplatform"]:
+            raise PermissionError("parameter file is locked")
+        original_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(destroy_all.fabric_cli, "exists", lambda path, *, runner=None: False)
+    monkeypatch.setattr(Path, "unlink", fail_dataplatform_unlink)
+    result: int = destroy_all.main(["--target", "fabric", "--yes"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    report: dict[str, Any] = json.loads(captured.out[captured.out.index("{") :])
+    assert report["failed_step"] == "fabric:dataplatform"
+    assert "parameter file is locked" in report["error"]
+    assert [item["workspace"] for item in report["fabric"]] == [
+        "ws_analytics_dev",
+        "ws_dataplatform_dev",
+    ]
+    assert report["fabric"][0]["parameter_removed"] is True
+    assert report["fabric"][1]["profile"] == "dataplatform"
+    assert report["fabric"][1]["status"] == "failed"
+    assert report["fabric"][1]["parameter_removed"] is False
+    assert "parameter file is locked" in captured.err
+    assert parameter_files["dataplatform"].exists()
+
+
+def test_main_missing_profile_file_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing Fabric profile TOML returns exit code 1 with stderr output.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
+    monkeypatch.setattr(destroy, "CONFIG_DIR", tmp_path)
+    result: int = destroy_all.main(["--target", "fabric", "--yes"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "analytics.toml" in captured.err
+    assert captured.out == ""
+
+
+def test_main_missing_workspace_in_profile_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A Fabric profile without ``workspace`` returns exit code 1 instead of ``SystemExit``.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text('capacity = ""\n', encoding="utf-8")
+    monkeypatch.setattr(destroy, "CONFIG_DIR", tmp_path)
+    result: int = destroy_all.main(["--target", "fabric", "--yes"])
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "workspace" in captured.err
+    assert captured.out == ""
+
+
 def test_main_execute_render_with_yes(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

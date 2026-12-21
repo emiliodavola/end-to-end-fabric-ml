@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -190,6 +191,94 @@ def test_load_config_and_main_reject_profile_traversal() -> None:
         ]
     )
     assert result == 1
+
+
+def test_main_missing_workspace_returns_one_without_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A profile without ``workspace`` returns exit code 1 before any Fabric call.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        '[scheduling]\ndefault_item = "serve"\n'
+        '[scheduling.items]\nserve = "ml.Folder/Serve_Forecast.Notebook"\n',
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Record an unexpected Fabric call and fail the test.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Never returns; raises ``AssertionError``.
+        """
+        calls.append(cmd)
+        raise AssertionError(f"unexpected fab call: {cmd}")
+
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "analytics",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ],
+        runner=runner,
+    )
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert calls == []
+    assert "workspace" in captured.err
+    assert captured.out == ""
+
+
+def test_main_missing_profile_file_returns_one(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unreadable profile file returns exit code 1 with stderr output.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def fail_load(_profile: str = schedule_forecast.DEFAULT_PROFILE) -> dict[str, Any]:
+        """Raise the simulated missing-profile error.
+
+        Args:
+            _profile: Workspace profile name.
+
+        Returns:
+            Never returns; raises ``FileNotFoundError``.
+        """
+        raise FileNotFoundError("analytics.toml")
+
+    monkeypatch.setattr(schedule_forecast, "load_config", fail_load)
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "analytics",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ]
+    )
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "analytics.toml" in captured.err
 
 
 def test_schedule_payload_uses_new_york_timezone() -> None:
