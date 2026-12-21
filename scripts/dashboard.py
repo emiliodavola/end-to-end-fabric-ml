@@ -907,16 +907,19 @@ def watermark_freshness(
     The stored ``lag_minutes`` measures the replay-relative lag; staleness here
     is independent wall-clock age since the forecast was actually produced.
     Rows from before the schema extension fall back to ``issued_at`` and are
-    flagged ``legacy`` so the UI degrades gracefully.
+    flagged ``legacy`` so the UI degrades gracefully. A missing or empty
+    watermark row is reported as ``unavailable`` and is never marked stale.
 
     Args:
         latest: Latest watermark row as a mapping, or ``None`` when unavailable.
         now: Current wall-clock instant; defaults to the current UTC time.
 
     Returns:
-        Mapping with ``clock_source``, ``wall_issued_at`` (ISO string or None),
-        ``age_minutes`` (float or None), ``stale`` and ``legacy``.
+        Mapping with ``available``, ``state`` (``fresh``, ``stale`` or
+        ``unavailable``), ``clock_source``, ``wall_issued_at`` (ISO string or
+        None), ``age_minutes`` (float or None), ``stale`` and ``legacy``.
     """
+    available: bool = latest is not None and len(latest) > 0
     clock_source: str = "unknown"
     wall_issued: pd.Timestamp | None = None
     legacy: bool = False
@@ -937,8 +940,15 @@ def watermark_freshness(
     age_minutes: float | None = None
     if wall_issued is not None:
         age_minutes = max(0.0, float((current - wall_issued).total_seconds() / 60.0))
-    stale: bool = True if age_minutes is None else age_minutes > WALL_STALE_MINUTES
+    if available:
+        stale: bool = True if age_minutes is None else age_minutes > WALL_STALE_MINUTES
+        state: str = "stale" if stale else "fresh"
+    else:
+        stale = False
+        state = "unavailable"
     return {
+        "available": available,
+        "state": state,
         "clock_source": clock_source,
         "wall_issued_at": None if wall_issued is None else wall_issued.isoformat(),
         "age_minutes": age_minutes,

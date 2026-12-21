@@ -504,7 +504,7 @@ class DashboardError:
 
     Attributes:
         category: Failure category (``configuration``, ``missing_table``,
-            ``authentication``, ``endpoint`` or ``unknown``).
+            ``authentication``, ``endpoint``, ``unavailable`` or ``unknown``).
         message: Sanitized guidance safe to render publicly.
         reference: Correlation identifier also logged server-side.
     """
@@ -657,6 +657,26 @@ def safe_error(exc: BaseException, *, context: str) -> DashboardError:
     )
     message: str = f"{_CATEGORY_MESSAGES[category]} Reference: {reference}."
     return DashboardError(category=category, message=message, reference=reference)
+
+
+def _unavailable_watermark_error() -> DashboardError:
+    """Build sanitized guidance and a reference for an empty watermark table.
+
+    Returns:
+        A :class:`DashboardError` marked ``unavailable`` with guidance and a
+        server-log correlation reference.
+    """
+    reference: str = uuid.uuid4().hex[:12]
+    LOGGER.warning(
+        "dashboard watermark unavailable reference=%s category=unavailable context=load watermark",
+        reference,
+    )
+    message: str = (
+        "Forecast freshness cannot be verified because `forecast_watermark` is empty. "
+        "Verify the SQL database and schema expose the table, then try Refresh data. "
+        f"Reference: {reference}."
+    )
+    return DashboardError(category="unavailable", message=message, reference=reference)
 
 
 def readiness_probe(
@@ -1600,9 +1620,11 @@ def render_monitoring_view() -> None:
     else:
         watermark_error = None
     if watermark.empty:
+        unavailable: DashboardError = (
+            watermark_error if watermark_error is not None else _unavailable_watermark_error()
+        )
         st.info("`forecast_watermark` is unavailable or empty on this connection.")
-        if watermark_error is not None:
-            st.caption(watermark_error.message)
+        st.caption(unavailable.message)
     else:
         latest: Any = watermark.iloc[0]
         latest_mapping: Mapping[str, Any] = {str(key): value for key, value in latest.items()}
@@ -1613,6 +1635,7 @@ def render_monitoring_view() -> None:
         lag_alert: bool = bool(pd.notna(lag) and lag > dashboard.LAG_ALERT_MINUTES)
         age: float | None = freshness["age_minutes"]
         values: list[tuple[str, str]] = [
+            ("Watermark state", str(freshness["state"])),
             ("Origin (UTC)", format_timestamp(latest["origin"])),
             ("Data through (UTC)", format_timestamp(latest["data_through"])),
             ("Status", str(latest["status"])),
@@ -1793,11 +1816,15 @@ def main() -> None:
         return
     updated_at: Any = pd.to_datetime(frame["created_at"], errors="coerce", utc=True).max()
     latest_watermark: Mapping[str, Any] | None = None
+    watermark_rows: pd.DataFrame
+    watermark_error: DashboardError | None = None
     try:
-        watermark_rows: pd.DataFrame = load_watermark()
+        watermark_rows = load_watermark()
     except Exception as exc:
-        safe_error(exc, context="load watermark")
+        watermark_error = safe_error(exc, context="load watermark")
         watermark_rows = pd.DataFrame(columns=list(dashboard.WATERMARK_COLUMNS))
+    if watermark_rows.empty and watermark_error is None:
+        watermark_error = _unavailable_watermark_error()
     if not watermark_rows.empty:
         latest_watermark = {str(key): value for key, value in watermark_rows.iloc[0].items()}
     freshness: dict[str, Any] = dashboard.watermark_freshness(latest_watermark)
@@ -1807,11 +1834,23 @@ def main() -> None:
     chip_items: list[tuple[str, str]] = [
         ("Origin (UTC)", format_timestamp(selected_origin)),
         ("Updated (UTC)", format_timestamp(updated_value)),
+        ("Watermark", str(freshness["state"])),
     ]
     if latest_watermark is not None:
         chip_items.append(("Clock", str(freshness["clock_source"])))
     render_chips(chip_items)
-    if freshness["stale"]:
+    if not freshness["available"]:
+        guidance: str = (
+            watermark_error.message
+            if watermark_error is not None
+            else _CATEGORY_MESSAGES["unknown"]
+        )
+        st.info(
+            "`forecast_watermark` is unavailable on this connection; "
+            "forecast freshness cannot be verified."
+        )
+        st.caption(guidance)
+    elif freshness["stale"]:
         age: float | None = freshness["age_minutes"]
         st.warning(
             "The latest forecast is stale by wall clock"

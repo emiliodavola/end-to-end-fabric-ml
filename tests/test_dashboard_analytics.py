@@ -639,6 +639,8 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
         },
         now=now,
     )
+    assert fresh["available"] is True
+    assert fresh["state"] == "fresh"
     assert fresh["stale"] is False
     assert fresh["age_minutes"] == pytest.approx(5.0)
     assert fresh["clock_source"] == "wall"
@@ -650,15 +652,30 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
         },
         now=now,
     )
+    assert stale["available"] is True
+    assert stale["state"] == "stale"
     assert stale["stale"] is True
     assert stale["age_minutes"] == pytest.approx(240.0)
     assert stale["clock_source"] == "replay"
     legacy: Any = dashboard.watermark_freshness({"issued_at": "2026-12-17 11:50:00"}, now=now)
+    assert legacy["available"] is True
+    assert legacy["state"] == "fresh"
     assert legacy["legacy"] is True
     assert legacy["stale"] is False
+
+
+def test_watermark_freshness_marks_missing_watermark_unavailable_not_stale() -> None:
+    """A missing or empty watermark is unavailable rather than stale."""
+    now: pd.Timestamp = pd.Timestamp("2026-12-17 12:00:00", tz="UTC")
     missing: Any = dashboard.watermark_freshness(None, now=now)
+    assert missing["available"] is False
+    assert missing["state"] == "unavailable"
     assert missing["clock_source"] == "unknown"
-    assert missing["stale"] is True
+    assert missing["stale"] is False
+    empty: Any = dashboard.watermark_freshness({}, now=now)
+    assert empty["available"] is False
+    assert empty["state"] == "unavailable"
+    assert empty["stale"] is False
 
 
 def test_dashboard_local_conversion_handles_dst_boundaries() -> None:

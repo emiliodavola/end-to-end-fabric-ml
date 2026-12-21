@@ -614,3 +614,101 @@ app.load_monitoring = failing_monitoring"""
     assert "`gold_monitoring` is unavailable or empty on this connection." in infos
     assert "Reference:" in captions
     assert "SECRET-MONITORING-HOST" not in captions
+
+
+@pytest.mark.parametrize(
+    "params",
+    [None, {"view": "Accuracy"}],
+    ids=["forecast", "accuracy"],
+)
+def test_app_renders_unavailable_watermark_state_without_claiming_stale(
+    params: dict[str, str] | None,
+) -> None:
+    """An empty watermark renders unavailable guidance instead of a stale warning.
+
+    Args:
+        params: Query parameters selecting the rendered view.
+    """
+    extra: str = """WATERMARK = pd.DataFrame(columns=[
+    "origin", "data_through", "issued_at", "status", "lag_minutes",
+    "run_id", "lease_owner", "lease_until", "clock_source", "issued_wall_at",
+])"""
+    app_test: AppTest = _run_app(extra=extra, params=params)
+    assert not app_test.exception
+    assert not app_test.error
+    warnings: str = " ".join(str(item.value) for item in app_test.warning)
+    infos: str = " ".join(str(item.value) for item in app_test.info)
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    markdown: str = " ".join(str(item.value) for item in app_test.markdown)
+    assert "stale" not in warnings.lower()
+    assert "unavailable" in infos.lower()
+    assert "forecast_watermark" in infos
+    assert "Refresh data" in captions
+    assert "unavailable" in markdown.lower()
+
+
+def test_app_sanitizes_failed_watermark_state_with_reference() -> None:
+    """A failed watermark query renders unavailable guidance with a sanitized reference."""
+    extra: str = """def failing_watermark():
+    raise RuntimeError("Invalid object name 'forecast_watermark' SECRET-WATERMARK-HOST")
+
+app.load_watermark = failing_watermark"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    warnings: str = " ".join(str(item.value) for item in app_test.warning)
+    infos: str = " ".join(str(item.value) for item in app_test.info)
+    captions: str = " ".join(str(item.value) for item in app_test.caption)
+    rendered: str = " ".join(
+        [warnings, infos, captions, " ".join(str(item.value) for item in app_test.markdown)]
+    )
+    assert "stale" not in warnings.lower()
+    assert "unavailable" in infos.lower()
+    assert "Reference:" in captions
+    assert "Verify the SQL database, schema" in captions
+    assert "SECRET-WATERMARK-HOST" not in rendered
+
+
+def test_app_renders_stale_and_fresh_watermark_states() -> None:
+    """Present old watermarks render stale and fresh watermarks render fresh."""
+    stale_extra: str = """WATERMARK = WATERMARK.assign(
+    issued_at="2020-01-01 00:00:00",
+    issued_wall_at="2020-01-01 00:00:00",
+    clock_source="wall",
+)"""
+    stale_app: AppTest = _run_app(extra=stale_extra)
+    assert not stale_app.exception
+    stale_warnings: str = " ".join(str(item.value) for item in stale_app.warning)
+    stale_markdown: str = " ".join(str(item.value) for item in stale_app.markdown)
+    assert "stale" in stale_warnings.lower()
+    assert "stale" in stale_markdown.lower()
+
+    fresh_app: AppTest = _run_app()
+    assert not fresh_app.exception
+    assert not fresh_app.warning
+    fresh_markdown: str = " ".join(str(item.value) for item in fresh_app.markdown)
+    assert "fresh" in fresh_markdown.lower()
+
+
+def test_app_monitoring_renders_stale_and_fresh_watermark_states() -> None:
+    """The Monitoring view surfaces the watermark state for present rows."""
+    stale_extra: str = """WATERMARK = WATERMARK.assign(
+    issued_at="2020-01-01 00:00:00",
+    issued_wall_at="2020-01-01 00:00:00",
+    clock_source="wall",
+)"""
+    stale_app: AppTest = _run_app(extra=stale_extra, params={"view": "Monitoring"})
+    assert not stale_app.exception
+    stale_metrics: dict[str, str] = {
+        str(metric.label): str(metric.value) for metric in stale_app.metric
+    }
+    assert stale_metrics["Watermark state"].lower() == "stale"
+    assert "stale" in " ".join(str(item.value) for item in stale_app.warning).lower()
+
+    fresh_app: AppTest = _run_app(params={"view": "Monitoring"})
+    assert not fresh_app.exception
+    fresh_metrics: dict[str, str] = {
+        str(metric.label): str(metric.value) for metric in fresh_app.metric
+    }
+    assert fresh_metrics["Watermark state"].lower() == "fresh"
+    assert not fresh_app.warning
