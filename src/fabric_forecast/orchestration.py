@@ -1415,7 +1415,7 @@ def apply_promotion_guard(
     else:
         set_stage(client, registered_model, version, "Staging")
     champion_block: dict[str, Any] = dict(serving_block)
-    if decision.action == "promote" or not serving_block:
+    if decision.action == "promote":
         champion_block = {
             **dict(candidate_block),
             "model_uri": serving_uri,

@@ -2243,7 +2243,60 @@ def test_apply_promotion_guard_bootstrap_retains_without_summary() -> None:
     )
     assert outcome.decision.action == "retain"
     assert outcome.decision.reason == "production-without-summary"
-    assert outcome.champion_block["registered_version"] == 5
+    assert outcome.champion_block == {}
+    selected: Any = select_serving_configuration(
+        {"champion": outcome.champion_block},
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selected.model_uri == "models:/demand/Production"
+    assert selected.reconciliation == "bottom_up"
+    assert selected.serving_version == ""
+    assert selected.interval_method == "legacy"
+
+
+def test_apply_promotion_guard_bootstrap_promotes_and_records_candidate() -> None:
+    """Bootstrap promotion records candidate metadata as the serving champion."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient(production_exists=False)
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {"lags": [24, 168]},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary={},
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.5,
+        champion_r=0.9,
+        dm_pvalue=0.01,
+        interval_gates=None,
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.decision.reason == "bootstrap"
+    assert outcome.alias_supported is True
+    assert client.aliases == [("demand", "champion", 5)]
+    assert outcome.champion_block == {
+        **candidate_block,
+        "model_uri": "models:/demand@champion",
+        "alias_supported": True,
+    }
 
 
 def test_build_interval_calibration_wires_smoke_origins(
