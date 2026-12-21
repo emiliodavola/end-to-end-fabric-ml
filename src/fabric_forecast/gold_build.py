@@ -10,7 +10,7 @@ Spark functions so the module imports in the local test environment.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from fabric_forecast.gold_common import (
@@ -42,11 +42,39 @@ __all__: list[str] = [
     "build_features",
     "build_hourly",
     "build_success_summary",
+    "expected_month_hours",
     "expected_service_months",
     "find_missing_silver_coverage",
     "reset_gold_tables",
     "run_gold_build",
 ]
+
+REPLAY_WATERMARK_TABLE: str = "gold_replay_watermark"
+
+
+def expected_month_hours(month: str) -> list[datetime]:
+    """Return every expected local hour of one calendar month.
+
+    The local hour grid omits the nonexistent spring-forward 02:00 hour, matching
+    the dense ``gold_demand_hourly`` grid built by :func:`build_hourly`.
+
+    Args:
+        month: Calendar month, as ``YYYY-MM``.
+
+    Returns:
+        The expected naive local hours, oldest first.
+    """
+    first_hour: datetime
+    last_hour: datetime
+    first_hour, last_hour = month_range_bounds(month, month)
+    skipped: set[datetime] = dst_hours(first_hour.year, last_hour.year, fold=False)
+    hours: list[datetime] = []
+    cursor: datetime = first_hour
+    while cursor <= last_hour:
+        if cursor not in skipped:
+            hours.append(cursor)
+        cursor += timedelta(hours=1)
+    return hours
 
 
 def expected_service_months(
@@ -66,14 +94,105 @@ def expected_service_months(
     return [(service, month) for service in services for month in months]
 
 
+def _extension_months(configured_end_month: str | None, effective_end_month: str) -> list[str]:
+    """Return the months after the configured window end that silver extends into.
+
+    Args:
+        configured_end_month: Configured last month, or ``None`` when unknown.
+        effective_end_month: Resolved last month including replay months.
+
+    Returns:
+        The extension months in ascending order; empty when the configured end is
+        unknown or there is no extension.
+    """
+    if not configured_end_month:
+        return []
+    if effective_end_month <= configured_end_month:
+        return []
+    months: list[str] = month_range(configured_end_month, effective_end_month)
+    return months[1:]
+
+
+def _silver_covered_hours(
+    spark: Any,
+    silver_table: str,
+    services: list[str],
+    months: list[str],
+) -> dict[tuple[str, str], set[datetime]]:
+    """Return distinct silver pickup hours per service and extension month.
+
+    Args:
+        spark: Spark session injected by the Fabric notebook runtime.
+        silver_table: Fully qualified silver trips table name.
+        services: Channel names in scope.
+        months: Extension months requiring hour coverage.
+
+    Returns:
+        Mapping of ``(service, year_month)`` to covered naive local pickup hours.
+    """
+    from pyspark.sql import functions as F
+
+    rows: Any = (
+        spark.table(silver_table)
+        .where(F.col("service").isin(services))
+        .where(F.col("year_month").isin(months))
+        .where(F.col("pickup_ts").isNotNull())
+        .select(
+            "service",
+            "year_month",
+            F.date_trunc("hour", F.col("pickup_ts")).alias("pickup_hour"),
+        )
+        .distinct()
+        .collect()
+    )
+    covered: dict[tuple[str, str], set[datetime]] = {}
+    for row in rows:
+        service: str = str(row["service"])
+        month: str = str(row["year_month"])
+        pickup_hour: Any = row["pickup_hour"]
+        if isinstance(pickup_hour, datetime):
+            covered.setdefault((service, month), set()).add(pickup_hour.replace(tzinfo=None))
+    return covered
+
+
+def _replay_watermarks(spark: Any) -> dict[str, datetime]:
+    """Return the persisted replay gold watermark per service when available.
+
+    Args:
+        spark: Spark session injected by the Fabric notebook runtime.
+
+    Returns:
+        Mapping of service name to its last finalized naive local hour, or an
+        empty mapping when the replay watermark table is absent or empty.
+    """
+    catalog: Any = getattr(spark, "catalog", None)
+    table_exists: Any = getattr(catalog, "tableExists", None)
+    if table_exists is None or not table_exists(REPLAY_WATERMARK_TABLE):
+        return {}
+    watermarks: dict[str, datetime] = {}
+    rows: Any = spark.table(REPLAY_WATERMARK_TABLE).select("service", "last_hour").collect()
+    for row in rows:
+        last_hour: Any = row["last_hour"]
+        if isinstance(last_hour, datetime):
+            watermarks[str(row["service"])] = last_hour.replace(tzinfo=None)
+    return watermarks
+
+
 def find_missing_silver_coverage(
     spark: Any,
     silver_table: str,
     services: list[str],
     start_month: str,
     effective_end_month: str,
+    configured_end_month: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return service-months expected in silver that have no rows.
+    """Return expected service-months that are missing or only partially covered.
+
+    Months after ``configured_end_month`` are replay-extension months. Each
+    extension service-month must be complete before the builder extends the gold
+    grid into it: the replay watermark must reach month end, or, when no
+    watermark exists, silver must cover the full expected local hour grid. A
+    missing service-month row is already reported by the pair query.
 
     Args:
         spark: Spark session injected by the Fabric notebook runtime.
@@ -81,10 +200,12 @@ def find_missing_silver_coverage(
         services: Channel names in scope.
         start_month: First expected month, as ``YYYY-MM``.
         effective_end_month: Last expected month, as ``YYYY-MM``.
+        configured_end_month: Configured window end month, as ``YYYY-MM``, used
+            to identify replay-extension months; ``None`` skips that check.
 
     Returns:
-        Missing service-month mappings ordered by month and service, capped at
-        50 rows.
+        Missing or incomplete service-month mappings ordered by month and
+        service, capped at 50 rows.
     """
     from pyspark.sql import functions as F
 
@@ -105,6 +226,59 @@ def find_missing_silver_coverage(
         .limit(50)
         .collect()
     ]
+    extension_months: list[str] = _extension_months(configured_end_month, effective_end_month)
+    if extension_months:
+        missing_pairs: set[tuple[str, str]] = {
+            (str(item["service"]), str(item["year_month"])) for item in missing
+        }
+        watermarks: dict[str, datetime] = _replay_watermarks(spark)
+        fallback_services: list[str] = [
+            service for service in services if service not in watermarks
+        ]
+        covered: dict[tuple[str, str], set[datetime]] = {}
+        if fallback_services:
+            covered = _silver_covered_hours(
+                spark, silver_table, fallback_services, extension_months
+            )
+        incomplete: list[dict[str, Any]] = []
+        for service in services:
+            for month in extension_months:
+                pair: tuple[str, str] = (service, month)
+                if pair in missing_pairs:
+                    continue
+                month_end: datetime = month_range_bounds(month, month)[1]
+                watermark: datetime | None = watermarks.get(service)
+                if watermark is not None:
+                    if watermark >= month_end:
+                        continue
+                    incomplete.append(
+                        {
+                            "service": service,
+                            "year_month": month,
+                            "reason": "replay watermark before month end",
+                            "last_hour": watermark.isoformat(),
+                            "month_end": month_end.isoformat(),
+                        }
+                    )
+                    continue
+                expected_hours: list[datetime] = expected_month_hours(month)
+                covered_hours: set[datetime] = covered.get(pair, set())
+                overlap: int = len(covered_hours.intersection(expected_hours))
+                if overlap < len(expected_hours):
+                    incomplete.append(
+                        {
+                            "service": service,
+                            "year_month": month,
+                            "reason": "incomplete replay month",
+                            "covered_hours": overlap,
+                            "expected_hours": len(expected_hours),
+                        }
+                    )
+        if incomplete:
+            missing = sorted(
+                [*missing, *incomplete],
+                key=lambda item: (str(item["year_month"]), str(item["service"])),
+            )[:50]
     return missing
 
 
@@ -114,8 +288,9 @@ def assert_silver_coverage(
     services: list[str],
     start_month: str,
     effective_end_month: str,
+    configured_end_month: str | None = None,
 ) -> None:
-    """Fail when any expected service-month is missing from silver.
+    """Fail when any expected service-month is missing or partially covered.
 
     Args:
         spark: Spark session injected by the Fabric notebook runtime.
@@ -123,12 +298,20 @@ def assert_silver_coverage(
         services: Channel names in scope.
         start_month: First expected month, as ``YYYY-MM``.
         effective_end_month: Last expected month, including replay months.
+        configured_end_month: Configured window end month, as ``YYYY-MM``; months
+            after it are replay-extension months that require full coverage.
 
     Raises:
-        RuntimeError: If any expected service-month has no silver rows.
+        RuntimeError: If any expected service-month has no silver rows or a
+            replay-extension month is incomplete.
     """
     missing: list[dict[str, Any]] = find_missing_silver_coverage(
-        spark, silver_table, services, start_month, effective_end_month
+        spark,
+        silver_table,
+        services,
+        start_month,
+        effective_end_month,
+        configured_end_month,
     )
     if missing:
         raise RuntimeError(f"silver coverage is incomplete for gold: {missing}")
@@ -423,14 +606,16 @@ def run_gold_build(
         load_gold_config(config_path), load_ingestion_window(window_path)
     )
     services: list[str] = list(config["services"])
+    configured_end_month: str = str(config["end_month"])
     silver_latest: Any = latest_silver_month(spark, silver_table, services)
-    effective_end_month: str = resolve_effective_end_month(str(config["end_month"]), silver_latest)
+    effective_end_month: str = resolve_effective_end_month(configured_end_month, silver_latest)
     assert_silver_coverage(
         spark,
         silver_table,
         services,
         str(config["start_month"]),
         effective_end_month,
+        configured_end_month,
     )
     grid_start: datetime
     grid_end: datetime

@@ -6,7 +6,8 @@ import ast
 import json
 import subprocess
 import sys
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -378,6 +379,7 @@ def test_run_gold_build_preserves_order_and_writes_summary(
         ["yellow", "fhvhv"],
         "2026-07",
         "2026-08",
+        "2026-07",
     )
     assert summary["status"] == "ok"
     assert summary["config"]["end_month"] == "2026-08"
@@ -1049,3 +1051,604 @@ def test_run_gold_validation_failed_checks_write_result_and_raise(
     assert written["checks"] == expected_checks
     printed: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert printed == written
+
+
+class _FakeGoldPredicate:
+    """Boolean predicate evaluated against one fake gold row."""
+
+    def __init__(self, evaluator: Callable[[dict[str, Any]], bool]) -> None:
+        """Store the row predicate.
+
+        Args:
+            evaluator: Function returning whether a row matches.
+        """
+        self._evaluator: Callable[[dict[str, Any]], bool] = evaluator
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        """Return whether ``row`` satisfies the predicate.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            The predicate result.
+        """
+        return bool(self._evaluator(row))
+
+
+class _FakeGoldValue:
+    """Column value or expression evaluated against one fake gold row."""
+
+    def __init__(
+        self,
+        evaluator: Callable[[dict[str, Any]], Any],
+        output_name: str | None = None,
+    ) -> None:
+        """Store the value evaluator and optional output name.
+
+        Args:
+            evaluator: Function reading one row.
+            output_name: Output column name when selected, or ``None``.
+        """
+        self._evaluator: Callable[[dict[str, Any]], Any] = evaluator
+        self.output_name: str | None = output_name
+
+    def evaluate(self, row: dict[str, Any]) -> Any:
+        """Return the value for ``row``.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            The evaluated value.
+        """
+        return self._evaluator(row)
+
+    def alias(self, name: str) -> _FakeGoldValue:
+        """Return a copy selected under ``name``.
+
+        Args:
+            name: Output column name.
+
+        Returns:
+            The aliased expression.
+        """
+        return _FakeGoldValue(self._evaluator, name)
+
+    def isin(self, values: list[Any]) -> _FakeGoldPredicate:
+        """Return a predicate matching when the value is in ``values``.
+
+        Args:
+            values: Candidate values.
+
+        Returns:
+            The membership predicate.
+        """
+        return _FakeGoldPredicate(lambda row: self.evaluate(row) in values)
+
+    def isNotNull(self) -> _FakeGoldPredicate:
+        """Return a predicate matching when the value is not ``None``.
+
+        Returns:
+            The non-null predicate.
+        """
+        return _FakeGoldPredicate(lambda row: self.evaluate(row) is not None)
+
+
+class _FakeGoldRow(dict[str, Any]):
+    """Row mapping supporting the PySpark ``asDict`` accessor."""
+
+    def asDict(self) -> dict[str, Any]:
+        """Return a plain mapping copy.
+
+        Returns:
+            The row as a plain dictionary.
+        """
+        return dict(self)
+
+
+class _FakeGoldFrame:
+    """Minimal Spark DataFrame stand-in for offline gold coverage tests."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        """Store the frame rows.
+
+        Args:
+            rows: Row mappings keyed by column name.
+        """
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+
+    def where(self, condition: Any) -> _FakeGoldFrame:
+        """Filter rows by a predicate or boolean expression.
+
+        Args:
+            condition: Predicate or boolean value expression.
+
+        Returns:
+            A frame with matching rows.
+
+        Raises:
+            TypeError: If the condition type is unsupported.
+        """
+        if isinstance(condition, _FakeGoldPredicate):
+            rows: list[dict[str, Any]] = [row for row in self._rows if condition.matches(row)]
+        elif isinstance(condition, _FakeGoldValue):
+            rows = [row for row in self._rows if bool(condition.evaluate(row))]
+        else:
+            raise TypeError(f"unsupported condition: {type(condition).__name__}")
+        return _FakeGoldFrame(rows)
+
+    def select(self, *columns: Any) -> _FakeGoldFrame:
+        """Project columns or expressions into a new frame.
+
+        Args:
+            *columns: Column names or value expressions.
+
+        Returns:
+            The projected frame.
+
+        Raises:
+            TypeError: If a column type is unsupported.
+            ValueError: If a selected expression has no alias.
+        """
+        rows: list[dict[str, Any]] = []
+        for row in self._rows:
+            selected: dict[str, Any] = {}
+            for column in columns:
+                if isinstance(column, str):
+                    selected[column] = row[column]
+                elif isinstance(column, _FakeGoldValue):
+                    if column.output_name is None:
+                        raise ValueError("selected expression requires an alias")
+                    selected[column.output_name] = column.evaluate(row)
+                else:
+                    raise TypeError(f"unsupported column: {type(column).__name__}")
+            rows.append(selected)
+        return _FakeGoldFrame(rows)
+
+    def distinct(self) -> _FakeGoldFrame:
+        """Remove duplicate rows preserving first-seen order.
+
+        Returns:
+            The deduplicated frame.
+        """
+        seen: set[tuple[tuple[str, Any], ...]] = set()
+        rows: list[dict[str, Any]] = []
+        for row in self._rows:
+            key: tuple[tuple[str, Any], ...] = tuple(sorted(row.items()))
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+        return _FakeGoldFrame(rows)
+
+    def join(self, other: _FakeGoldFrame, on: list[str], how: str) -> _FakeGoldFrame:
+        """Join with a left-anti key match.
+
+        Args:
+            other: Right-hand frame.
+            on: Key column names.
+            how: Join type; only ``left_anti`` is supported.
+
+        Returns:
+            The joined frame.
+
+        Raises:
+            ValueError: If ``how`` is not supported.
+        """
+        if how != "left_anti":
+            raise ValueError(f"unsupported join type: {how}")
+        right_keys: set[tuple[Any, ...]] = {
+            tuple(row[column] for column in on) for row in other._rows
+        }
+        rows: list[dict[str, Any]] = [
+            row for row in self._rows if tuple(row[column] for column in on) not in right_keys
+        ]
+        return _FakeGoldFrame(rows)
+
+    def orderBy(self, *columns: str) -> _FakeGoldFrame:
+        """Sort rows by the given columns.
+
+        Args:
+            *columns: Sort keys.
+
+        Returns:
+            The sorted frame.
+        """
+        rows: list[dict[str, Any]] = sorted(
+            self._rows, key=lambda row: tuple(row[column] for column in columns)
+        )
+        return _FakeGoldFrame(rows)
+
+    def limit(self, count: int) -> _FakeGoldFrame:
+        """Keep at most ``count`` rows.
+
+        Args:
+            count: Maximum row count.
+
+        Returns:
+            The limited frame.
+        """
+        return _FakeGoldFrame(self._rows[:count])
+
+    def collect(self) -> list[_FakeGoldRow]:
+        """Return the frame rows.
+
+        Returns:
+            Row mappings supporting ``asDict``.
+        """
+        return [_FakeGoldRow(row) for row in self._rows]
+
+
+class _FakeGoldFunctions:
+    """Fake ``pyspark.sql.functions`` subset for offline gold coverage tests."""
+
+    @staticmethod
+    def col(name: str) -> _FakeGoldValue:
+        """Return a fake column reference.
+
+        Args:
+            name: Column name.
+
+        Returns:
+            The column expression.
+        """
+        return _FakeGoldValue(lambda row: row.get(name))
+
+    @staticmethod
+    def date_trunc(format_name: str, column: _FakeGoldValue) -> _FakeGoldValue:
+        """Return an expression truncating a timestamp column to the hour.
+
+        Args:
+            format_name: Truncation unit; only ``hour`` is supported.
+            column: Timestamp expression.
+
+        Returns:
+            The hour-truncated expression.
+
+        Raises:
+            ValueError: If ``format_name`` is not ``hour``.
+        """
+        if format_name != "hour":
+            raise ValueError(f"unsupported truncation: {format_name}")
+
+        def truncate(row: dict[str, Any]) -> Any:
+            """Truncate one row timestamp to the hour.
+
+            Args:
+                row: Row mapping.
+
+            Returns:
+                The truncated datetime, or the original value.
+            """
+            value: Any = column.evaluate(row)
+            if isinstance(value, datetime):
+                return value.replace(minute=0, second=0, microsecond=0)
+            return value
+
+        return _FakeGoldValue(truncate)
+
+
+class _FakeGoldSpark:
+    """Minimal Spark session stand-in for offline gold coverage tests."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        """Store the available tables.
+
+        Args:
+            tables: Table name to row-list mapping.
+        """
+        self.tables: dict[str, list[dict[str, Any]]] = tables
+        self.catalog: Any = SimpleNamespace(tableExists=lambda name: name in tables)
+
+    def table(self, name: str) -> _FakeGoldFrame:
+        """Return a table as a frame.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            The table frame.
+
+        Raises:
+            KeyError: If the table is not registered.
+        """
+        if name not in self.tables:
+            raise KeyError(name)
+        return _FakeGoldFrame(self.tables[name])
+
+    def createDataFrame(self, rows: list[tuple[Any, ...]], schema: str) -> _FakeGoldFrame:
+        """Build a frame from tuples and a simple schema string.
+
+        Args:
+            rows: Tuple rows.
+            schema: Comma-separated ``name type`` schema declaration.
+
+        Returns:
+            The created frame.
+        """
+        names: list[str] = [part.strip().split()[0] for part in schema.split(",")]
+        return _FakeGoldFrame([dict(zip(names, row, strict=False)) for row in rows])
+
+
+def _install_fake_gold_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install the fake ``pyspark.sql.functions`` module for coverage tests.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture restoring ``sys.modules``.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _FakeGoldFunctions.col
+    functions_module.date_trunc = _FakeGoldFunctions.date_trunc
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _silver_rows(
+    months: list[str],
+    hours: list[datetime],
+    services: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build silver trip rows for each service, month and pickup hour.
+
+    Args:
+        months: ``year_month`` values to tag rows with.
+        hours: Pickup timestamps to emit.
+        services: Services to emit, defaulting to ``["yellow"]``.
+
+    Returns:
+        Silver row mappings with service, year_month and pickup_ts.
+    """
+    names: list[str] = list(services) if services is not None else ["yellow"]
+    rows: list[dict[str, Any]] = [
+        {"service": service, "year_month": month, "pickup_ts": hour}
+        for service in names
+        for month in months
+        for hour in hours
+    ]
+    return rows
+
+
+def _gold_build_events(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
+    """Patch the gold build phases to record ordering without Spark writes.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        events: Ordered event log appended by the patched phases.
+    """
+    monkeypatch.setattr(gold_build, "reset_gold_tables", lambda *args: events.append("reset"))
+    monkeypatch.setattr(
+        gold_build,
+        "build_dimensions",
+        lambda *args: _record_event(
+            events, "dimensions", {"gold_code_lookup": 1, "gold_taxi_zone": 1}
+        ),
+    )
+    monkeypatch.setattr(
+        gold_build,
+        "build_hourly",
+        lambda *args: _record_event(events, "hourly", {"gold_demand_hourly": 2}),
+    )
+    monkeypatch.setattr(
+        gold_build,
+        "build_daily",
+        lambda *args: _record_event(events, "daily", {"gold_demand_daily": 3}),
+    )
+    monkeypatch.setattr(
+        gold_build,
+        "build_features",
+        lambda *args: _record_event(events, "features", {"gold_features": 4}),
+    )
+
+
+def _write_gold_build_configs(tmp_path: Path) -> tuple[Path, Path]:
+    """Write a July subset config and window for offline build tests.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+
+    Returns:
+        The ``gold.json`` and ``window.json`` paths.
+    """
+    config_path: Path = tmp_path / "gold.json"
+    window_path: Path = tmp_path / "window.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "services": ["yellow"],
+                "horizon_hours": 24,
+                "d_max_hours": 2,
+                "reset_tables": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    window_path.write_text(
+        json.dumps({"start_month": "2026-07", "end_month": "2026-07"}),
+        encoding="utf-8",
+    )
+    return config_path, window_path
+
+
+def test_run_gold_build_rejects_partial_replay_month(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A partially replayed August fails coverage before any gold overwrite.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    _install_fake_gold_pyspark(monkeypatch)
+    config_path: Path
+    window_path: Path
+    config_path, window_path = _write_gold_build_configs(tmp_path)
+    result_dir: Path = tmp_path / "_gold_log"
+    result_dir.mkdir()
+    silver_rows: list[dict[str, Any]] = [
+        {"service": "yellow", "year_month": "2026-07", "pickup_ts": datetime(2026, 7, 15, 12)},
+        {"service": "yellow", "year_month": "2026-08", "pickup_ts": datetime(2026, 8, 15, 12)},
+    ]
+    spark: Any = _FakeGoldSpark(
+        {
+            "ws.lh.dbo.silver_trips": silver_rows,
+            "gold_replay_watermark": [
+                {"service": "yellow", "last_hour": datetime(2026, 8, 15, 12)},
+            ],
+        }
+    )
+    events: list[str] = []
+    monkeypatch.setattr(gold_build, "latest_silver_month", lambda *args: "2026-08")
+    _gold_build_events(monkeypatch, events)
+    with pytest.raises(RuntimeError, match="silver coverage is incomplete for gold") as error:
+        gold_build.run_gold_build(
+            spark,
+            config_path=str(config_path),
+            window_path=str(window_path),
+            reference_dir=str(tmp_path / "reference"),
+            result_dir=str(result_dir),
+            silver_table="ws.lh.dbo.silver_trips",
+        )
+    assert "2026-08" in str(error.value)
+    assert "replay watermark before month end" in str(error.value)
+    assert events == []
+    assert not (result_dir / "summary.json").exists()
+    assert capsys.readouterr().out == ""
+
+
+def test_run_gold_build_includes_complete_replay_month(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A complete August watermark still extends and rebuilds the gold grid.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_gold_pyspark(monkeypatch)
+    config_path: Path
+    window_path: Path
+    config_path, window_path = _write_gold_build_configs(tmp_path)
+    result_dir: Path = tmp_path / "_gold_log"
+    result_dir.mkdir()
+    silver_rows: list[dict[str, Any]] = [
+        {"service": "yellow", "year_month": "2026-07", "pickup_ts": datetime(2026, 7, 15, 12)},
+        {"service": "yellow", "year_month": "2026-08", "pickup_ts": datetime(2026, 8, 15, 12)},
+    ]
+    spark: Any = _FakeGoldSpark(
+        {
+            "ws.lh.dbo.silver_trips": silver_rows,
+            "gold_replay_watermark": [
+                {"service": "yellow", "last_hour": datetime(2026, 8, 31, 23)},
+            ],
+        }
+    )
+    events: list[str] = []
+    monkeypatch.setattr(gold_build, "latest_silver_month", lambda *args: "2026-08")
+    _gold_build_events(monkeypatch, events)
+    summary: dict[str, Any] = gold_build.run_gold_build(
+        spark,
+        config_path=str(config_path),
+        window_path=str(window_path),
+        reference_dir=str(tmp_path / "reference"),
+        result_dir=str(result_dir),
+        silver_table="ws.lh.dbo.silver_trips",
+    )
+    assert events == ["reset", "dimensions", "hourly", "daily", "features"]
+    assert summary["status"] == "ok"
+    assert summary["effective_end_month"] == "2026-08"
+    assert summary["grid"] == {
+        "start": "2026-07-01T00:00:00",
+        "end": "2026-08-31T23:00:00",
+    }
+    written: dict[str, Any] = json.loads((result_dir / "summary.json").read_text(encoding="utf-8"))
+    assert written == summary
+
+
+def test_find_missing_silver_coverage_detects_partial_replay_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partial August without a watermark fails the hour-grid check.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_gold_pyspark(monkeypatch)
+    partial_hours: list[datetime] = [
+        datetime(2026, 8, 1) + timedelta(hours=offset) for offset in range(12)
+    ]
+    silver_rows: list[dict[str, Any]] = [
+        {"service": "yellow", "year_month": "2026-07", "pickup_ts": datetime(2026, 7, 15, 12)},
+        *_silver_rows(["2026-08"], partial_hours),
+    ]
+    spark: Any = _FakeGoldSpark({"ws.lh.dbo.silver_trips": silver_rows})
+    missing: list[dict[str, Any]] = gold_build.find_missing_silver_coverage(
+        spark,
+        "ws.lh.dbo.silver_trips",
+        ["yellow"],
+        "2026-07",
+        "2026-08",
+        "2026-07",
+    )
+    assert missing == [
+        {
+            "service": "yellow",
+            "year_month": "2026-08",
+            "reason": "incomplete replay month",
+            "covered_hours": 12,
+            "expected_hours": 744,
+        }
+    ]
+    with pytest.raises(RuntimeError, match="silver coverage is incomplete for gold"):
+        gold_build.assert_silver_coverage(
+            spark,
+            "ws.lh.dbo.silver_trips",
+            ["yellow"],
+            "2026-07",
+            "2026-08",
+            "2026-07",
+        )
+
+
+def test_find_missing_silver_coverage_accepts_complete_replay_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A complete August without a watermark passes the hour-grid check.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_gold_pyspark(monkeypatch)
+    full_hours: list[datetime] = [
+        datetime(2026, 8, 1) + timedelta(hours=offset) for offset in range(744)
+    ]
+    silver_rows: list[dict[str, Any]] = [
+        {"service": "yellow", "year_month": "2026-07", "pickup_ts": datetime(2026, 7, 15, 12)},
+        *_silver_rows(["2026-08"], full_hours),
+    ]
+    spark: Any = _FakeGoldSpark({"ws.lh.dbo.silver_trips": silver_rows})
+    missing: list[dict[str, Any]] = gold_build.find_missing_silver_coverage(
+        spark,
+        "ws.lh.dbo.silver_trips",
+        ["yellow"],
+        "2026-07",
+        "2026-08",
+        "2026-07",
+    )
+    assert missing == []
+    gold_build.assert_silver_coverage(
+        spark,
+        "ws.lh.dbo.silver_trips",
+        ["yellow"],
+        "2026-07",
+        "2026-08",
+        "2026-07",
+    )
