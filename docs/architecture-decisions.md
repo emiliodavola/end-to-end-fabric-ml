@@ -510,7 +510,9 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - The ledger key is **`(slice_id, service)`**. `status` is
   `pending | running | done | failed | missing | quarantined`; a failed row is retried up to
   **3 attempts** and then quarantined and skipped, so a poison slice never blocks the in-order
-  queue forever. A `running` row whose lease expired is retryable.
+  queue forever. A `running` row whose lease expired is retryable. An active slice renews
+  `started_at` with an ownership-guarded heartbeat (`renew_lease`/`renew_ledger`) while it runs, so
+  a live slice is not reclaimed when its original lease expires.
 - **Replay clock vs data time**: each real scheduled tick `k` maps to a fixed simulated slot
   `slot_k = replay_start + k · 15 min`, where `replay_start` is a stored constant (the first August
   slot to emit). `slice_id` is `slot_k`, not the wall-clock time of the run, so a delayed or
@@ -522,7 +524,9 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
   `DEFAULT_LEASE_MINUTES`); the separate serving watermark lease is 120 minutes
   (`src/fabric_forecast/watermark.py` `DEFAULT_LEASE_MINUTES`, mirrored by
   `Serve_Forecast.LEASE_MINUTES`).
-- Each slice is written with delete + insert or MERGE on the partition key.
+- Each slice is written with delete + insert or MERGE on the partition key. The replay silver write
+  checks ledger ownership before the delete and append, so a previous owner whose slice was
+  reclaimed aborts instead of appending duplicate rows.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
   in a test schema and assert its gold equals the bulk gold for the same period. TLC cross-month
   strays are reproduced since #72: `Prepare_Replay` reads the previous month's file too and keeps the

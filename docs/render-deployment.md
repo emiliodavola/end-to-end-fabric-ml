@@ -305,7 +305,12 @@ The workflow installs Render CLI v2.44.0 with SHA-256 verification and runs:
 render deploys create "$RENDER_SERVICE_ID" --wait --confirm --commit "$GITHUB_SHA"
 ```
 
-It exits non-zero on a failed deploy and dumps `render logs` on failure. Verify:
+It exits non-zero on a failed deploy. Public failure steps never print raw Render logs: the
+readiness and failure steps emit only a bounded excerpt (last 40 lines, cut to 400 characters)
+after masking URLs, emails, GUIDs, known Fabric/Azure/Render hosts, service IDs, bearer/JWT tokens
+and `key=value` secrets, hosts or databases; structured `dashboard readiness` fields (`category`,
+`reference`, `commit`) are preserved and full logs remain in the Render dashboard. A malformed
+deploy response prints only its JSON keys. Verify:
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing "https://<service>.onrender.com/_stcore/health"
@@ -334,6 +339,10 @@ reports `status=ready category=ok`, in addition to Render's liveness gate. The `
 deploy` step also requires the Render deploy to finish `live` for the target commit (#197). The
 probe timeout is bounded via pyodbc's connection/query timeout and can be tuned with `--timeout`; it
 is not an HTTP endpoint and leaves `/_stcore/health` unchanged.
+
+Production dashboard logs follow the same rule: failed SQL/serving requests record only a
+sanitized category, operation context and correlation reference, never raw exception text or
+tracebacks; the public reference in the UI matches the server log line.
 
 ## 9. Rotating or correcting service secrets after creation
 

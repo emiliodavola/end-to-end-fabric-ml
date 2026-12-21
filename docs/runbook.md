@@ -675,7 +675,12 @@ items are:
 The ledger key is `(slice_id, service)`; statuses `pending|running|done|failed|missing|quarantined`;
 each simulated slot is 15 minutes wide (`scripts/replay.py` `DEFAULT_SLICE_MINUTES = 15`) and the
 replay ledger lease is 15 minutes (`DEFAULT_LEASE_MINUTES = 15`), a failed slice retries up to 3
-attempts and is then quarantined. The separate serving watermark lease in `forecast_watermark` is
+attempts and is then quarantined. While a slice is processing, `process_row` sends an
+ownership-guarded heartbeat (`renew_lease`/`renew_ledger`) that refreshes the row's `started_at`
+before each stage and mutation, so an active slice is not reclaimed when its original lease
+expires. The silver write rechecks that ownership before the delete and before the append: if
+another run reclaimed the row, the previous owner aborts instead of appending duplicate rows. The
+separate serving watermark lease in `forecast_watermark` is
 120 minutes (`src/fabric_forecast/watermark.py::DEFAULT_LEASE_MINUTES` and
 `Serve_Forecast.LEASE_MINUTES`). Gold is watermark-driven (only finalized hours, no zero-fill of the
 future), an empty pre-split slot is an empty slice, and the plan ends at `2026-09-01 02:45` so
@@ -959,7 +964,9 @@ The refreshed dashboard is read-only and keeps the forecast chart as the focal p
   85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
   delta vs a comparison origin. Actuals failures are classified (missing configuration, endpoint,
   authentication, missing table, no overlap) with distinct sanitized guidance and a reference id;
-  raw exception text and internal model/run identifiers are never rendered to visitors.
+  raw exception text and internal model/run identifiers are never rendered to visitors, and
+  server logs record only the sanitized failure category, operation context and the same
+  correlation reference, never raw exception text or tracebacks.
 - **Time alignment**: Fabric stores the timezone-aware `target_start_local`/`target_end_local`
   columns as UTC instants in the SQL endpoint, while `gold_demand_hourly.pickup_hour` is naive
   New York wall time. `scripts/dashboard.py` re-derives local times from
