@@ -637,11 +637,18 @@ def classify_exception(exc: BaseException) -> str:
 
 
 def safe_error(exc: BaseException, *, context: str) -> DashboardError:
-    """Log an exception server-side and return sanitized user guidance.
+    """Log a sanitized failure category and reference, then return user guidance.
+
+    Raw exception text and tracebacks are never logged because they can contain
+    SQL hosts, tenant or client identifiers, or credential detail. Only the
+    correlation reference, the failure category and a static operation context
+    are recorded so an operator can correlate the public reference with the
+    server log.
 
     Args:
-        exc: Caught exception.
-        context: Short internal description of the failed operation.
+        exc: Caught exception (inspected only for classification).
+        context: Static short description of the failed operation; never raw
+            exception text.
 
     Returns:
         The sanitized :class:`DashboardError` with a correlation reference.
@@ -653,7 +660,6 @@ def safe_error(exc: BaseException, *, context: str) -> DashboardError:
         reference,
         category,
         context,
-        exc_info=(type(exc), exc, exc.__traceback__),
     )
     message: str = f"{_CATEGORY_MESSAGES[category]} Reference: {reference}."
     return DashboardError(category=category, message=message, reference=reference)

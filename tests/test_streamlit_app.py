@@ -430,20 +430,31 @@ def test_classify_exception_distinguishes_failure_categories() -> None:
 def test_safe_error_sanitizes_ui_and_logs_reference(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """User guidance hides the raw exception while the server log keeps it.
+    """UI guidance and logs carry only a sanitized category and reference.
 
     Args:
         caplog: Pytest log capture fixture.
     """
     caplog.set_level(logging.ERROR, logger="fabric_forecast.dashboard")
-    error: Any = streamlit_app.safe_error(
-        RuntimeError("SECRET-INTERNAL-HOST login failed"), context="load predictions"
+    raw_message: str = (
+        "Login failed for server example.database.windows.net tenant "
+        "11111111-1111-1111-1111-111111111111 password=SECRET-INTERNAL-HOST"
     )
+    error: Any = streamlit_app.safe_error(RuntimeError(raw_message), context="load predictions")
     assert "SECRET-INTERNAL-HOST" not in error.message
+    assert "example.database.windows.net" not in error.message
     assert error.reference in error.message
     assert error.category == "authentication"
-    assert "SECRET-INTERNAL-HOST" in caplog.text
+    assert "SECRET-INTERNAL-HOST" not in caplog.text
+    assert "example.database.windows.net" not in caplog.text
+    assert "11111111-1111-1111-1111-111111111111" not in caplog.text
+    assert "RuntimeError" not in caplog.text
+    assert "Traceback" not in caplog.text
     assert error.reference in caplog.text
+    assert "category=authentication" in caplog.text
+    assert "context=load predictions" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    assert all(record.exc_text is None for record in caplog.records)
 
 
 def test_category_guidance_is_distinct() -> None:
@@ -482,6 +493,9 @@ app.main()
     assert rendered
     assert "SECRET-INTERNAL-HOST-DO-NOT-SHOW" not in rendered
     assert "Reference:" in rendered
+    assert "SECRET-INTERNAL-HOST-DO-NOT-SHOW" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "reference=" in caplog.text
 
 
 def test_series_rows_for_display_overlays_comparison_per_series() -> None:

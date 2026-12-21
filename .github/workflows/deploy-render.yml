@@ -196,7 +196,11 @@ jobs:
           deployed_commit="$(jq -r '.deploy.commit.id // .commit.id // empty' /tmp/render-deploy.json)"
           if [ -z "$deploy_id" ] || [ -z "$status" ]; then
             echo "::error::could not parse the Render deploy response"
-            cat /tmp/render-deploy.json
+            if jq -e 'type == "object"' /tmp/render-deploy.json >/dev/null 2>&1; then
+              echo "Response keys: $(jq -r 'keys | join(", ")' /tmp/render-deploy.json)"
+            else
+              echo "Response was not a JSON object; raw body not printed."
+            fi
             exit 1
           fi
           echo "status=${status}" >> "$GITHUB_OUTPUT"
@@ -235,9 +239,21 @@ jobs:
           DEPLOY_STARTED_AT: ${{ steps.deploy.outputs.started_at }}
         run: |
           set -euo pipefail
+          redact_render_logs() {
+            sed -E \
+              -e 's#https?://[^[:space:]]+#[redacted-url]#g' \
+              -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[redacted-email]/g' \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/[redacted-id]/g' \
+              -e 's/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(fabric\.microsoft\.com|database\.windows\.net|onrender\.com)/[redacted-host]/g' \
+              -e 's/srv-[A-Za-z0-9]+/[redacted-service]/g' \
+              -e 's/([Bb]earer[[:space:]]+)[A-Za-z0-9._~+/-]+=*/\1[redacted-token]/g' \
+              -e 's/([Ss]erver|[Hh]ost|[Dd]atabase|[Dd]ata [Ss]ource|[Uu]ser [Ii][Dd]|[Uu]id|[Pp]assword|[Pp]wd|[Ss]ecret|[Tt]oken|[Cc]lient[_ -]?[Ii][Dd]|[Cc]lient[_ -]?[Ss]ecret|[Tt]enant[_ -]?[Ii][Dd]|[Aa]ccess[Kk]ey|[Aa]pi[Kk]ey)([=:][[:space:]]*)[^;,[:space:]]+/\1\2[redacted]/g' \
+              -e 's/eyJ[A-Za-z0-9._-]+/[redacted-jwt]/g'
+          }
           line=""
+          logs=""
           for attempt in 1 2 3 4 5 6; do
-            logs="$(render logs -r "$SRV" --start "$DEPLOY_STARTED_AT" --limit 500 || true)"
+            logs="$(render logs -r "$SRV" --start "$DEPLOY_STARTED_AT" --limit 500 2>&1 || true)"
             line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | grep "commit=${COMMIT}" | tail -n 1 || true)"
             if [ -n "$line" ]; then
               break
@@ -245,20 +261,40 @@ jobs:
             sleep 5
           done
           if [ -z "$line" ]; then
-            printf '%s\n' "$logs"
+            total_lines="$(printf '%s\n' "$logs" | wc -l | tr -d ' ')"
+            readiness_lines="$(printf '%s\n' "$logs" | grep -c 'dashboard readiness ' || true)"
+            echo "::warning::Dashboard readiness line for commit ${COMMIT} was not found in ${total_lines} log lines (${readiness_lines} readiness lines); showing a redacted excerpt."
+            printf '%s\n' "$logs" | tail -n 40 | redact_render_logs | cut -c1-400
             echo "::error::Dashboard readiness probe log line for commit ${COMMIT} was not found"
             exit 1
           fi
-          echo "::notice::${line}"
+          safe_line="$(printf '%s\n' "$line" | redact_render_logs | cut -c1-400)"
+          echo "::notice::${safe_line}"
           if ! printf '%s\n' "$line" | grep -q 'status=ready category=ok'; then
-            echo "::error::Dashboard SQL readiness probe failed: ${line}"
+            echo "::error::Dashboard SQL readiness probe failed: ${safe_line}"
             exit 1
           fi
 
-      - name: Dump recent logs on failure
+      - name: Show redacted recent logs on failure
         if: failure()
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SRV: ${{ secrets.RENDER_SERVICE_ID }}
         run: |
-          render logs -r "$SRV" --start 30m --limit 200 || true
+          set -euo pipefail
+          redact_render_logs() {
+            sed -E \
+              -e 's#https?://[^[:space:]]+#[redacted-url]#g' \
+              -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[redacted-email]/g' \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/[redacted-id]/g' \
+              -e 's/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(fabric\.microsoft\.com|database\.windows\.net|onrender\.com)/[redacted-host]/g' \
+              -e 's/srv-[A-Za-z0-9]+/[redacted-service]/g' \
+              -e 's/([Bb]earer[[:space:]]+)[A-Za-z0-9._~+/-]+=*/\1[redacted-token]/g' \
+              -e 's/([Ss]erver|[Hh]ost|[Dd]atabase|[Dd]ata [Ss]ource|[Uu]ser [Ii][Dd]|[Uu]id|[Pp]assword|[Pp]wd|[Ss]ecret|[Tt]oken|[Cc]lient[_ -]?[Ii][Dd]|[Cc]lient[_ -]?[Ss]ecret|[Tt]enant[_ -]?[Ii][Dd]|[Aa]ccess[Kk]ey|[Aa]pi[Kk]ey)([=:][[:space:]]*)[^;,[:space:]]+/\1\2[redacted]/g' \
+              -e 's/eyJ[A-Za-z0-9._-]+/[redacted-jwt]/g'
+          }
+          raw="$RUNNER_TEMP/render-failure-logs.raw"
+          render logs -r "$SRV" --start 30m --limit 200 > "$raw" 2>&1 || true
+          total_lines="$(wc -l < "$raw" | tr -d ' ')"
+          echo "::notice::Recent Render logs redacted and truncated to the last 40 of ${total_lines} lines; full logs remain in the Render dashboard."
+          tail -n 40 "$raw" | redact_render_logs | cut -c1-400

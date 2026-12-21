@@ -460,7 +460,7 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     assert deploy["env"]["SRV"] == "${{ secrets.RENDER_SERVICE_ID }}"
     assert deploy["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     failure_logs: dict[str, Any] = next(
-        step for step in steps if "Dump recent logs" in str(step.get("name", ""))
+        step for step in steps if "recent logs" in str(step.get("name", "")).lower()
     )
     assert failure_logs["if"] == "failure()"
     assert 'render logs -r "$SRV"' in str(failure_logs["run"])
@@ -528,10 +528,54 @@ def test_deploy_workflow_verifies_dashboard_readiness() -> None:
     assert 'grep "commit=${COMMIT}"' in readiness_run
     assert "dashboard readiness" in readiness_run
     assert "status=ready category=ok" in readiness_run
+    assert "redact_render_logs" in readiness_run
+    assert "tail -n 40" in readiness_run
+    assert "cut -c1-400" in readiness_run
+    assert "printf '%s\\n' \"$logs\"\n" not in readiness_run
     assert readiness_step["env"]["DEPLOY_STARTED_AT"] == "${{ steps.deploy.outputs.started_at }}"
     assert readiness_step["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     assert "healthCheckPath" in (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "/_stcore/health" in (ROOT / "render.yaml").read_text(encoding="utf-8")
+
+
+def test_deploy_workflow_redacts_failure_logs_and_never_dumps_raw_output() -> None:
+    """Public failure steps print bounded redacted excerpts, never raw Render logs."""
+    workflow: dict[str, Any] = _render_workflow()
+    deploy_steps: list[dict[str, Any]] = list(workflow["jobs"]["deploy"]["steps"])
+    readiness_step: dict[str, Any] = next(
+        step for step in deploy_steps if "readiness" in str(step.get("name", "")).lower()
+    )
+    failure_step: dict[str, Any] = next(
+        step for step in deploy_steps if "recent logs" in str(step.get("name", "")).lower()
+    )
+    deploy_step: dict[str, Any] = next(
+        step for step in deploy_steps if str(step.get("name", "")) == "Trigger Render deploy"
+    )
+    deploy_run: str = str(deploy_step["run"])
+    assert "cat /tmp/render-deploy.json" not in deploy_run
+    assert "raw body not printed" in deploy_run
+    for step in (readiness_step, failure_step):
+        run: str = str(step["run"])
+        assert "redact_render_logs()" in run
+        assert "sed -E" in run
+        assert "tail -n 40" in run
+        assert "cut -c1-400" in run
+        assert "[redacted-url]" in run
+        assert "[redacted-email]" in run
+        assert "[redacted-id]" in run
+        assert "[redacted-host]" in run
+        assert "[redacted-service]" in run
+        assert "[redacted-token]" in run
+        assert "[redacted-jwt]" in run
+        assert "render logs" in run
+    readiness_run: str = str(readiness_step["run"])
+    assert "| tail -n 40 | redact_render_logs | cut -c1-400" in readiness_run
+    assert "grep 'dashboard readiness ' | grep \"commit=${COMMIT}\"" in readiness_run
+    failure_step_run: str = str(failure_step["run"])
+    assert 'render logs -r "$SRV" --start 30m --limit 200 > "$raw" 2>&1 || true' in failure_step_run
+    assert 'tail -n 40 "$raw" | redact_render_logs | cut -c1-400' in failure_step_run
+    assert "cat " not in failure_step_run
+    assert "Render dashboard" in failure_step_run
 
 
 def test_render_docs_describe_the_readiness_probe() -> None:
@@ -556,7 +600,7 @@ def test_deploy_workflow_resolves_render_workspace_before_reading_logs() -> None
         index for index, name in enumerate(names) if "readiness" in name.lower()
     )
     failure_logs_index: int = next(
-        index for index, name in enumerate(names) if "Dump recent logs" in name
+        index for index, name in enumerate(names) if "recent logs" in name.lower()
     )
     assert resolve_index < readiness_index < failure_logs_index
     resolve: dict[str, Any] = steps[resolve_index]
