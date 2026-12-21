@@ -91,7 +91,7 @@ jobs:
           allowed=false
           is_deployable() {
             case "$1" in
-              app/*|scripts/dashboard.py|src/fabric_forecast/*|Dockerfile|.dockerignore|render.yaml|.streamlit/config.toml|pyproject.toml|uv.lock|.github/workflows/deploy-render.yml)
+              app/**|scripts/dashboard.py|src/fabric_forecast/**|Dockerfile|.dockerignore|render.yaml|.streamlit/config.toml|pyproject.toml|uv.lock|.github/workflows/deploy-render.yml)
                 return 0 ;;
               *) return 1 ;;
             esac

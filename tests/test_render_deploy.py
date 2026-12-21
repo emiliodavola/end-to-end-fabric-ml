@@ -119,6 +119,43 @@ def _dockerignore_excludes(patterns: list[str], relative_path: str) -> bool:
     return excluded
 
 
+def _deployable_patterns() -> list[str]:
+    """Return the path patterns from the workflow's ``is_deployable`` case branch.
+
+    Returns:
+        Component glob patterns in the order the workflow lists them.
+    """
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = list(workflow["jobs"]["gate"]["steps"])
+    decide: dict[str, Any] = next(
+        step for step in steps if "Decide whether" in str(step.get("name", ""))
+    )
+    run: str = str(decide["run"])
+    match: re.Match[str] | None = re.search(
+        r'is_deployable\(\)\s*\{\s*case "\$1" in\s*\n\s*([^\n)]+)\)',
+        run,
+    )
+    assert match is not None
+    return [pattern.strip() for pattern in match.group(1).split("|")]
+
+
+def _deployable_path(path: str, patterns: list[str]) -> bool:
+    """Return whether a changed path matches one of the deployable patterns.
+
+    Args:
+        path: POSIX repository-relative path.
+        patterns: Component glob patterns from the workflow's case branch.
+
+    Returns:
+        ``True`` when any pattern covers the whole path.
+    """
+    path_parts: list[str] = [part for part in path.split("/") if part]
+    return any(
+        _glob_matches([part for part in pattern.split("/") if part], path_parts)
+        for pattern in patterns
+    )
+
+
 def test_render_blueprint_declares_free_docker_service() -> None:
     """The Blueprint declares a free Docker web service with a Streamlit health check."""
     service: dict[str, Any] = _render_service()
@@ -471,9 +508,9 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
     assert 'if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]' in run
     assert "git diff --name-only" in run
     for pattern in (
-        "app/*",
+        "app/**",
         "scripts/dashboard.py",
-        "src/fabric_forecast/*",
+        "src/fabric_forecast/**",
         "Dockerfile",
         ".dockerignore",
         "render.yaml",
@@ -483,6 +520,48 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
         ".github/workflows/deploy-render.yml",
     ):
         assert pattern in run
+
+
+def test_deployable_paths_include_shared_package_and_image_runtime() -> None:
+    """Shared-library and every other image runtime path trigger the Render deploy."""
+    patterns: list[str] = _deployable_patterns()
+    assert "src/fabric_forecast/**" in patterns
+    assert "app/**" in patterns
+    for path in (
+        "app/streamlit_app.py",
+        "app/readiness.py",
+        "app/nested/helper.py",
+        "scripts/dashboard.py",
+        "src/fabric_forecast/intervals.py",
+        "src/fabric_forecast/atomic_io.py",
+        "src/fabric_forecast/nested/module.py",
+        ".streamlit/config.toml",
+        "pyproject.toml",
+        "uv.lock",
+        "Dockerfile",
+        ".dockerignore",
+        "render.yaml",
+        ".github/workflows/deploy-render.yml",
+    ):
+        assert _deployable_path(path, patterns), path
+
+
+def test_deployable_paths_exclude_non_runtime_files() -> None:
+    """Documentation, tests, Fabric definitions and unrelated scripts stay excluded."""
+    patterns: list[str] = _deployable_patterns()
+    for path in (
+        "docs/runbook.md",
+        "docs/render-deployment.md",
+        "tests/test_render_deploy.py",
+        "odd/tasks/bug-sweep-2026-12.md",
+        "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py",
+        "conf/ingest.json",
+        "scripts/status.py",
+        ".github/workflows/ci.yml",
+        "README.md",
+        "AGENTS.md",
+    ):
+        assert not _deployable_path(path, patterns), path
 
 
 def test_deploy_workflow_skips_a_commit_superseded_on_main() -> None:
