@@ -337,8 +337,13 @@ uv run fab mkdir "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse"  
 
 `ws_analytics_dev` is a separate consumer workspace that reads `lh_gold` by four-part reference,
 without copying data. Its lakehouse is `ml/lh_analytics` (schema-enabled, for ML artifacts only;
-gold facts stay in `lh_gold`). The analytics notebooks are self-contained and the generated
-`fabric/analytics/parameter.yml` is the only deployment input.
+gold facts stay in `lh_gold`). The analytics notebooks are thin shared-wheel callers: each attaches
+`Forecast_Environment` (Runtime 2.0 with the pinned Nixtla stack and the built `fabric_forecast`
+wheel) and imports the shared library, and the consumer needs `conf/forecast.json` uploaded to
+`lh_analytics/Files/_config/forecast.json`. The generated `fabric/analytics/parameter.yml`
+rewrites each notebook's `environmentId`/`workspaceId`, so publish the Environment before the
+notebooks. The five notebooks are `Analytics_Smoke`, `Validate_Analytics`, `Train_Forecast`,
+`Serve_Forecast` and `Monitor_Forecast`.
 
 ```powershell
 # Provision the workspace, the ml/ops folders, ml/lh_analytics, ml/registry and the parameter file.

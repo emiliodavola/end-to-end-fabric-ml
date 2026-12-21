@@ -138,7 +138,11 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
     """Removed drift claims do not return to the current-state docs."""
     checks: dict[str, tuple[str, ...]] = {
         "README.md": ("remote deploy pending", "dashboard hosting (Render"),
-        "docs/runbook.md": ("local today",),
+        "docs/runbook.md": (
+            "local today",
+            "analytics notebooks are self-contained",
+            "smoke, validation, training and serving",
+        ),
         "docs/fabric-item-deployment.md": (
             "Monitoring (D10) and the August replay (D9) follow",
             "scopes the rules to `Train_Forecast` and `Serve_Forecast`",
@@ -190,6 +194,28 @@ def test_setup_docs_publish_environments_before_notebooks() -> None:
     assert readme.index("just deploy analytics Environment") < readme.index(
         "just deploy analytics Notebook"
     )
+
+
+def test_analytics_consumer_docs_describe_shared_environment() -> None:
+    """Analytics docs describe thin shared-wheel callers and the monitoring notebook."""
+    section: str = _normalized(
+        _read("docs/runbook.md")
+        .split("## Analytics consumer workspace (D33)", 1)[1]
+        .split("## Forecast Environment (Runtime 2.0)", 1)[0]
+    )
+    assert "thin shared-wheel callers" in section
+    assert "Forecast_Environment" in section
+    assert "Files/_config/forecast.json" in section
+    assert "self-contained" not in section
+    notebooks: tuple[str, ...] = (
+        "Analytics_Smoke",
+        "Validate_Analytics",
+        "Train_Forecast",
+        "Serve_Forecast",
+        "Monitor_Forecast",
+    )
+    for notebook in notebooks:
+        assert notebook in section, notebook
 
 
 def test_current_state_dates_and_claims_are_current() -> None:
