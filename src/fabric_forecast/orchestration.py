@@ -675,6 +675,29 @@ def write_summary_json(path: str, payload: Mapping[str, Any]) -> None:
     atomic_write_json(path, dict(payload), indent=2)
 
 
+def _monitoring_rows(
+    predictions: pd.DataFrame,
+    actuals: pd.DataFrame,
+) -> pd.DataFrame:
+    """Merge predictions and realized actuals into cross-sectional hourly rows.
+
+    Args:
+        predictions: Rows with ``unique_id``, ``ds`` and ``y_hat``.
+        actuals: Rows with ``unique_id``, ``ds`` and ``y``.
+
+    Returns:
+        Cross-sectional rows with ``series``, ``level``, ``ds``, ``y`` and ``y_hat``.
+    """
+    columns: list[str] = ["unique_id", "ds", "y_hat"]
+    merged: pd.DataFrame = predictions.loc[:, columns].merge(
+        actuals.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+    )
+    merged = cross_sectional_frame(merged, value_cols=("y", "y_hat"))
+    merged = merged.rename(columns={"unique_id": "series"})
+    merged["level"] = "hour"
+    return merged
+
+
 def monitoring_windows(
     predictions: pd.DataFrame,
     actuals: pd.DataFrame,
@@ -690,13 +713,7 @@ def monitoring_windows(
     Returns:
         Per-series windows from :func:`window_relative_error`.
     """
-    columns: list[str] = ["unique_id", "ds", "y_hat"]
-    merged: pd.DataFrame = predictions.loc[:, columns].merge(
-        actuals.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
-    )
-    merged = cross_sectional_frame(merged, value_cols=("y", "y_hat"))
-    merged = merged.rename(columns={"unique_id": "series"})
-    merged["level"] = "hour"
+    merged: pd.DataFrame = _monitoring_rows(predictions, actuals)
     merged = merged.merge(
         baseline_source.loc[:, ["series", "ds", "y_lag7"]],
         on=["series", "ds"],
@@ -1262,10 +1279,14 @@ def evaluate_august_holdout(
                 )
                 champion_r = aggregate_r_k(champion_rows)
                 challenger_losses: pd.Series = window_loss_series(
-                    window_mean_absolute_error(challenger_rows)
+                    window_mean_absolute_error(
+                        _monitoring_rows(challenger_walk.predictions, august_actuals)
+                    )
                 )
                 champion_losses: pd.Series = window_loss_series(
-                    window_mean_absolute_error(champion_rows)
+                    window_mean_absolute_error(
+                        _monitoring_rows(serving_walk.predictions, august_actuals)
+                    )
                 )
                 common: pd.Index = challenger_losses.index.intersection(champion_losses.index)
                 if len(common) >= 2:
@@ -1277,6 +1298,7 @@ def evaluate_august_holdout(
                 tag_version(
                     client, registered_model, version, "champion_guard_error", str(guard_error)
                 )
+                raise
         august_metrics = {"status": "ok", **challenger_walk.metrics}
         with logger.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
             logger.log_metrics(challenger_walk.metrics)

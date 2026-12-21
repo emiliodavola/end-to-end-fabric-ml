@@ -41,6 +41,7 @@ from fabric_forecast.orchestration import (
     load_serving_calibration,
     load_serving_identity,
     load_summary_json,
+    monitoring_windows,
     persist_interval_artifacts,
     register_champion,
     run_selection,
@@ -1830,6 +1831,243 @@ def test_evaluate_august_holdout_carries_dst_flags_to_the_walk_forward() -> None
     actuals: pd.DataFrame = captured["actuals"]
     assert list(actuals.columns) == ["unique_id", "ds", "y"]
     assert not bool(((actuals["unique_id"] == "yellow") & (actuals["ds"] == flagged_ds)).any())
+
+
+def august_baseline_source(raw_series: pd.DataFrame) -> pd.DataFrame:
+    """Build the lag-7 baseline source used by the August monitoring windows.
+
+    Args:
+        raw_series: Full hourly channel frame with ``unique_id``, ``ds`` and ``y``.
+
+    Returns:
+        Cross-sectional history with ``series``, ``ds`` and ``y_lag7``.
+    """
+    history: pd.DataFrame = filter_for_metrics(raw_series)
+    history = cross_sectional_frame(
+        history.loc[:, ["unique_id", "ds", "y"]], value_cols=("y",)
+    ).rename(columns={"unique_id": "series"})
+    return attach_lag7_baseline(history)
+
+
+def test_evaluate_august_holdout_promotes_with_numeric_dm_pvalue() -> None:
+    """A challenger beating the champion by margin gets a numeric DM p-value and promotes."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    serving_uri: str = "models:/demand/4"
+    serving_model: Any = SimpleNamespace(models_={"serving_model": object()})
+    flavor: FakeFlavor = FakeFlavor(loaded_models={serving_uri: serving_model})
+    offsets: dict[str, float] = {"model_model": 1.0, "serving_model": 10.0}
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Return offset predictions on the realized August frame.
+
+        Args:
+            model: Fitted model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result with predictions and metrics.
+        """
+        del model, frame, config_arg
+        predictions: pd.DataFrame = august.loc[:, ["unique_id", "ds", "y"]].copy()
+        predictions["y_hat"] = predictions["y"] + offsets[model_name]
+        return SimpleNamespace(predictions=predictions, metrics={"august_mase_mean": 0.5})
+
+    holdout: Any = evaluate_august_holdout(
+        raw_series,
+        train_and_val,
+        baseline_source,
+        config,
+        make_champion("model"),
+        champion_name="model_model",
+        scheme_name="A",
+        best_scheme_name="A",
+        best_family="good",
+        candidate_uri="models:/demand/5",
+        serving_block={"model_uri": serving_uri, "registered_version": 4},
+        version=5,
+        logger=logger,
+        client=client,
+        flavor=flavor,
+        registered_model="demand",
+        walk_forward_fn=walk_forward_fn,
+    )
+    assert holdout.holdout_available is True
+    assert holdout.challenger_r is not None
+    assert holdout.champion_r is not None
+    assert holdout.challenger_r < 0.8 * holdout.champion_r
+    assert holdout.dm_pvalue is not None
+    assert isinstance(holdout.dm_pvalue, float)
+    assert holdout.dm_pvalue < 0.05
+    assert flavor.loaded_uris == [serving_uri]
+    assert not any(key == "champion_guard_error" for _, key, _ in client.tags)
+    now: datetime = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    outcome: Any = apply_promotion_guard(
+        previous_summary={
+            "champion": {"model_uri": serving_uri, "registered_version": 4},
+            "promotion": {"promoted_at": "2026-01-01T00:00:00+00:00"},
+        },
+        candidate_block={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "bottom_up",
+            "selected_configuration": {},
+            "final_refit_source": "selected_configuration",
+            "model": "model_model",
+            "weekly_lag": True,
+            "candidate_used": False,
+            "model_uri": "models:/demand/5",
+            "registered_version": 5,
+            "run_id": "run-1",
+            "val_r": 0.8,
+        },
+        candidate_uri="models:/demand/5",
+        challenger_r=holdout.challenger_r,
+        champion_r=holdout.champion_r,
+        dm_pvalue=holdout.dm_pvalue,
+        interval_gates={"passed": True},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.decision.reason == "promoted"
+    assert outcome.promotion["dm_pvalue"] is not None
+    assert float(outcome.promotion["dm_pvalue"]) == holdout.dm_pvalue
+    assert client.aliases == [("demand", "champion", 5)]
+
+
+def test_evaluate_august_holdout_surfaces_guard_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A guard computation error is tagged and propagated instead of retaining silently.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    serving_uri: str = "models:/demand/4"
+    serving_model: Any = SimpleNamespace(models_={"serving_model": object()})
+    flavor: FakeFlavor = FakeFlavor(loaded_models={serving_uri: serving_model})
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Return predictions on the realized August frame.
+
+        Args:
+            model: Fitted model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result with predictions and metrics.
+        """
+        del model, frame, config_arg, model_name
+        predictions: pd.DataFrame = august.loc[:, ["unique_id", "ds", "y"]].copy()
+        predictions["y_hat"] = predictions["y"] + 1.0
+        return SimpleNamespace(predictions=predictions, metrics={"august_mase_mean": 0.5})
+
+    def failing_losses(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Raise a synthetic guard computation failure.
+
+        Args:
+            *args: Positional loss arguments.
+            **kwargs: Keyword loss arguments.
+
+        Returns:
+            Never returns; the function always raises.
+
+        Raises:
+            RuntimeError: Always, to prove guard failures propagate.
+        """
+        del args, kwargs
+        raise RuntimeError("loss computation failed")
+
+    monkeypatch.setattr("fabric_forecast.orchestration.window_mean_absolute_error", failing_losses)
+    with pytest.raises(RuntimeError, match="loss computation failed"):
+        evaluate_august_holdout(
+            raw_series,
+            train_and_val,
+            baseline_source,
+            config,
+            make_champion("model"),
+            champion_name="model_model",
+            scheme_name="A",
+            best_scheme_name="A",
+            best_family="good",
+            candidate_uri="models:/demand/5",
+            serving_block={"model_uri": serving_uri, "registered_version": 4},
+            version=5,
+            logger=logger,
+            client=client,
+            flavor=flavor,
+            registered_model="demand",
+            walk_forward_fn=walk_forward_fn,
+        )
+    assert (5, "champion_guard_error", "loss computation failed") in client.tags
+
+
+def test_monitoring_windows_keeps_complete_relative_error_windows() -> None:
+    """The shared monitoring window builder still emits complete R_k windows."""
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    august_actuals: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") == "2026-03", ["unique_id", "ds", "y"]
+    ].copy()
+    predictions: pd.DataFrame = august_actuals.loc[:, ["unique_id", "ds"]].assign(
+        y_hat=august_actuals["y"] + 1.0
+    )
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    windows: pd.DataFrame = monitoring_windows(predictions, august_actuals, baseline_source)
+    assert list(windows.columns) == [
+        "series",
+        "level",
+        "window_start",
+        "hours",
+        "actual",
+        "predicted",
+        "baseline",
+        "r_k",
+        "complete",
+    ]
+    complete: pd.DataFrame = windows.loc[windows["complete"].astype(bool)]
+    assert not complete.empty
+    assert set(complete["series"]) == {"total", *SERVICES}
+    assert bool((complete["hours"] == 24).all())
+    assert bool((complete["r_k"] > 0.0).all())
 
 
 def test_apply_promotion_guard_promotes_and_archives_the_previous_champion() -> None:
