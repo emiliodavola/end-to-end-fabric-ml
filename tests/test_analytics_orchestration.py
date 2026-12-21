@@ -37,6 +37,7 @@ from fabric_forecast.orchestration import (
     load_interval_residuals,
     load_monitoring_actuals,
     load_monitoring_baseline,
+    load_monitoring_data_through,
     load_monitoring_predictions,
     load_serving_calibration,
     load_serving_identity,
@@ -44,6 +45,7 @@ from fabric_forecast.orchestration import (
     monitoring_windows,
     persist_interval_artifacts,
     register_champion,
+    run_monitor_forecast,
     run_selection,
     select_serving_configuration,
     serving_identity,
@@ -2545,6 +2547,7 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
         spark,
         table="gold_predictions",
         lookback_days=35,
+        data_through=max_time,
     )
     assert loaded.cutoff == cutoff
     predictions: pd.DataFrame = loaded.predictions
@@ -2556,15 +2559,146 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
     assert calls[0][0] == "filter"
     assert "level = 'hour'" in calls[0][1]
     assert "variant = 'reconciled'" in calls[0][1]
-    assert calls[1][0] == "agg"
-    assert calls[2][0] == "collect"
-    filter_clauses: list[str] = split_conditions(calls[3][1])
+    filter_clauses: list[str] = split_conditions(calls[1][1])
     assert any("series IN" in clause for clause in filter_clauses)
     assert any(
         "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
     )
-    assert calls[4] == ("select", ("series", "target_start_utc", "origin", "y_hat"))
-    assert calls[5][0] == "toPandas"
+    assert calls[2] == ("select", ("series", "target_start_utc", "origin", "y_hat"))
+    assert calls[3][0] == "toPandas"
+
+
+def test_load_monitoring_predictions_anchors_cutoff_to_data_through() -> None:
+    """The cutoff anchors to the finalized actual hour, not the future forecast horizon."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    horizon_end: pd.Timestamp = data_through + timedelta(hours=672)
+    kept_time: pd.Timestamp = data_through - timedelta(days=20)
+    old_time: pd.Timestamp = data_through - timedelta(days=36)
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "yellow"],
+            "level": ["hour", "hour", "hour"],
+            "variant": ["reconciled", "reconciled", "reconciled"],
+            "target_start_utc": [old_time, kept_time, horizon_end],
+            "origin": [data_through, data_through, data_through],
+            "y_hat": [1.0, 2.0, 3.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_predictions": frame})
+    loaded: Any = load_monitoring_predictions(
+        spark,
+        table="gold_predictions",
+        lookback_days=35,
+        data_through=data_through,
+    )
+    assert loaded.cutoff == data_through - timedelta(days=35)
+    predictions: pd.DataFrame = loaded.predictions
+    assert predictions["ds"].tolist() == [kept_time, horizon_end]
+    assert predictions["y_hat"].tolist() == [2.0, 3.0]
+    filter_clauses: list[str] = split_conditions(spark.read.calls[1][1])
+    assert any(
+        "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
+    )
+
+
+def test_load_monitoring_data_through_reads_latest_finalized_hour() -> None:
+    """The anchor is the maximum finalized local pickup_hour converted to UTC."""
+    rows: pd.DataFrame = pd.DataFrame(
+        {
+            "service": ["yellow", "yellow", "green", "total"],
+            "pickup_hour": [
+                pd.Timestamp("2026-08-01 10:00"),
+                pd.Timestamp("2026-08-01 11:00"),
+                pd.Timestamp("2026-08-01 09:00"),
+                pd.Timestamp("2026-08-01 12:00"),
+            ],
+            "trips": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_demand_hourly": rows})
+    data_through: Any = load_monitoring_data_through(spark, table="gold_demand_hourly")
+    assert data_through == pd.Timestamp("2026-08-01 15:00", tz="UTC")
+    assert spark.read.calls[0][0] == "filter"
+    assert "service IN" in spark.read.calls[0][1]
+    assert spark.read.calls[1] == ("agg", {"pickup_hour": "max"})
+
+
+def test_run_monitor_forecast_anchors_lookback_to_finalized_actuals(tmp_path: Path) -> None:
+    """The monitoring run anchors its Spark cutoff to the latest finalized actual hour.
+
+    Args:
+        tmp_path: Temporary directory for the summary files.
+    """
+    local_times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=42 * 24, freq="h")
+    gold: pd.DataFrame = pd.DataFrame(
+        {
+            "service": "yellow",
+            "pickup_hour": local_times,
+            "trips": [100.0 + float(step) * 0.01 for step in range(len(local_times))],
+        }
+    )
+    actual_utc: pd.DatetimeIndex = local_times.tz_localize("America/New_York").tz_convert("UTC")
+    data_through: pd.Timestamp = pd.Timestamp(actual_utc[-1])
+    horizon: pd.DatetimeIndex = pd.date_range(
+        data_through + timedelta(hours=1), periods=672, freq="h", tz="UTC"
+    )
+    prediction_times: pd.DatetimeIndex = actual_utc.append(horizon)
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "level": "hour",
+            "variant": "reconciled",
+            "target_start_utc": prediction_times,
+            "origin": data_through,
+            "y_hat": [100.0] * len(prediction_times),
+        }
+    )
+    baseline: pd.DataFrame = pd.DataFrame(
+        {"registered_version": ["5"], "series": ["yellow"], "r0": [1.0]}
+    )
+    hourly_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+    spark: FakeSpark = FakeSpark(
+        {
+            hourly_table: gold,
+            "gold_predictions": predictions,
+            "forecast_monitoring_baseline": baseline,
+        }
+    )
+    result_dir: Path = tmp_path / "monitor"
+    result_dir.mkdir()
+    summary_path: Path = tmp_path / "train_summary.json"
+    write_summary_json(
+        str(summary_path),
+        {"champion": {"registered_version": "5", "model_uri": "models:/demand/5"}},
+    )
+    summary: dict[str, Any] = run_monitor_forecast(
+        spark,
+        monitoring_schema=None,
+        lookback_days=35,
+        delta=0.2,
+        consecutive=3,
+        hourly_table=hourly_table,
+        predictions_table="gold_predictions",
+        monitoring_table="gold_monitoring",
+        baseline_table="forecast_monitoring_baseline",
+        train_summary_path=str(summary_path),
+        result_dir=str(result_dir),
+        now=datetime(2026, 9, 13, tzinfo=UTC),
+        run_id="run-1",
+        finished_at=datetime(2026, 9, 13, tzinfo=UTC),
+    )
+    cutoff: pd.Timestamp = data_through - timedelta(days=35)
+    prediction_filters: list[str] = [
+        call[1]
+        for call in spark.read.calls
+        if call[0] == "filter" and "target_start_utc >= TIMESTAMP" in call[1]
+    ]
+    assert len(prediction_filters) == 1
+    assert f"TIMESTAMP '{cutoff.strftime('%Y-%m-%d %H:%M:%S')}'" in prediction_filters[0]
+    assert summary["status"] == "ok"
+    assert summary["windows"] == 36
+    written: pd.DataFrame = spark.writes[0]["rows"]
+    assert int(written["complete"].sum()) == 34
 
 
 def test_load_monitoring_actuals_pushes_cutoff_and_service_filters() -> None:
@@ -2675,6 +2809,74 @@ def test_evaluate_monitoring_run_scores_latest_windows_and_retrain() -> None:
     assert (evaluation.table["run_id"] == "run-1").all()
     assert (evaluation.table["model_uri"] == "models:/demand@champion").all()
     assert evaluation.predictions["ds"].min() == times[168]
+
+
+def test_evaluate_monitoring_run_anchors_lookback_to_finalized_actuals() -> None:
+    """Future predictions beyond the finalized hour do not shorten the realized lookback."""
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=42 * 24, freq="h", tz="UTC")
+    actual: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": times,
+            "y": [100.0 + float(step) * 0.01 for step in range(len(times))],
+        }
+    )
+    baseline_source: pd.DataFrame = attach_lag7_baseline(actual)
+    horizon: pd.DatetimeIndex = pd.date_range(
+        times[-1] + timedelta(hours=1), periods=672, freq="h", tz="UTC"
+    )
+    prediction_times: pd.DatetimeIndex = times.append(horizon)
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": prediction_times,
+            "y_hat": [100.0] * len(prediction_times),
+        }
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=datetime(2026, 9, 13, tzinfo=UTC),
+    )
+    expected_cutoff: pd.Timestamp = pd.Timestamp(times[-1]) - timedelta(days=35)
+    assert evaluation.predictions["ds"].min() == expected_cutoff
+    assert evaluation.predictions["ds"].max() == pd.Timestamp(horizon[-1])
+    assert int(evaluation.evaluated["complete"].sum()) == 35
+
+
+def test_evaluate_monitoring_run_keeps_configured_lookback_without_future_horizon() -> None:
+    """When predictions end at the finalized hour, the configured lookback still applies."""
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=40 * 24, freq="h", tz="UTC")
+    actual: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": times,
+            "y": [100.0 + float(step) * 0.01 for step in range(len(times))],
+        }
+    )
+    baseline_source: pd.DataFrame = attach_lag7_baseline(actual)
+    predictions: pd.DataFrame = actual.loc[:, ["series", "ds", "y"]].assign(
+        y_hat=lambda frame: frame["y"] + 1.0
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions.loc[:, ["series", "ds", "y_hat"]],
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=datetime(2026, 9, 10, tzinfo=UTC),
+    )
+    expected_cutoff: pd.Timestamp = pd.Timestamp(times[-1]) - timedelta(days=35)
+    assert evaluation.predictions["ds"].min() == expected_cutoff
 
 
 def test_monitoring_summary_builders_preserve_statuses() -> None:

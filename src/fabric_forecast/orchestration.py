@@ -1924,39 +1924,79 @@ def load_serving_identity(path: str) -> ServingIdentity:
     return serving_identity(load_summary_json(path))
 
 
+def load_monitoring_data_through(
+    spark: SparkLike,
+    *,
+    table: str,
+    services: Sequence[str] = SERVICES,
+) -> pd.Timestamp | None:
+    """Read the latest finalized actual hour from the gold hourly table.
+
+    The timestamp is the maximum ``pickup_hour`` (naive New York local wall
+    time) across the monitored services converted to UTC. It anchors the
+    monitoring lookback so a future forecast horizon cannot shorten the window
+    of realized hours.
+
+    Args:
+        spark: Spark session adapter.
+        table: Gold hourly demand table.
+        services: Channel series identifiers.
+
+    Returns:
+        The latest finalized UTC hour, or ``None`` when the table is absent or
+        has no finalized rows.
+    """
+    if not spark.catalog.tableExists(table):
+        return None
+    services_sql: str = ", ".join(sql_literal(service) for service in services)
+    base: Any = spark.read.table(table).filter(f"service IN ({services_sql})")
+    rows: list[Any] = base.agg({"pickup_hour": "max"}).collect()
+    if not rows or rows[0][0] is None or bool(pd.isna(rows[0][0])):
+        return None
+    local: pd.Timestamp = pd.Timestamp(rows[0][0])
+    if local.tzinfo is None:
+        local = local.tz_localize(NEW_YORK_TIMEZONE, ambiguous=True, nonexistent="shift_forward")
+    return local.tz_convert("UTC")
+
+
 def load_monitoring_predictions(
     spark: SparkLike,
     *,
     table: str,
     lookback_days: int,
+    data_through: pd.Timestamp | None,
     services: Sequence[str] = SERVICES,
 ) -> LoadedPredictions:
     """Load hourly reconciled predictions with the lookback cutoff in Spark.
 
-    The Spark filter applies the level/variant predicates, the required series
-    list and the ``target_start_utc >= max - lookback_days`` cutoff; only the
-    four prediction columns are collected before latest-origin selection.
+    The cutoff is anchored to the latest finalized actual hour (``data_through``)
+    instead of the maximum predicted target, so a full future forecast horizon
+    does not shorten the realized lookback window. The Spark filter applies the
+    level/variant predicates, the required series list and the
+    ``target_start_utc >= data_through - lookback_days`` cutoff; only the four
+    prediction columns are collected before latest-origin selection.
 
     Args:
         spark: Spark session adapter.
         table: Predictions table.
         lookback_days: Lookback window in days.
+        data_through: Latest finalized actual hour in UTC used to anchor the
+            cutoff; ``None`` when no finalized actual hour is available.
         services: Channel series identifiers.
 
     Returns:
         The latest-origin predictions and the UTC cutoff applied.
     """
     empty: pd.DataFrame = pd.DataFrame(columns=["series", "ds", "y_hat"])
+    if data_through is None:
+        return LoadedPredictions(predictions=empty, cutoff=None)
+    anchor: pd.Timestamp = pd.Timestamp(data_through)
+    if anchor.tzinfo is None:
+        anchor = anchor.tz_localize("UTC")
+    cutoff: pd.Timestamp = anchor - timedelta(days=lookback_days)
     if not spark.catalog.tableExists(table):
-        return LoadedPredictions(predictions=empty, cutoff=None)
+        return LoadedPredictions(predictions=empty, cutoff=cutoff)
     base: Any = spark.read.table(table).where("level = 'hour' AND variant = 'reconciled'")
-    rows: list[Any] = base.agg({"target_start_utc": "max"}).collect()
-    if not rows or rows[0][0] is None or bool(pd.isna(rows[0][0])):
-        return LoadedPredictions(predictions=empty, cutoff=None)
-    max_ts: pd.Timestamp = pd.Timestamp(rows[0][0])
-    if max_ts.tzinfo is None:
-        max_ts = max_ts.tz_localize("UTC")
-    cutoff: pd.Timestamp = max_ts - timedelta(days=lookback_days)
     services_sql: str = ", ".join(sql_literal(service) for service in services)
     predicate: str = (
         f"series IN ({services_sql}) AND target_start_utc >= TIMESTAMP '{sql_timestamp(cutoff)}'"
@@ -2061,6 +2101,10 @@ def evaluate_monitoring_run(
 ) -> MonitoringEvaluation:
     """Build the monitored windows, alert evaluation and monitoring table.
 
+    The lookback cutoff is anchored to the latest finalized actual hour
+    (``actuals["ds"].max()``) instead of the maximum predicted target, so a
+    future forecast horizon does not shorten the realized lookback window.
+
     Args:
         predictions: Predictions after the Spark cutoff.
         actuals: Finalized actual rows.
@@ -2075,8 +2119,12 @@ def evaluate_monitoring_run(
     Returns:
         The filtered predictions, windows, evaluated rows, table and decision.
     """
-    cutoff: pd.Timestamp = pd.Timestamp(predictions["ds"].max() - timedelta(days=lookback_days))
-    filtered_predictions: pd.DataFrame = predictions.loc[predictions["ds"] >= cutoff].copy()
+    if actuals.empty:
+        filtered_predictions: pd.DataFrame = predictions.iloc[0:0].copy()
+    else:
+        anchor: pd.Timestamp = pd.Timestamp(actuals["ds"].max())
+        cutoff: pd.Timestamp = anchor - timedelta(days=lookback_days)
+        filtered_predictions = predictions.loc[predictions["ds"] >= cutoff].copy()
     merged: pd.DataFrame = filtered_predictions.merge(actuals, on=["series", "ds"], how="inner")
     merged["level"] = "hour"
     merged = merged.merge(
@@ -2559,8 +2607,14 @@ def run_monitor_forecast(
         identity: ServingIdentity = load_serving_identity(train_summary_path)
         version: str = identity.registered_version
         model_uri: str = identity.model_uri
+        data_through: pd.Timestamp | None = None
+        if spark.catalog.tableExists(predictions_table):
+            data_through = load_monitoring_data_through(spark, table=hourly_table)
         loaded_predictions: LoadedPredictions = load_monitoring_predictions(
-            spark, table=predictions_table, lookback_days=lookback_days
+            spark,
+            table=predictions_table,
+            lookback_days=lookback_days,
+            data_through=data_through,
         )
         predictions: pd.DataFrame = loaded_predictions.predictions
         actuals: pd.DataFrame = load_monitoring_actuals(
@@ -2665,6 +2719,7 @@ __all__: list[str] = [
     "load_interval_residuals",
     "load_monitoring_actuals",
     "load_monitoring_baseline",
+    "load_monitoring_data_through",
     "load_monitoring_predictions",
     "load_serving_calibration",
     "load_serving_identity",
