@@ -1146,7 +1146,7 @@ scripts/check_conventions.py  # AGENTS.md rules 8-9/15 docstring/annotation/mini
 justfile                # portable POSIX sh / Windows pwsh; recipes: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast and data-platform library; module inventory in docs/runbook.md
-odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, docs-consistency, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
+odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, bug-sweep-2026-12, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, docs-consistency, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/                   # runbook, ADR, dataset notes, item deployment, fabric-versions, interval-calibration, conformal-cross-temporal, render-deployment, process-diagram, drills/
 ```
