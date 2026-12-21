@@ -747,6 +747,8 @@ REPORT_COLUMNS: tuple[str, ...] = (
 # Documented calibration gates (docs/interval-calibration.md).
 INTERVAL_GATE_COVERAGE_85_BAND: tuple[float, float] = (0.82, 0.88)
 INTERVAL_GATE_COVERAGE_90_BAND: tuple[float, float] = (0.87, 0.93)
+# Preferred minimum bucket size for the floor gates; the enforced threshold is
+# capped at the largest bucket present in the report (the holdout origin count).
 INTERVAL_GATE_BUCKET_MIN_N: int = 60
 INTERVAL_GATE_MIN_DISTINCT_WIDTHS: int = 10
 
@@ -763,24 +765,32 @@ def evaluate_interval_gates(
 
     Gates: overall coverage 85 in ``[0.82, 0.88]`` and coverage 90 in
     ``[0.87, 0.93]``; overall pinball 85/90 no worse than the legacy baseline;
-    no ``backoff`` rows; buckets with ``n >= 60`` no lower than the overall
-    coverage lower bounds (conservative over-coverage is allowed); and at least
+    no ``backoff`` rows; evaluated buckets no lower than the overall coverage
+    lower bounds (conservative over-coverage is allowed); and at least
     ``min(min_distinct_widths, blocks_for_level)`` distinct ``width_85`` values
     per series x level, where ``blocks_for_level`` is the number of distinct
     ``h`` blocks achievable for that level (the week level has 4 for a 672-hour
     horizon).
 
+    The bucket floor is ``min(min_bucket_n, largest bucket n)`` so the floor
+    gates evaluate the largest buckets the configured holdout can produce
+    instead of passing vacuously when the holdout has fewer than
+    ``min_bucket_n`` origins.
+
     Args:
         report: Rows from :func:`build_interval_report`.
         coverage_85_band: Inclusive coverage band for the 85% interval.
         coverage_90_band: Inclusive coverage band for the 90% interval.
-        min_bucket_n: Minimum bucket size for the per-bucket floor gates.
+        min_bucket_n: Preferred minimum bucket size for the per-bucket floor
+            gates; capped at the largest bucket count in ``report``.
         min_distinct_widths: Maximum distinct ``width_85`` requirement per
             series x level; capped at the level's achievable block count.
 
     Returns:
         Mapping with ``passed``, ``gates`` (booleans by gate name), ``failing``
-        (names of failed gates) and the weighted overall metrics.
+        (names of failed gates), ``overall`` (weighted overall metrics),
+        ``buckets_evaluated`` (number of buckets in the floor gates) and
+        ``thresholds`` (including the effective ``min_bucket_n``).
 
     Raises:
         ValueError: If the report is empty or lacks required columns.
@@ -806,6 +816,8 @@ def evaluate_interval_gates(
     weights: np.ndarray = report["n"].astype(float).to_numpy()
     if not bool((weights > 0).all()):
         raise ValueError("interval report rows must have positive n")
+    largest_bucket_n: int = int(report["n"].max())
+    effective_min_bucket_n: int = min(min_bucket_n, largest_bucket_n)
     overall: dict[str, float] = {
         column: float(np.average(report[column].astype(float), weights=weights))
         for column in (
@@ -817,7 +829,8 @@ def evaluate_interval_gates(
             "pinball_legacy_90",
         )
     }
-    buckets: pd.DataFrame = report.loc[report["n"] >= min_bucket_n]
+    buckets: pd.DataFrame = report.loc[report["n"] >= effective_min_bucket_n]
+    buckets_evaluated: int = len(buckets)
     grouped: Any = report.groupby(["series", "level"])
     width_counts: pd.Series = grouped["width_85"].apply(
         lambda values: int(pd.Series(values).round(9).nunique())
@@ -855,10 +868,11 @@ def evaluate_interval_gates(
         "gates": gates,
         "failing": failing,
         "overall": overall,
+        "buckets_evaluated": buckets_evaluated,
         "thresholds": {
             "coverage_85_band": list(coverage_85_band),
             "coverage_90_band": list(coverage_90_band),
-            "min_bucket_n": min_bucket_n,
+            "min_bucket_n": effective_min_bucket_n,
             "min_distinct_widths": min_distinct_widths,
         },
     }

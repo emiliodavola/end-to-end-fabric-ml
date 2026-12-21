@@ -10,8 +10,11 @@ from fabric_forecast.monitoring import PromotionDecision
 from fabric_forecast.train import evaluate_interval_gates, promotion_with_interval_gates
 
 
-def _passing_report() -> pd.DataFrame:
+def _passing_report(*, n: int = 100) -> pd.DataFrame:
     """Build a report that passes every documented gate.
+
+    Args:
+        n: Observation count assigned to every report bucket.
 
     Returns:
         Result of ``_passing_report``.
@@ -26,7 +29,7 @@ def _passing_report() -> pd.DataFrame:
                     "h": index,
                     "hour_of_day": index,
                     "weekday_iso": 1,
-                    "n": 100,
+                    "n": n,
                     "width_85": float(index + 1),
                     "width_90": float(index + 2),
                     "coverage_85": 0.85,
@@ -83,6 +86,52 @@ def test_interval_gates_pass_for_a_balanced_report() -> None:
     assert result["failing"] == []
     assert all(result["gates"].values())
     assert result["thresholds"]["min_distinct_widths"] == 10
+
+
+def test_bucket_gates_evaluate_achievable_holdout_buckets() -> None:
+    """Buckets at the holdout-sized n are evaluated and counted."""
+    report: pd.DataFrame = _passing_report(n=21)
+    result: dict[str, Any] = evaluate_interval_gates(report)
+    assert result["passed"] is True
+    assert result["failing"] == []
+    assert result["gates"]["bucket_coverage_85_floor"] is True
+    assert result["gates"]["bucket_coverage_90_floor"] is True
+    assert result["thresholds"]["min_bucket_n"] == 21
+    assert result["buckets_evaluated"] == len(report) == 20
+
+
+def test_bucket_gate_fails_at_achievable_holdout_bucket_size() -> None:
+    """A below-floor bucket at the achievable holdout size fails its gate."""
+    report_85: pd.DataFrame = _passing_report(n=21)
+    report_85.loc[0, "coverage_85"] = 0.70
+    result_85: dict[str, Any] = evaluate_interval_gates(report_85)
+    assert result_85["passed"] is False
+    assert result_85["gates"]["bucket_coverage_85_floor"] is False
+    assert "bucket_coverage_85_floor" in result_85["failing"]
+    assert result_85["buckets_evaluated"] == len(report_85)
+
+    report_90: pd.DataFrame = _passing_report(n=21)
+    report_90.loc[0, "coverage_90"] = 0.70
+    result_90: dict[str, Any] = evaluate_interval_gates(report_90)
+    assert result_90["passed"] is False
+    assert result_90["gates"]["bucket_coverage_90_floor"] is False
+    assert "bucket_coverage_90_floor" in result_90["failing"]
+    assert result_90["buckets_evaluated"] == len(report_90)
+
+
+def test_bucket_gates_preserve_large_bucket_floor_and_explicit_threshold() -> None:
+    """Large buckets keep the 60 floor; an explicit min_bucket_n still filters."""
+    large: pd.DataFrame = _passing_report()
+    large.loc[0, "coverage_85"] = 0.70
+    large.loc[0, "n"] = 59
+    large_result: dict[str, Any] = evaluate_interval_gates(large)
+    assert large_result["passed"] is True
+    assert large_result["thresholds"]["min_bucket_n"] == 60
+    assert large_result["buckets_evaluated"] == len(large) - 1
+
+    explicit: dict[str, Any] = evaluate_interval_gates(_passing_report(n=21), min_bucket_n=15)
+    assert explicit["thresholds"]["min_bucket_n"] == 15
+    assert explicit["buckets_evaluated"] == 20
 
 
 def test_interval_gates_each_failure_is_reported() -> None:

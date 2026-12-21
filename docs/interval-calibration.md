@@ -199,9 +199,13 @@ Holdout results:
 - **Overall**: coverage 85 = **0.861** (gate 0.82-0.88) and coverage 90 =
   **0.910** (gate 0.87-0.93); pinball 85/90 = **1016/923**, below the legacy
   baseline 1078/964; `backoff = false` on every row.
-- **Per series x level (n >= 60)**: all buckets are inside the bands except
-  **yellow day** (cov85 0.910, cov90 0.946) and **yellow week** (cov90 0.964),
-  which over-cover slightly; no bucket is below the under-coverage floors.
+- **Per series x level**: the rollout used 21 holdout origins, so every report
+  bucket has `n <= 21`. The `n >= 60` floor in force at the time matched no
+  rows and passed vacuously (#204); the enforced floor is now capped at the
+  largest bucket present (see below) and the result reports
+  `buckets_evaluated`. Recorded series-by-level coverage showed conservative
+  over-coverage for **yellow day** (cov85 0.910, cov90 0.946) and **yellow
+  week** (cov90 0.964); no bucket was below the under-coverage floors.
 - **Width variation**: hour has 672 distinct widths per series, day has 28 and
   week has 4 in the report (the week level has 4 achievable `h` blocks per
   origin). The week level meets its level-aware threshold of `min(10, 4) = 4`.
@@ -213,8 +217,9 @@ Holdout results:
 promotion decision (`promotion_with_interval_gates`): a failing gate forces
 `retain` with reason `interval-gates` while the existing margin/DM/cooldown/
 smoke/holdout guards remain. The gate booleans, failing names, overall weighted
-metrics and thresholds are persisted in the training summary and in
-`interval_report.json` (object with `gates` and `rows`).
+metrics, thresholds and the `buckets_evaluated` count are persisted in the
+training summary and in `interval_report.json` (object with `gates` and
+`rows`).
 
 | Gate | Threshold |
 | --- | --- |
@@ -223,9 +228,22 @@ metrics and thresholds are persisted in the training summary and in
 | `pinball_85_le_legacy` | overall `pinball_85 <= pinball_legacy_85` |
 | `pinball_90_le_legacy` | overall `pinball_90 <= pinball_legacy_90` |
 | `no_backoff` | every report row has `backoff = false` |
-| `bucket_coverage_85_floor` | buckets with `n >= 60` have `coverage_85 >= 0.82` |
-| `bucket_coverage_90_floor` | buckets with `n >= 60` have `coverage_90 >= 0.87` |
+| `bucket_coverage_85_floor` | evaluated buckets have `coverage_85 >= 0.82` |
+| `bucket_coverage_90_floor` | evaluated buckets have `coverage_90 >= 0.87` |
 | `width_variation` | at least `min(10, blocks for that level)` distinct `width_85` values per series x level (hour/day 10 for a 672-hour horizon, week 4) |
+
+The bucket floor gates evaluate report rows with
+`n >= min(min_bucket_n, largest bucket n)`. The default preferred floor is 60,
+but the effective floor is capped at the largest bucket achievable in the
+report (at most the holdout origin count: with `origins=104` and
+`holdout_fraction=0.2`, about 21 holdout origins and `n <= 21`). With the live
+configuration the enforced floor is therefore at most 21 instead of an
+unreachable 60; the effective threshold never exceeds the largest bucket, so
+the evaluated set is non-empty and a bucket at that achievable size below the
+coverage floor fails its gate. The gate result reports how many rows were
+checked as `buckets_evaluated` and the effective threshold as
+`thresholds.min_bucket_n`. An explicit `min_bucket_n` below the largest bucket
+still narrows the evaluated set as before.
 
 The width-variation threshold is capped by the number of `h` blocks a level can
 produce: with a 672-hour horizon hour has 672 blocks, day has 28 and week has 4.
