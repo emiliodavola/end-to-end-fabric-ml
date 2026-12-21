@@ -782,6 +782,122 @@ app.load_monitoring = failing_monitoring"""
     assert "SECRET-MONITORING-HOST" not in captions
 
 
+def _assert_monitoring_rendered_without_prediction_queries(app_test: AppTest) -> None:
+    """Assert the Monitoring view rendered with no origin or prediction query.
+
+    Args:
+        app_test: Executed AppTest instance for the Monitoring view.
+    """
+    assert not app_test.exception
+    assert not app_test.error
+    subheaders: list[str] = [str(item.value) for item in app_test.subheader]
+    assert "Serving watermark" in subheaders
+    assert "Monitoring windows" in subheaders
+    metric_labels: set[str] = {metric.label for metric in app_test.metric}
+    assert {"Watermark state", "Origin (UTC)", "Windows"} <= metric_labels
+    markdown: str = " ".join(str(item.value) for item in app_test.markdown)
+    assert "Latest state by series" in markdown
+    assert len(app_test.dataframe) == 2
+    assert app_test.session_state["origin_queries"] == 0
+    assert app_test.session_state["prediction_queries"] == 0
+
+
+def test_app_monitoring_renders_with_empty_predictions_without_querying_them() -> None:
+    """Monitoring renders watermark and windows when prediction queries are empty."""
+    extra: str = """import streamlit as st
+
+st.session_state["origin_queries"] = 0
+st.session_state["prediction_queries"] = 0
+
+
+def empty_origins():
+    st.session_state["origin_queries"] += 1
+    return []
+
+
+def empty_predictions(origin=None, *, series=None, level=None):
+    st.session_state["prediction_queries"] += 1
+    return pd.DataFrame()
+
+
+app.load_origins = empty_origins
+app.load = empty_predictions"""
+    app_test: AppTest = _run_app(extra=extra, params={"view": "Monitoring"})
+    _assert_monitoring_rendered_without_prediction_queries(app_test)
+
+
+def test_app_monitoring_renders_when_predictions_fail_without_querying_them() -> None:
+    """Monitoring renders watermark and windows when prediction queries fail."""
+    extra: str = """import streamlit as st
+
+st.session_state["origin_queries"] = 0
+st.session_state["prediction_queries"] = 0
+
+
+def failing_origins():
+    st.session_state["origin_queries"] += 1
+    raise RuntimeError("SECRET-PREDICTION-HOST")
+
+
+def failing_predictions(origin=None, *, series=None, level=None):
+    st.session_state["prediction_queries"] += 1
+    raise RuntimeError("SECRET-PREDICTION-HOST")
+
+
+app.load_origins = failing_origins
+app.load = failing_predictions"""
+    app_test: AppTest = _run_app(extra=extra, params={"view": "Monitoring"})
+    _assert_monitoring_rendered_without_prediction_queries(app_test)
+    rendered: str = " ".join(
+        str(item.value) for item in [*app_test.error, *app_test.warning, *app_test.caption]
+    )
+    assert "SECRET-PREDICTION-HOST" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_metric"),
+    [(None, "Next 24 h total"), ({"view": "Accuracy"}, "MAE")],
+    ids=["forecast", "accuracy"],
+)
+def test_app_forecast_and_accuracy_views_still_query_predictions(
+    params: dict[str, str] | None,
+    expected_metric: str,
+) -> None:
+    """Forecast and Accuracy keep loading origins and predictions.
+
+    Args:
+        params: Query parameters selecting the rendered view.
+        expected_metric: Metric label that proves the expected view rendered.
+    """
+    extra: str = """import streamlit as st
+
+st.session_state["origin_queries"] = 0
+st.session_state["prediction_queries"] = 0
+_base_load_origins = app.load_origins
+_base_load = app.load
+
+
+def tracked_load_origins():
+    st.session_state["origin_queries"] += 1
+    return _base_load_origins()
+
+
+def tracked_load(origin=None, *, series=None, level=None):
+    st.session_state["prediction_queries"] += 1
+    return _base_load(origin, series=series, level=level)
+
+
+app.load_origins = tracked_load_origins
+app.load = tracked_load"""
+    app_test: AppTest = _run_app(extra=extra, params=params)
+    assert not app_test.exception
+    assert not app_test.error
+    assert app_test.session_state["origin_queries"] >= 1
+    assert app_test.session_state["prediction_queries"] >= 1
+    metric_labels: set[str] = {metric.label for metric in app_test.metric}
+    assert expected_metric in metric_labels
+
+
 @pytest.mark.parametrize(
     "params",
     [None, {"view": "Accuracy"}],

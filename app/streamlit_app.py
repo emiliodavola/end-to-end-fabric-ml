@@ -1794,9 +1794,43 @@ def main() -> None:
         st.error(safe_error(exc, context="render dashboard").message)
 
 
+def _render_view_selector(default_view: str) -> str:
+    """Render the dashboard title and view selector.
+
+    Args:
+        default_view: View selected when the widget has no session state.
+
+    Returns:
+        The selected view name.
+    """
+    header_left: Any
+    header_right: Any
+    header_left, header_right = st.columns([4, 2], vertical_alignment="bottom")
+    with header_left:
+        st.title("Demand forecast")
+    with header_right:
+        view_choice: str | None = st.segmented_control(
+            "View",
+            options=list(VIEWS),
+            default=default_view,
+            label_visibility="collapsed",
+            key="view_nav",
+        )
+    return view_choice if view_choice is not None else default_view
+
+
 def _render_dashboard() -> None:
     """Render the authenticated dashboard and the selected view."""
     require_authentication()
+    initial_state: dict[str, Any] = dashboard.parse_query_state(
+        st.query_params, origins=[], series=dashboard.SERIES_ORDER
+    )
+    selected_view: str = _render_view_selector(str(initial_state["view"]))
+    if selected_view == "Monitoring":
+        if st.query_params.get("view") != selected_view:
+            st.query_params["view"] = selected_view
+        render_monitoring_view()
+        return
     try:
         origins: list[object] = load_origins()
     except Exception as exc:
@@ -1810,20 +1844,6 @@ def _render_dashboard() -> None:
     state: dict[str, Any] = dashboard.parse_query_state(
         st.query_params, origins=origins, series=dashboard.SERIES_ORDER
     )
-    header_left: Any
-    header_right: Any
-    header_left, header_right = st.columns([4, 2], vertical_alignment="bottom")
-    with header_left:
-        st.title("Demand forecast")
-    with header_right:
-        view_choice: str | None = st.segmented_control(
-            "View",
-            options=list(VIEWS),
-            default=str(state["view"]),
-            label_visibility="collapsed",
-            key="view_nav",
-        )
-    selected_view: str = view_choice if view_choice is not None else str(state["view"])
 
     origin_column: Any
     level_column: Any
