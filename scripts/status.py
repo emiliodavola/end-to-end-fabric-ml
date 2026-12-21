@@ -11,6 +11,7 @@ import argparse
 import csv
 import io
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -22,6 +23,8 @@ import window_config
 from month_utils import month_range
 
 from fabric_forecast.atomic_io import JsonArtifactError, parse_json_object
+from fabric_forecast.quality import normalize_services
+from fabric_forecast.validation import validate_table_suffix
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 CONFIG_DIR: Path = ROOT / "conf"
@@ -239,6 +242,36 @@ def download_optional_csv(
         raise fabric_cli.FabricError(f"{relative_path} is not valid CSV") from exc
 
 
+def expected_services(config_dir: Path | None = None) -> list[str]:
+    """Return the service channels expected for the manifest window.
+
+    The configured ``services`` list from ``conf/ingest.json`` is normalized
+    with the same rules as bronze ingestion; an empty or absent list expects
+    every supported channel.
+
+    Args:
+        config_dir: Optional configuration directory; defaults to ``CONFIG_DIR``.
+
+    Returns:
+        Sorted expected service names.
+
+    Raises:
+        ValueError: If the configuration is not a JSON object or names an
+            unknown service.
+        OSError: If the configuration exists but cannot be read.
+    """
+    base: Path = CONFIG_DIR if config_dir is None else config_dir
+    path: Path = base / "ingest.json"
+    raw: Any = {}
+    if path.is_file():
+        with path.open(encoding="utf-8") as handle:
+            loaded: Any = json.load(handle)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{path} must contain a JSON object")
+        raw = loaded
+    return sorted(normalize_services(raw.get("services", []), lower=False))
+
+
 def manifest_coverage(
     workspace: str,
     relative_path: str,
@@ -257,6 +290,8 @@ def manifest_coverage(
 
     Raises:
         fabric_cli.FabricError: If download/parsing fails.
+        ValueError: If the configured service list or ingestion window is invalid.
+        OSError: If the configuration cannot be read.
     """
     rows: list[dict[str, str]] | None = download_optional_csv(
         workspace, relative_path, runner=runner
@@ -265,9 +300,7 @@ def manifest_coverage(
         return None
     window: window_config.IngestionWindow = window_config.load_window()
     expected_months: list[str] = month_range(window.start_month, window.end_month)
-    services: list[str] = sorted(
-        {str(row.get("service", "")).strip() for row in rows if str(row.get("service", "")).strip()}
-    )
+    services: list[str] = expected_services()
     statuses: dict[str, int] = {}
     present: set[tuple[str, str]] = set()
     for row in rows:
@@ -303,6 +336,7 @@ def replay_status(
     workspace: str,
     config: dict[str, str],
     *,
+    table_suffix: str = "",
     runner: fabric_cli.Runner | None = None,
 ) -> dict[str, Any]:
     """Report replay summary/progress and ledger/watermark/clock table presence.
@@ -310,11 +344,19 @@ def replay_status(
     Args:
         workspace: Workspace display name.
         config: Validated ``dataplatform_status`` settings.
+        table_suffix: Replay ``TABLE_SUFFIX`` (``""`` or ``_suffix``).
         runner: Subprocess runner.
 
     Returns:
-        Replay state summary.
+        Replay state summary, including the suffix and suffixed table names.
+
+    Raises:
+        ValueError: If ``table_suffix`` contains unsafe characters.
     """
+    suffix: str = validate_table_suffix(table_suffix)
+    ledger_table: str = f"gold_replay_ledger{suffix}"
+    watermark_table: str = f"gold_replay_watermark{suffix}"
+    clock_table: str = f"gold_replay_clock{suffix}"
     gold_path: str = f"{workspace}.Workspace/{config['gold_lakehouse_path']}"
     tables: set[str] = fabric_cli.ls_names(f"{gold_path}/Tables/dbo", runner=runner)
     summary: dict[str, Any] | None = download_optional_json(
@@ -329,14 +371,16 @@ def replay_status(
     if ledger_counts is None and isinstance(progress, dict):
         ledger_counts = progress.get("ledger")
     return {
+        "table_suffix": suffix,
         "ledger": {
-            "table_present": "gold_replay_ledger" in tables,
+            "table": ledger_table,
+            "table_present": ledger_table in tables,
             "counts": ledger_counts,
             "complete": summary.get("complete") if isinstance(summary, dict) else None,
             "status": summary.get("status") if isinstance(summary, dict) else None,
         },
-        "watermark": {"table_present": "gold_replay_watermark" in tables},
-        "clock": {"table_present": "gold_replay_clock" in tables},
+        "watermark": {"table": watermark_table, "table_present": watermark_table in tables},
+        "clock": {"table": clock_table, "table_present": clock_table in tables},
         "summary": summary,
         "progress": progress,
     }
@@ -369,19 +413,27 @@ def lakehouse_counts(
     }
 
 
-def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[str, Any]:
+def collect(
+    profile: str,
+    *,
+    runner: fabric_cli.Runner | None = None,
+    table_suffix: str = "",
+) -> dict[str, Any]:
     """Collect the status report for a profile.
 
     Args:
         profile: Workspace profile name.
         runner: Subprocess runner.
+        table_suffix: Replay ``TABLE_SUFFIX`` used to resolve replay tables.
 
     Returns:
         The report: workspace, existence, items, schedule and serving summary.
 
     Raises:
         fabric_cli.FabricError: If any Fabric query or payload fails.
+        ValueError: If a configuration or the replay table suffix is invalid.
     """
+    suffix: str = validate_table_suffix(table_suffix)
     workspace: str = load_workspace(profile)
     workspace_path: str = f"{workspace}.Workspace"
     try:
@@ -440,7 +492,9 @@ def collect(profile: str, *, runner: fabric_cli.Runner | None = None) -> dict[st
                 workspace, dataplatform_config["gold_validation_path"], runner=runner
             ),
         }
-        report["replay"] = replay_status(workspace, dataplatform_config, runner=runner)
+        report["replay"] = replay_status(
+            workspace, dataplatform_config, table_suffix=suffix, runner=runner
+        )
         report["maintenance"] = download_optional_json(
             workspace, dataplatform_config["maintenance_summary_path"], runner=runner
         )
@@ -516,12 +570,15 @@ def render(report: dict[str, Any]) -> str:
         ledger: Any = replay.get("ledger", {})
         watermark: Any = replay.get("watermark", {})
         clock: Any = replay.get("clock", {})
-        lines.append(
+        replay_line: str = (
             "replay: ledger table="
             f"{ledger.get('table_present')} counts={ledger.get('counts')} "
             f"complete={ledger.get('complete')}; watermark table="
             f"{watermark.get('table_present')}; clock table={clock.get('table_present')}"
         )
+        if replay.get("table_suffix"):
+            replay_line += f"; table_suffix={replay['table_suffix']}"
+        lines.append(replay_line)
     maintenance: Any = report.get("maintenance")
     if isinstance(maintenance, dict):
         lines.append(
@@ -554,6 +611,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Read-only Fabric workspace status."
     )
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
+    parser.add_argument(
+        "--table-suffix",
+        default=os.environ.get("TABLE_SUFFIX", ""),
+        help="Replay TABLE_SUFFIX for table detection (default: $TABLE_SUFFIX or empty)",
+    )
     parser.add_argument("--json", action="store_true", help="Print the raw report as JSON")
     return parser.parse_args(argv)
 
@@ -569,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     args: argparse.Namespace = parse_args(argv)
     try:
-        report: dict[str, Any] = collect(str(args.profile))
+        report: dict[str, Any] = collect(str(args.profile), table_suffix=str(args.table_suffix))
     except (fabric_cli.FabricError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1

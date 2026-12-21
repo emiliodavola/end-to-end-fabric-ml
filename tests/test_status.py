@@ -234,13 +234,17 @@ def test_main_returns_nonzero_on_query_failure(
     """
 
     def failing_collect(
-        profile: str, *, runner: status.fabric_cli.Runner | None = None
+        profile: str,
+        *,
+        runner: status.fabric_cli.Runner | None = None,
+        table_suffix: str = "",
     ) -> dict[str, Any]:
         """Raise the configured failure.
 
         Args:
             profile: Value passed as ``profile``.
             runner: Command runner callable.
+            table_suffix: Value passed as ``table_suffix``.
 
         Returns:
             Result of ``failing_collect``.
@@ -296,8 +300,9 @@ def test_collect_reports_dataplatform_sections() -> None:
     months: list[str] = month_utils.month_range(
         window_config.load_window().start_month, window_config.load_window().end_month
     )
+    services: tuple[str, ...] = ("yellow", "green", "fhv", "fhvhv")
     manifest_text: str = "service,year_month,url,size,etag,last_modified,status\n" + "".join(
-        f"yellow,{month},u,1,e,m,present\n" for month in months
+        f"{service},{month},u,1,e,m,present\n" for service in services for month in months
     )
     prefix: str = "ws_dataplatform_dev.Workspace/"
     files: dict[str, str] = {
@@ -370,8 +375,9 @@ def test_collect_reports_dataplatform_sections() -> None:
 
     report: Any = status.collect("dataplatform", runner=run)
     assert report["manifest"]["complete"] is True
-    assert report["manifest"]["statuses"] == {"present": len(months)}
+    assert report["manifest"]["statuses"] == {"present": len(months) * len(services)}
     assert report["manifest"]["services"]["yellow"]["complete"] is True
+    assert all(report["manifest"]["services"][name]["complete"] is True for name in services)
     assert report["ingest"]["summary"]["processed"] == len(months)
     assert report["validations"]["silver"] == {"status": "passed"}
     assert report["validations"]["gold"] == {"status": "passed"}
@@ -380,6 +386,10 @@ def test_collect_reports_dataplatform_sections() -> None:
     assert report["replay"]["ledger"]["complete"] is True
     assert report["replay"]["watermark"]["table_present"] is True
     assert report["replay"]["clock"]["table_present"] is True
+    assert report["replay"]["table_suffix"] == ""
+    assert report["replay"]["ledger"]["table"] == "gold_replay_ledger"
+    assert report["replay"]["watermark"]["table"] == "gold_replay_watermark"
+    assert report["replay"]["clock"]["table"] == "gold_replay_clock"
     assert report["maintenance"]["retention_hours"] == 168
     assert report["file_counts"]["silver"]["table_count"] == 1
     assert report["file_counts"]["gold"]["table_count"] == 4
@@ -389,6 +399,252 @@ def test_collect_reports_dataplatform_sections() -> None:
     assert "silver validation: passed" in rendered
     assert "maintenance: finished_at=" in rendered
     assert "files: silver tables=1" in rendered
+
+
+def test_manifest_coverage_reports_a_service_missing_from_the_manifest() -> None:
+    """A configured service absent from every manifest row is reported incomplete."""
+    months: list[str] = month_utils.month_range(
+        window_config.load_window().start_month, window_config.load_window().end_month
+    )
+    manifest_text: str = "service,year_month,url,size,etag,last_modified,status\n" + "".join(
+        f"yellow,{month},u,1,e,m,present\n" for month in months
+    )
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve the manifest CSV for the coverage probe.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        if cmd[1] == "cp":
+            Path(cmd[3]).write_text(manifest_text, encoding="utf-8")
+            return _proc({})
+        return _proc(code=1, stderr="unexpected command")
+
+    coverage: Any = status.manifest_coverage(
+        "ws_dataplatform_dev",
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv",
+        runner=run,
+    )
+    assert coverage["complete"] is False
+    assert coverage["missing_count"] == 3 * len(months)
+    assert coverage["services"]["yellow"]["complete"] is True
+    assert coverage["services"]["green"] == {
+        "present": 0,
+        "expected": len(months),
+        "complete": False,
+    }
+
+
+def test_manifest_coverage_uses_configured_services_not_manifest_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Configured ingest services define expected coverage independent of manifest rows.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    (tmp_path / "ingest.json").write_text(
+        json.dumps({"services": ["yellow", "green"], "quality": {"max_cast_null_drift": 0.01}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(status, "CONFIG_DIR", tmp_path)
+    months: list[str] = month_utils.month_range(
+        window_config.load_window().start_month, window_config.load_window().end_month
+    )
+    manifest_text: str = "service,year_month,url,size,etag,last_modified,status\n" + "".join(
+        f"yellow,{month},u,1,e,m,present\n" for month in months
+    )
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve the manifest CSV for the configured-services probe.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "true"}})
+        if cmd[1] == "cp":
+            Path(cmd[3]).write_text(manifest_text, encoding="utf-8")
+            return _proc({})
+        return _proc(code=1, stderr="unexpected command")
+
+    coverage: Any = status.manifest_coverage(
+        "ws_dataplatform_dev",
+        "bronze.Folder/lh_bronze.Lakehouse/Files/_config/manifest.csv",
+        runner=run,
+    )
+    assert coverage["complete"] is False
+    assert set(coverage["services"]) == {"green", "yellow"}
+    assert coverage["missing_count"] == len(months)
+    assert coverage["services"]["green"]["present"] == 0
+
+
+def _replay_status_config() -> dict[str, str]:
+    """Return the minimal validated-looking replay status configuration.
+
+    Returns:
+        Mapping with the gold lakehouse and replay log paths.
+    """
+    return {
+        "gold_lakehouse_path": "gold.Folder/lh_gold.Lakehouse",
+        "replay_summary_path": "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/summary.json",
+        "replay_progress_path": "bronze.Folder/lh_bronze.Lakehouse/Files/_replay_log/progress.json",
+    }
+
+
+def test_replay_status_detects_suffixed_tables() -> None:
+    """The replay tables are resolved with the configured table suffix."""
+    tables: tuple[str, ...] = (
+        "gold_replay_ledger_replay_test",
+        "gold_replay_watermark_replay_test",
+        "gold_replay_clock_replay_test",
+    )
+    seen: list[list[str]] = []
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve suffixed replay tables and absent log files.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        seen.append(cmd)
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "false"}})
+        if cmd[1] == "ls":
+            return _proc({"result": {"data": [{"name": name} for name in tables]}})
+        return _proc(code=1, stderr="unexpected command")
+
+    replay: Any = status.replay_status(
+        "ws_dataplatform_dev", _replay_status_config(), table_suffix="_replay_test", runner=run
+    )
+    assert replay["table_suffix"] == "_replay_test"
+    assert replay["ledger"]["table"] == "gold_replay_ledger_replay_test"
+    assert replay["ledger"]["table_present"] is True
+    assert replay["watermark"] == {
+        "table": "gold_replay_watermark_replay_test",
+        "table_present": True,
+    }
+    assert replay["clock"] == {
+        "table": "gold_replay_clock_replay_test",
+        "table_present": True,
+    }
+    assert replay["summary"] is None
+    assert replay["progress"] is None
+    assert any(
+        cmd[1] == "ls"
+        and cmd[2] == "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo"
+        for cmd in seen
+    )
+
+
+def test_replay_status_ignores_unsuffixed_tables_when_a_suffix_is_configured() -> None:
+    """A suffix lookup does not silently fall back to unsuffixed tables."""
+    tables: tuple[str, ...] = (
+        "gold_replay_ledger",
+        "gold_replay_watermark",
+        "gold_replay_clock",
+    )
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve unsuffixed replay tables while a suffix is configured.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            return _proc({"result": {"message": "false"}})
+        if cmd[1] == "ls":
+            return _proc({"result": {"data": [{"name": name} for name in tables]}})
+        return _proc(code=1, stderr="unexpected command")
+
+    replay: Any = status.replay_status(
+        "ws_dataplatform_dev", _replay_status_config(), table_suffix="_replay_test", runner=run
+    )
+    assert replay["ledger"]["table"].endswith("_replay_test")
+    assert replay["ledger"]["table_present"] is False
+    assert replay["watermark"]["table_present"] is False
+    assert replay["clock"]["table_present"] is False
+
+
+def test_replay_status_rejects_an_invalid_table_suffix() -> None:
+    """An unsafe table suffix is rejected before listing Fabric tables."""
+    with pytest.raises(ValueError, match="invalid table suffix"):
+        status.replay_status(
+            "ws_dataplatform_dev",
+            _replay_status_config(),
+            table_suffix="; DROP TABLE x",
+            runner=lambda cmd: pytest.fail("fabric called"),
+        )
+
+
+def test_collect_passes_table_suffix_to_replay_status() -> None:
+    """The collected report resolves replay tables with the configured suffix."""
+    listings: dict[str, list[str]] = {
+        "ws_dataplatform_dev.Workspace": ["bronze.Folder", "silver.Folder", "gold.Folder"],
+        "ws_dataplatform_dev.Workspace/gold.Folder/lh_gold.Lakehouse/Tables/dbo": [
+            "gold_replay_ledger_replay_test",
+            "gold_replay_watermark_replay_test",
+            "gold_replay_clock_replay_test",
+        ],
+    }
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Serve suffixed replay tables and absent optional files.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            A fake process result.
+        """
+        if cmd[1] == "exists":
+            path: str = cmd[2]
+            present: bool = path in listings and not path.endswith("/Files")
+            return _proc({"result": {"message": "true" if present else "false"}})
+        if cmd[1] == "ls":
+            path = cmd[2]
+            entries: list[str] = [] if path.endswith("/Files") else listings.get(path, [])
+            return _proc({"result": {"data": [{"name": name} for name in entries]}})
+        return _proc(code=1, stderr="unexpected command")
+
+    report: Any = status.collect("dataplatform", table_suffix="_replay_test", runner=run)
+    assert report["replay"]["table_suffix"] == "_replay_test"
+    assert report["replay"]["ledger"]["table"] == "gold_replay_ledger_replay_test"
+    assert report["replay"]["ledger"]["table_present"] is True
+    assert report["replay"]["watermark"]["table_present"] is True
+    assert report["replay"]["clock"]["table_present"] is True
+
+
+def test_parse_args_table_suffix_uses_cli_or_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TABLE_SUFFIX`` is accepted from the CLI or the environment.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setenv("TABLE_SUFFIX", "_replay_test")
+    assert status.parse_args(["--profile", "dataplatform"]).table_suffix == "_replay_test"
+    assert (
+        status.parse_args(["--profile", "dataplatform", "--table-suffix", "_other"]).table_suffix
+        == "_other"
+    )
 
 
 def test_download_optional_json_treats_not_found_as_absent(
@@ -476,13 +732,17 @@ def test_main_json_prints_the_report(
     }
 
     def fake_collect(
-        profile: str, *, runner: status.fabric_cli.Runner | None = None
+        profile: str,
+        *,
+        runner: status.fabric_cli.Runner | None = None,
+        table_suffix: str = "",
     ) -> dict[str, Any]:
         """Return a fake value for the test.
 
         Args:
             profile: Value passed as ``profile``.
             runner: Command runner callable.
+            table_suffix: Value passed as ``table_suffix``.
 
         Returns:
             Result of ``fake_collect``.
