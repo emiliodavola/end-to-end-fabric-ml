@@ -2,8 +2,9 @@
 
 The Ingest_Bronze notebook keeps parameters, config reading and destructive
 reset wiring; this adapter owns the resumable per-service-month download,
-schema alignment, Delta writes, CDF enablement, log batching and progress files.
-PySpark is imported lazily inside the adapter so the module works offline.
+schema alignment, Delta writes, CDF enablement, incremental audit-log
+persistence and progress files. PySpark is imported lazily inside the adapter
+so the module works offline.
 """
 
 from __future__ import annotations
@@ -46,10 +47,12 @@ def _write_log_rows(
     log_rows: list[tuple[object, ...]],
     F: Any,
 ) -> None:
-    """Persist all audit rows with one batched Delta write per run.
+    """Persist audit rows as append-only events while keeping attempt history.
 
-    Previous rows for the same ``(service, year_month)`` keys are replaced, so
-    a rerun stays idempotent and failed attempts remain visible with a reason.
+    Rows are keyed by the ``(service, year_month, batch_id, status)`` attempt
+    identity: earlier attempts for the same service-month are never deleted,
+    and re-persisting the same event is idempotent. Missing columns in an older
+    table are added as empty strings before the merge.
 
     Args:
         spark: Active Spark session.
@@ -67,10 +70,14 @@ def _write_log_rows(
         for column_name in columns:
             if column_name not in existing.columns:
                 existing = existing.withColumn(column_name, F.lit(""))
-        keys: Any = new_log.select("service", "year_month")
+        keys: Any = new_log.select("service", "year_month", "batch_id", "status")
         merged = (
             existing.select(*columns)
-            .join(keys, ["service", "year_month"], "left_anti")
+            .join(
+                keys,
+                ["service", "year_month", "batch_id", "status"],
+                "left_anti",
+            )
             .unionByName(new_log.select(*columns))
         )
     else:
@@ -81,6 +88,23 @@ def _write_log_rows(
         .format("delta")
         .saveAsTable(log_table)
     )
+
+
+def _persist_log_row(
+    spark: Any,
+    log_table: str,
+    row: tuple[object, ...],
+    F: Any,
+) -> None:
+    """Persist one audit row immediately as its own append-only event.
+
+    Args:
+        spark: Active Spark session.
+        log_table: Target audit log table.
+        row: Audit row in :data:`LOG_COLUMNS` order.
+        F: ``pyspark.sql.functions`` module.
+    """
+    _write_log_rows(spark, log_table, [row], F)
 
 
 def _already_ingested(
@@ -241,17 +265,25 @@ def run_bronze_ingest(
     spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
 
     ingested: dict[tuple[str, str], str] = {}
+    latest_present_at: dict[tuple[str, str], str] = {}
     if spark.catalog.tableExists(log_table):
-        for existing in (
-            spark.table(log_table).select("service", "year_month", "etag", "status").collect()
-        ):
-            if existing["status"] == "present":
-                ingested[(existing["service"], existing["year_month"])] = existing["etag"]
+        existing_log: Any = spark.table(log_table)
+        has_ingested_at: bool = "ingested_at" in existing_log.columns
+        selected_columns: list[str] = ["service", "year_month", "etag", "status"]
+        if has_ingested_at:
+            selected_columns.append("ingested_at")
+        for existing in existing_log.select(*selected_columns).collect():
+            if existing["status"] != "present":
+                continue
+            key: tuple[str, str] = (str(existing["service"]), str(existing["year_month"]))
+            present_at: str = str(existing["ingested_at"] or "") if has_ingested_at else ""
+            if key not in latest_present_at or present_at >= latest_present_at[key]:
+                latest_present_at[key] = present_at
+                ingested[key] = str(existing["etag"])
 
     processed: int = 0
     skipped: int = 0
     failed: list[dict[str, str]] = []
-    log_rows: list[tuple[object, ...]] = []
     per_service: dict[str, int] = {}
     cdf_enabled: set[str] = set()
 
@@ -349,7 +381,9 @@ def run_bronze_ingest(
             if dest_count != src_count:
                 raise ValueError(f"row-count mismatch: {dest_count} != {src_count}")
 
-            log_rows.append(
+            _persist_log_row(
+                spark,
+                log_table,
                 success_log_row(
                     service=service,
                     year_month=year_month,
@@ -360,7 +394,8 @@ def run_bronze_ingest(
                     row_count=src_count,
                     ingested_at=ingested_at,
                     batch_id=batch_id,
-                )
+                ),
+                F,
             )
 
             if not keep_landing:
@@ -372,7 +407,9 @@ def run_bronze_ingest(
         except Exception as exc:
             failed.append({"service": service, "year_month": year_month, "error": str(exc)})
             failed_at: str = datetime.now(UTC).isoformat()
-            log_rows.append(
+            _persist_log_row(
+                spark,
+                log_table,
                 failure_log_row(
                     service=service,
                     year_month=year_month,
@@ -383,11 +420,11 @@ def run_bronze_ingest(
                     ingested_at=failed_at,
                     batch_id=batch_id,
                     reason=str(exc),
-                )
+                ),
+                F,
             )
             print(f"FAIL {service} {year_month}: {exc}")
 
-    _write_log_rows(spark, log_table, log_rows, F)
     summary: dict[str, object] = build_ingest_summary(
         manifest_rows=len(manifest),
         processed=processed,

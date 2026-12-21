@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import ingest_helpers
+import pandas as pd
 import pytest
 
 from fabric_forecast import ingest_spark
@@ -160,3 +162,465 @@ def test_align_without_existing_table_still_drops_void_columns() -> None:
     )
     assert aligned is frame
     assert aligned.columns == ["service"]
+
+
+class _FakeSparkLiteral:
+    """Literal wrapper returned by the fake Spark functions module."""
+
+    def __init__(self, value: Any) -> None:
+        """Store the literal value.
+
+        Args:
+            value: Literal value.
+        """
+        self.value: Any = value
+
+
+def _fake_lit(value: Any) -> _FakeSparkLiteral:
+    """Return a fake Spark literal.
+
+    Args:
+        value: Literal value.
+
+    Returns:
+        The literal wrapper.
+    """
+    return _FakeSparkLiteral(value)
+
+
+class _FakeLogWriter:
+    """Writer double recording audit-log overwrites."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        tables: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Store the rows and shared fake table state.
+
+        Args:
+            rows: Rows to persist.
+            tables: Shared fake tables keyed by table name.
+        """
+        self.rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self.tables: dict[str, list[dict[str, Any]]] = tables
+        self.mode_name: str = "overwrite"
+
+    def mode(self, mode: str) -> _FakeLogWriter:
+        """Record the Spark write mode.
+
+        Args:
+            mode: Spark write mode.
+
+        Returns:
+            This writer.
+        """
+        self.mode_name = mode
+        return self
+
+    def partitionBy(self, *columns: str) -> _FakeLogWriter:
+        """Accept the partition columns.
+
+        Args:
+            *columns: Partition column names.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def format(self, format_name: str) -> _FakeLogWriter:
+        """Accept the output format name.
+
+        Args:
+            format_name: Format name.
+
+        Returns:
+            This writer.
+        """
+        return self
+
+    def saveAsTable(self, table: str) -> None:
+        """Persist the rows into shared fake table state.
+
+        Args:
+            table: Target table name.
+        """
+        if self.mode_name == "overwrite":
+            self.tables[table] = [dict(row) for row in self.rows]
+        else:
+            self.tables.setdefault(table, []).extend(dict(row) for row in self.rows)
+
+
+class _FakeLogFrame:
+    """Frame double supporting audit-log selection, merge and writes."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        columns: list[str],
+        tables: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Store rows, column names and shared fake table state.
+
+        Args:
+            rows: Row mappings in the frame.
+            columns: Frame column names.
+            tables: Shared fake tables keyed by table name.
+        """
+        self.rows: list[dict[str, Any]] = [dict(row) for row in rows]
+        self.columns: list[str] = list(columns)
+        self.tables: dict[str, list[dict[str, Any]]] = tables
+
+    def select(self, *columns: str) -> _FakeLogFrame:
+        """Return a frame projected to the requested columns.
+
+        Args:
+            *columns: Column names to keep.
+
+        Returns:
+            The projected frame.
+        """
+        return _FakeLogFrame(
+            [{column: row.get(column) for column in columns} for row in self.rows],
+            list(columns),
+            self.tables,
+        )
+
+    def withColumn(self, name: str, value: Any) -> _FakeLogFrame:
+        """Return a frame with one added or replaced column.
+
+        Args:
+            name: Column name to add or replace.
+            value: Literal-like column value.
+
+        Returns:
+            The updated frame.
+        """
+        literal: Any = value.value if isinstance(value, _FakeSparkLiteral) else value
+        rows: list[dict[str, Any]] = [{**row, name: literal} for row in self.rows]
+        columns: list[str] = list(self.columns)
+        if name not in columns:
+            columns.append(name)
+        return _FakeLogFrame(rows, columns, self.tables)
+
+    def join(self, other: _FakeLogFrame, columns: list[str], how: str) -> _FakeLogFrame:
+        """Apply the left-anti key exclusion used by the audit-log merge.
+
+        Args:
+            other: Right frame providing keys to exclude.
+            columns: Join key column names.
+            how: Join type; only ``left_anti`` is supported.
+
+        Returns:
+            The filtered frame.
+
+        Raises:
+            AssertionError: If another join type is requested.
+        """
+        if how != "left_anti":
+            raise AssertionError(f"unexpected join type: {how}")
+        excluded: set[tuple[Any, ...]] = {
+            tuple(row.get(column) for column in columns) for row in other.rows
+        }
+        return _FakeLogFrame(
+            [
+                row
+                for row in self.rows
+                if tuple(row.get(column) for column in columns) not in excluded
+            ],
+            self.columns,
+            self.tables,
+        )
+
+    def unionByName(self, other: _FakeLogFrame) -> _FakeLogFrame:
+        """Append another frame's rows.
+
+        Args:
+            other: Frame whose rows are appended.
+
+        Returns:
+            The combined frame.
+        """
+        return _FakeLogFrame(self.rows + other.rows, self.columns, self.tables)
+
+    def collect(self) -> list[dict[str, Any]]:
+        """Return the frame rows.
+
+        Returns:
+            Row mappings.
+        """
+        return [dict(row) for row in self.rows]
+
+    @property
+    def write(self) -> _FakeLogWriter:
+        """Return a writer bound to this frame and its shared table state.
+
+        Returns:
+            The writer double.
+        """
+        return _FakeLogWriter(self.rows, self.tables)
+
+
+class _FakeIngestSpark:
+    """Spark session double for the bronze ingestion loop and audit writes."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        """Store shared fake table state and minimal config/catalog doubles.
+
+        Args:
+            tables: Initial fake tables keyed by table name.
+        """
+        self.tables: dict[str, list[dict[str, Any]]] = {
+            name: [dict(row) for row in rows] for name, rows in (tables or {}).items()
+        }
+        self.conf: SimpleNamespace = SimpleNamespace(set=lambda key, value: None)
+        self.catalog: SimpleNamespace = SimpleNamespace(
+            tableExists=lambda name: name in self.tables
+        )
+
+    def table(self, name: str) -> _FakeLogFrame:
+        """Return a frame over the stored table rows.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            A frame over the table's rows.
+        """
+        rows: list[dict[str, Any]] = self.tables.get(name, [])
+        columns: list[str] = list(rows[0].keys()) if rows else list(ingest_helpers.LOG_COLUMNS)
+        return _FakeLogFrame(rows, columns, self.tables)
+
+    def createDataFrame(
+        self,
+        data: list[tuple[object, ...]],
+        schema: str = "",
+    ) -> _FakeLogFrame:
+        """Create a frame from audit row tuples and a schema string.
+
+        Args:
+            data: Row tuples in schema order.
+            schema: Comma-separated Spark schema fields.
+
+        Returns:
+            A frame with tuple rows mapped to column names.
+        """
+        columns: list[str] = [part.strip().split()[0] for part in schema.split(",") if part.strip()]
+        rows: list[dict[str, Any]] = [dict(zip(columns, row, strict=True)) for row in data]
+        return _FakeLogFrame(rows, columns, self.tables)
+
+
+def _install_fake_ingest_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a minimal fake ``pyspark.sql.functions`` module.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.lit = _fake_lit
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _failing_urlopen(request: Any, timeout: Any = 300) -> Any:
+    """Raise a deterministic download failure for ingest tests.
+
+    Args:
+        request: URL request passed by the ingester.
+        timeout: Ignored request timeout.
+
+    Returns:
+        Never returns; the function always raises.
+
+    Raises:
+        OSError: Always, to simulate a failed download attempt.
+    """
+    raise OSError("simulated download failure")
+
+
+class _CrashAfterFirstProgress:
+    """Progress writer double that crashes on the second row."""
+
+    def __init__(self, writer: Any) -> None:
+        """Store the real progress writer.
+
+        Args:
+            writer: Function used for the first progress write.
+        """
+        self.writer: Any = writer
+        self.calls: int = 0
+
+    def __call__(self, result_dir: str, payload: dict[str, object]) -> None:
+        """Forward the first progress write and crash on the second.
+
+        Args:
+            result_dir: Result directory passed to the writer.
+            payload: Progress payload.
+
+        Raises:
+            RuntimeError: On the second call to simulate a crash after a failure.
+        """
+        self.calls += 1
+        if self.calls >= 2:
+            raise RuntimeError("simulated crash after failure")
+        self.writer(result_dir, payload)
+
+
+def test_failure_row_is_persisted_before_a_later_crash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failure row is written before a crash aborts the remaining manifest.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        tmp_path: Temporary directory for ingestion output files.
+    """
+    _install_fake_ingest_pyspark(monkeypatch)
+    monkeypatch.setattr(ingest_spark, "urlopen", _failing_urlopen)
+    monkeypatch.setattr(ingest_spark.time, "sleep", lambda seconds: None)
+    result_dir: Path = tmp_path / "ingest_log"
+    result_dir.mkdir()
+    crashing_progress: _CrashAfterFirstProgress = _CrashAfterFirstProgress(
+        ingest_spark._write_progress
+    )
+    monkeypatch.setattr(ingest_spark, "_write_progress", crashing_progress)
+    manifest: pd.DataFrame = pd.DataFrame(
+        [
+            {
+                "service": "yellow",
+                "year_month": "2026-07",
+                "url": "https://example.test/yellow.parquet",
+                "size": "10",
+                "etag": "etag-yellow",
+            },
+            {
+                "service": "green",
+                "year_month": "2026-07",
+                "url": "https://example.test/green.parquet",
+                "size": "10",
+                "etag": "etag-green",
+            },
+        ]
+    )
+    spark: _FakeIngestSpark = _FakeIngestSpark()
+    with pytest.raises(RuntimeError, match="simulated crash after failure"):
+        ingest_spark.run_bronze_ingest(
+            spark,
+            manifest=manifest,
+            config={"services": ["yellow", "green"]},
+            max_cast_null_drift=0.01,
+            keep_landing=False,
+            landing_dir=str(tmp_path / "landing"),
+            result_dir=str(result_dir),
+            log_table="bronze_ingest_log",
+        )
+    rows: list[dict[str, Any]] = spark.tables.get("bronze_ingest_log", [])
+    assert len(rows) == 1
+    assert (rows[0]["service"], rows[0]["status"]) == ("yellow", "failed")
+    assert rows[0]["reason"] == "simulated download failure"
+    assert str(rows[0]["batch_id"]).startswith("yellow-2026-07-")
+
+
+def test_failed_rerun_preserves_previous_successful_audit_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed rerun appends its failure without deleting the earlier success.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        tmp_path: Temporary directory for ingestion output files.
+    """
+    _install_fake_ingest_pyspark(monkeypatch)
+    monkeypatch.setattr(ingest_spark, "urlopen", _failing_urlopen)
+    monkeypatch.setattr(ingest_spark.time, "sleep", lambda seconds: None)
+    result_dir: Path = tmp_path / "ingest_log"
+    result_dir.mkdir()
+    previous_row: tuple[object, ...] = ingest_helpers.success_log_row(
+        service="yellow",
+        year_month="2026-07",
+        url="https://example.test/yellow.parquet",
+        size_bytes=10,
+        etag="etag-old",
+        last_modified="Mon, 01 Jul 2026 00:00:00 GMT",
+        row_count=5,
+        ingested_at="2026-12-01T00:00:00+00:00",
+        batch_id="yellow-2026-07-aaaaaaaa",
+    )
+    previous: dict[str, Any] = ingest_helpers.row_as_dict(previous_row)
+    spark: _FakeIngestSpark = _FakeIngestSpark({"bronze_ingest_log": [previous]})
+    manifest: pd.DataFrame = pd.DataFrame(
+        [
+            {
+                "service": "yellow",
+                "year_month": "2026-07",
+                "url": "https://example.test/yellow.parquet",
+                "size": "10",
+                "etag": "etag-new",
+            }
+        ]
+    )
+    with pytest.raises(RuntimeError, match="1 files failed"):
+        ingest_spark.run_bronze_ingest(
+            spark,
+            manifest=manifest,
+            config={"services": ["yellow"]},
+            max_cast_null_drift=0.01,
+            keep_landing=False,
+            landing_dir=str(tmp_path / "landing"),
+            result_dir=str(result_dir),
+            log_table="bronze_ingest_log",
+        )
+    rows: list[dict[str, Any]] = spark.tables["bronze_ingest_log"]
+    assert len(rows) == 2
+    assert rows[0] == previous
+    assert rows[1]["service"] == "yellow"
+    assert rows[1]["year_month"] == "2026-07"
+    assert rows[1]["status"] == "failed"
+    assert rows[1]["reason"] == "simulated download failure"
+    assert rows[1]["batch_id"] != previous["batch_id"]
+
+
+def test_audit_write_upgrades_legacy_log_columns_and_keeps_history() -> None:
+    """A legacy log table missing columns is migrated without dropping old rows."""
+    previous_row: tuple[object, ...] = ingest_helpers.failure_log_row(
+        service="yellow",
+        year_month="2026-06",
+        url="https://example.test/yellow-2026-06.parquet",
+        size_bytes=0,
+        etag="",
+        last_modified="",
+        ingested_at="2026-12-01T00:00:00+00:00",
+        batch_id="yellow-2026-06-legacy01",
+        reason="old failure",
+    )
+    legacy: dict[str, Any] = ingest_helpers.row_as_dict(previous_row)
+    legacy.pop("reason")
+    new_row: tuple[object, ...] = ingest_helpers.failure_log_row(
+        service="yellow",
+        year_month="2026-07",
+        url="https://example.test/yellow-2026-07.parquet",
+        size_bytes=0,
+        etag="",
+        last_modified="",
+        ingested_at="2026-12-02T00:00:00+00:00",
+        batch_id="yellow-2026-07-new00001",
+        reason="new failure",
+    )
+    spark: _FakeIngestSpark = _FakeIngestSpark({"bronze_ingest_log": [legacy]})
+    fake_functions: SimpleNamespace = SimpleNamespace(lit=_fake_lit)
+    ingest_spark._write_log_rows(spark, "bronze_ingest_log", [new_row], fake_functions)
+    rows: list[dict[str, Any]] = spark.tables["bronze_ingest_log"]
+    assert len(rows) == 2
+    assert rows[0]["reason"] == ""
+    assert rows[0]["batch_id"] == "yellow-2026-06-legacy01"
+    assert rows[0]["status"] == "failed"
+    assert rows[1]["reason"] == "new failure"
+    assert rows[1]["batch_id"] == "yellow-2026-07-new00001"
