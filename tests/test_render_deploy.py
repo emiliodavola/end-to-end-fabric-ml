@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import tomllib
 from pathlib import Path
@@ -41,6 +42,81 @@ def _render_workflow() -> dict[str, Any]:
     if "on" not in workflow and "True" in workflow:
         workflow["on"] = workflow.pop("True")
     return workflow
+
+
+def _dockerignore_patterns() -> list[str]:
+    """Return the active pattern lines from ``.dockerignore``.
+
+    Returns:
+        Stripped, non-empty, non-comment lines in file order.
+    """
+    return [
+        line.strip()
+        for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _component_matches(pattern_component: str, path_component: str) -> bool:
+    """Match one path component against a single glob component.
+
+    Args:
+        pattern_component: One segment of a dockerignore pattern.
+        path_component: One segment of the candidate relative path.
+
+    Returns:
+        ``True`` when the component glob matches the path segment.
+    """
+    return fnmatch.fnmatchcase(path_component, pattern_component)
+
+
+def _glob_matches(pattern_parts: list[str], path_parts: list[str]) -> bool:
+    """Match dockerignore component globs, including ``**``, against a path.
+
+    Args:
+        pattern_parts: Slash-separated pattern components.
+        path_parts: Slash-separated candidate path components.
+
+    Returns:
+        ``True`` when the pattern covers the whole candidate path.
+    """
+    if not pattern_parts:
+        return not path_parts
+    head: str = pattern_parts[0]
+    if head == "**":
+        return _glob_matches(pattern_parts[1:], path_parts) or (
+            bool(path_parts) and _glob_matches(pattern_parts, path_parts[1:])
+        )
+    if not path_parts:
+        return False
+    return _component_matches(head, path_parts[0]) and _glob_matches(
+        pattern_parts[1:], path_parts[1:]
+    )
+
+
+def _dockerignore_excludes(patterns: list[str], relative_path: str) -> bool:
+    """Return whether ``.dockerignore`` patterns exclude a build-context path.
+
+    Args:
+        patterns: Active pattern lines from ``.dockerignore``.
+        relative_path: POSIX path relative to the build context root.
+
+    Returns:
+        ``True`` when an exclusion pattern matches the path or one of its parents.
+    """
+    path_parts: list[str] = [part for part in relative_path.split("/") if part]
+    prefixes: list[list[str]] = [path_parts[:index] for index in range(1, len(path_parts) + 1)]
+    excluded: bool = False
+    for raw in patterns:
+        negated: bool = raw.startswith("!")
+        body: str = raw[1:].strip() if negated else raw
+        cleaned: str = body.removeprefix("./").strip("/")
+        if not cleaned:
+            continue
+        pattern_parts: list[str] = cleaned.split("/")
+        if any(_glob_matches(pattern_parts, prefix) for prefix in prefixes):
+            excluded = not negated
+    return excluded
 
 
 def test_render_blueprint_declares_free_docker_service() -> None:
@@ -226,6 +302,67 @@ def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:
         "data",
     ):
         assert required in entries
+
+
+def test_dockerignore_mirrors_gitignore_log_tmp_scratch_and_ide_patterns() -> None:
+    """Local log, temp, scratch and IDE artifacts are excluded from the build context."""
+    dockerignore: set[str] = set(_dockerignore_patterns())
+    gitignore: set[str] = {
+        line.strip()
+        for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for pattern in (
+        "*.log",
+        "logs/",
+        "tmp/",
+        ".tmp/",
+        "scratch/",
+        "*.tmp",
+        "*.bak",
+        ".idea/",
+        ".vscode/",
+        "*.swp",
+        "*.swo",
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert pattern in gitignore
+        assert pattern in dockerignore
+    patterns: list[str] = _dockerignore_patterns()
+    for artifact in (
+        "serve.log",
+        "logs/serve.log",
+        "tmp/upload.json",
+        ".tmp/state.json",
+        "scratch/probe.py",
+        "run.tmp",
+        "backup.bak",
+        ".idea/workspace.xml",
+        ".vscode/settings.json",
+        "swap.swp",
+        "swap.swo",
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert _dockerignore_excludes(patterns, artifact), artifact
+
+
+def test_dockerignore_keeps_required_runtime_files_included() -> None:
+    """Runtime files copied into the dashboard image remain in the build context."""
+    patterns: list[str] = _dockerignore_patterns()
+    for runtime_file in (
+        "pyproject.toml",
+        "uv.lock",
+        "app/streamlit_app.py",
+        "app/readiness.py",
+        "scripts/dashboard.py",
+        "src/fabric_forecast/__init__.py",
+        ".streamlit/config.toml",
+    ):
+        assert not _dockerignore_excludes(patterns, runtime_file), runtime_file
 
 
 def test_ignore_files_cover_secret_patterns() -> None:
