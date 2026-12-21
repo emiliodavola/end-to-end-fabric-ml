@@ -151,7 +151,8 @@ render.yaml    # Render free Docker web service Blueprint (#87)
 src/fabric_forecast/  # shared forecast and data-platform library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
                # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
-               # dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer,
+               # dataplatform-profile, dataplatform-reliability, docs-consistency,
+               # full-teardown, gold-layer,
                # hourly-forecast, interval-calibration, monitoring, render-deployment,
                # shared-tooling, notebook-functions-refactor
 tests/         # pytest for scripts, the forecast library, notebooks and provisioning

@@ -1139,7 +1139,7 @@ scripts/capacity_utils.py  # deterministic Fabric capacity selection
 justfile                # portable POSIX sh / Windows pwsh; implemented: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast library, built into the pure-Python wheel
-odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
+odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, docs-consistency, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/fabric-versions.md # generated Fabric platform version snapshot
 ```
