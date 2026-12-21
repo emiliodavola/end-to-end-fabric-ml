@@ -12,7 +12,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from urllib.request import Request, urlopen
@@ -111,6 +111,28 @@ def _already_ingested(
     return spark.table(table).where(f"year_month = '{year_month}'").limit(1).count() > 0
 
 
+def missing_target_columns(
+    source_columns: Sequence[str],
+    target_fields: Mapping[str, Any],
+) -> list[str]:
+    """Return required target columns absent from a source frame.
+
+    Args:
+        source_columns: Column names present in the enriched source frame.
+        target_fields: Target-table fields keyed by column name, with Spark data
+            types exposing ``typeName()``.
+
+    Returns:
+        Sorted names of non-void target columns missing from the source.
+    """
+    present: set[str] = set(source_columns)
+    return sorted(
+        field_name
+        for field_name, data_type in target_fields.items()
+        if data_type.typeName() != "void" and field_name not in present
+    )
+
+
 def _align_to_target_schema(
     spark: Any,
     enriched: Any,
@@ -133,7 +155,8 @@ def _align_to_target_schema(
         The aligned DataFrame ready to write.
 
     Raises:
-        ValueError: If cast-null drift exceeds ``max_cast_null_drift``.
+        ValueError: If a required target column is missing from the source or
+            if cast-null drift exceeds ``max_cast_null_drift``.
     """
     aligned: Any = enriched
     if not spark.catalog.tableExists(table):
@@ -146,6 +169,9 @@ def _align_to_target_schema(
     target_fields: dict[str, Any] = {
         field.name: field.dataType for field in spark.table(table).schema.fields
     }
+    missing: list[str] = missing_target_columns(enriched.columns, target_fields)
+    if missing:
+        raise ValueError(f"missing target columns in source for {table}: {', '.join(missing)}")
     cast_targets: dict[str, Any] = {}
     for field_name, data_type in target_fields.items():
         if data_type.typeName() != "void" and field_name in enriched.columns:
@@ -159,10 +185,7 @@ def _align_to_target_schema(
     for field_name, data_type in target_fields.items():
         if data_type.typeName() == "void":
             continue
-        if field_name in enriched.columns:
-            aligned = aligned.withColumn(field_name, F.col(field_name).cast(data_type))
-        else:
-            aligned = aligned.withColumn(field_name, F.lit(None).cast(data_type))
+        aligned = aligned.withColumn(field_name, F.col(field_name).cast(data_type))
     if cast_targets:
         cast_null_row: dict[str, Any] = aligned.agg(*cast_null_expressions).first().asDict()
         for field_name in cast_targets:

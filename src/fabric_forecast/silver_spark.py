@@ -8,7 +8,7 @@ validation-check contracts live in :mod:`fabric_forecast.silver`.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import reduce
 from typing import Any
@@ -43,6 +43,213 @@ from fabric_forecast.silver import (
     service_mapping,
     source_fingerprint,
 )
+
+REPLAY_ROOT: str = "Files/_replay"
+DEFAULT_REPLAY_LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
+BATCH_METADATA_COLUMNS: frozenset[str] = frozenset(
+    {"_source_url", "_etag", "_ingested_at", "_batch_id"}
+)
+DUPLICATE_DATA_COLUMNS: tuple[str, ...] = tuple(
+    column for column in CANONICAL_COLUMNS if column not in BATCH_METADATA_COLUMNS
+)
+
+
+def duplicate_counts(sample: Any) -> tuple[int, int]:
+    """Count sample rows and distinct canonical data rows.
+
+    Distinctness ignores the per-batch ingestion metadata columns
+    (``_batch_id``, ``_ingested_at``, ``_source_url``, ``_etag``), so the same
+    canonical row written by two batches is still detected as a duplicate.
+
+    Args:
+        sample: Silver DataFrame filtered to one service and month.
+
+    Returns:
+        ``(rows, distinct_rows)`` for the duplicate-rate gate.
+    """
+    rows: int = sample.count()
+    distinct_rows: int = sample.select(*DUPLICATE_DATA_COLUMNS).distinct().count()
+    return rows, distinct_rows
+
+
+def replay_chunk_root(bronze_prefix: str, replay_root: str | None = None) -> str:
+    """Return the Spark path holding the replay source chunks.
+
+    ``Validate_Silver`` is attached to ``lh_silver`` while replay chunks live
+    in the ``lh_bronze`` lakehouse. When ``replay_root`` is omitted, the
+    absolute OneLake ABFS path is derived from the qualified bronze prefix.
+
+    Args:
+        bronze_prefix: Qualified ``workspace.lakehouse.schema`` bronze prefix.
+        replay_root: Optional explicit chunk root overriding the derived path.
+
+    Returns:
+        The Spark-readable replay chunk root.
+
+    Raises:
+        ValueError: If ``bronze_prefix`` is not a qualified three-part name.
+    """
+    if replay_root:
+        return replay_root.rstrip("/")
+    parts: list[str] = bronze_prefix.split(".")
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(f"bronze_prefix must be workspace.lakehouse.schema, got {bronze_prefix!r}")
+    workspace: str = parts[0]
+    lakehouse: str = parts[1]
+    return (
+        f"abfss://{workspace}@onelake.dfs.fabric.microsoft.com/{lakehouse}.Lakehouse/{REPLAY_ROOT}"
+    )
+
+
+def replay_ledger_status_ok(status_counts: Mapping[str, int]) -> bool:
+    """Return whether every replay ledger row reached ``done``.
+
+    Args:
+        status_counts: Replay ledger row counts keyed by status value.
+
+    Returns:
+        ``True`` when no non-``done`` status has a positive count.
+    """
+    return all(status == "done" or int(count) <= 0 for status, count in status_counts.items())
+
+
+def replay_count_mismatches(
+    chunk_counts: Mapping[tuple[str, str], int],
+    silver_counts: Mapping[tuple[str, str], int],
+) -> list[dict[str, object]]:
+    """Compare replay chunk and silver row counts per service and pickup month.
+
+    Args:
+        chunk_counts: Chunk row counts keyed by ``(service, pickup_month)``.
+        silver_counts: Silver row counts keyed by ``(service, pickup_month)``.
+
+    Returns:
+        One mismatch mapping per key whose counts differ, sorted by key.
+    """
+    mismatches: list[dict[str, object]] = []
+    for service, pickup_month in sorted(set(chunk_counts) | set(silver_counts)):
+        chunk_rows: int = int(chunk_counts.get((service, pickup_month), 0))
+        silver_rows: int = int(silver_counts.get((service, pickup_month), 0))
+        if chunk_rows != silver_rows:
+            mismatches.append(
+                {
+                    "service": service,
+                    "pickup_month": pickup_month,
+                    "chunk_rows": chunk_rows,
+                    "silver_rows": silver_rows,
+                }
+            )
+    return mismatches
+
+
+def validation_checks_with_replay(
+    checks: Mapping[str, bool],
+    replay: Mapping[str, Any],
+) -> dict[str, bool]:
+    """Add the replay reconciliation gate to the silver validation checks.
+
+    Args:
+        checks: Existing named validation check results.
+        replay: Replay reconciliation payload with an ``ok`` flag.
+
+    Returns:
+        A new ordered check mapping including ``replay_reconciliation_ok``.
+    """
+    merged: dict[str, bool] = dict(checks)
+    merged["replay_reconciliation_ok"] = bool(replay.get("ok", False))
+    return merged
+
+
+def replay_reconciliation(
+    spark: Any,
+    silver: Any,
+    *,
+    services: Sequence[str],
+    bronze_prefix: str,
+    replay_root: str | None = None,
+    ledger_table: str = DEFAULT_REPLAY_LEDGER_TABLE,
+) -> dict[str, Any]:
+    """Reconcile replay silver rows with replay chunks and the replay ledger.
+
+    The check is skipped (``present=False`` and ``ok=True``) when the replay
+    ledger has no rows in scope, preserving bulk-only validation. When replay
+    rows exist, every ledger row in scope must be ``done`` and the canonical
+    chunk counts per service and pickup month must match the silver counts.
+    Grouping by pickup month reconciles previous-month-file strays whose pickup
+    falls in the replay month.
+
+    Args:
+        spark: Active Spark session.
+        silver: Silver target DataFrame.
+        services: Services in validation scope.
+        bronze_prefix: Qualified ``workspace.lakehouse.schema`` bronze prefix.
+        replay_root: Optional explicit chunk root path.
+        ledger_table: Qualified replay ledger table name.
+
+    Returns:
+        Reconciliation payload with ``ok``, ``present``, ledger status counts,
+        chunk counts and mismatch rows.
+    """
+    chunk_root: str = replay_chunk_root(bronze_prefix, replay_root)
+    scope: set[str] = set(services)
+    ledger_present: bool = spark.catalog.tableExists(ledger_table)
+    status_counts: dict[str, int] = {}
+    ledger_services: set[str] = set()
+    if ledger_present:
+        for row in spark.table(ledger_table).groupBy("service", "status").count().collect():
+            service: str = str(row["service"])
+            if service not in scope:
+                continue
+            status: str = str(row["status"])
+            status_count: int = int(row["count"] or 0)
+            status_counts[status] = status_counts.get(status, 0) + status_count
+            if status_count > 0:
+                ledger_services.add(service)
+    ledger_rows: int = sum(status_counts.values())
+    chunk_services: list[str] = sorted(ledger_services)
+    chunk_counts: dict[tuple[str, str], int] = {}
+    chunk_rows: int = 0
+    if ledger_rows > 0:
+        for service in chunk_services:
+            chunk_frame: Any = spark.read.parquet(f"{chunk_root}/{service}")
+            for row in chunk_frame.groupBy("slice_label").count().collect():
+                label: str = str(row["slice_label"])
+                pickup_month: str = label[:7]
+                slot_rows: int = int(row["count"] or 0)
+                chunk_counts[(service, pickup_month)] = (
+                    chunk_counts.get((service, pickup_month), 0) + slot_rows
+                )
+                chunk_rows += slot_rows
+    silver_counts: dict[tuple[str, str], int] = {}
+    if chunk_counts:
+        from pyspark.sql import functions as F
+
+        chunk_months: list[str] = sorted({month for _, month in chunk_counts})
+        silver_rows: Any = (
+            silver.where(F.col("service").isin(chunk_services))
+            .where(F.col("pickup_ts").isNotNull())
+            .withColumn("pickup_month", F.date_format(F.col("pickup_ts"), "yyyy-MM"))
+            .where(F.col("pickup_month").isin(chunk_months))
+            .groupBy("service", "pickup_month")
+            .count()
+            .collect()
+        )
+        for row in silver_rows:
+            silver_counts[(str(row["service"]), str(row["pickup_month"]))] = int(row["count"] or 0)
+    mismatches: list[dict[str, object]] = replay_count_mismatches(chunk_counts, silver_counts)
+    present: bool = ledger_rows > 0
+    ledger_ok: bool = replay_ledger_status_ok(status_counts)
+    ok: bool = (not present) or (ledger_ok and bool(chunk_services) and not mismatches)
+    return {
+        "ok": ok,
+        "present": present,
+        "ledger_table": ledger_table,
+        "ledger_status_counts": dict(sorted(status_counts.items())),
+        "chunk_root": chunk_root,
+        "chunk_services": chunk_services,
+        "chunk_rows": chunk_rows,
+        "mismatches": mismatches,
+    }
 
 
 def _column_or_null(df: Any, spec: FieldSpec, F: Any) -> Any:
@@ -467,6 +674,8 @@ def run_silver_validation(
     bronze_prefix: str,
     result_dir: str,
     tolerance: float = FH_HV_TOTAL_TOLERANCE,
+    replay_root: str | None = None,
+    replay_ledger_table: str = DEFAULT_REPLAY_LEDGER_TABLE,
 ) -> dict[str, Any]:
     """Run reconciliation, quality and schema validation for the silver table.
 
@@ -476,6 +685,9 @@ def run_silver_validation(
         bronze_prefix: Qualified prefix for bronze service tables.
         result_dir: Directory for ``silver_validation.json``.
         tolerance: Allowed fhvhv passenger-total difference.
+        replay_root: Optional replay chunk root; defaults to the OneLake path
+            derived from ``bronze_prefix``.
+        replay_ledger_table: Qualified replay ledger table name.
 
     Returns:
         The validation result mapping written to ``silver_validation.json``.
@@ -485,6 +697,7 @@ def run_silver_validation(
     """
     from pyspark.sql import functions as F
 
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
     target_table: str = settings.target_table
     if not spark.catalog.tableExists(target_table):
         missing_result: dict[str, Any] = {
@@ -576,9 +789,19 @@ def run_silver_validation(
         (F.col("service") == settings.duplicate_service)
         & (F.col("year_month") == settings.sample_month)
     )
-    duplicate_rows: int = duplicate_sample.count()
-    distinct_rows: int = duplicate_sample.distinct().count()
+    duplicate_rows: int
+    distinct_rows: int
+    duplicate_rows, distinct_rows = duplicate_counts(duplicate_sample)
     duplicate_sample_rate: float = duplicate_rate(duplicate_rows, distinct_rows)
+
+    replay: dict[str, Any] = replay_reconciliation(
+        spark,
+        silver,
+        services=settings.services,
+        bronze_prefix=bronze_prefix,
+        replay_root=replay_root,
+        ledger_table=replay_ledger_table,
+    )
 
     bronze_fhvhv: Any = spark.read.table(f"{bronze_prefix}.bronze_fhvhv").where(
         F.col("year_month") == settings.sample_month
@@ -600,7 +823,7 @@ def run_silver_validation(
     properties: list[Any] = spark.sql(f"SHOW TBLPROPERTIES {target_table}").collect()
     cdf_enabled: bool = cdf_property_enabled(properties)
 
-    checks: dict[str, bool] = build_validation_checks(
+    base_checks: dict[str, bool] = build_validation_checks(
         schema_ok=schema_ok,
         mismatch_count=mismatch_count,
         missing_bronze=missing_bronze,
@@ -615,6 +838,7 @@ def run_silver_validation(
         max_unknown_zone_rate=settings.thresholds.max_unknown_zone_rate,
         max_duplicate_rate=settings.thresholds.max_duplicate_rate,
     )
+    checks: dict[str, bool] = validation_checks_with_replay(base_checks, replay)
     result: dict[str, Any] = build_validation_result(
         target_table=target_table,
         checked_at=datetime.now(UTC).isoformat(),
@@ -641,6 +865,7 @@ def run_silver_validation(
         total_difference=total_difference,
         tolerance=tolerance,
     )
+    result["replay"] = replay
     _write_json(f"{result_dir}/silver_validation.json", result, indent=2)
     print(json.dumps(result, indent=2, default=str))
     if result["status"] != "passed":

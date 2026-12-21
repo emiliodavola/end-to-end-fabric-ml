@@ -3,12 +3,54 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import ingest_helpers
 import pytest
 
+from fabric_forecast import ingest_spark
+
 ROOT: Path = Path(__file__).resolve().parents[1]
+
+
+def _field(name: str, type_name: str) -> SimpleNamespace:
+    """Build a fake Spark schema field.
+
+    Args:
+        name: Column name.
+        type_name: Spark type name returned by ``typeName()``.
+
+    Returns:
+        A namespace with ``name`` and ``dataType.typeName()``.
+    """
+    return SimpleNamespace(name=name, dataType=SimpleNamespace(typeName=lambda: type_name))
+
+
+class _ColumnsFrame:
+    """Minimal frame that records dropped columns."""
+
+    def __init__(self, columns: list[str], fields: list[SimpleNamespace]) -> None:
+        """Store the frame columns and schema fields.
+
+        Args:
+            columns: Present column names.
+            fields: Fake Spark schema fields.
+        """
+        self.columns: list[str] = columns
+        self.schema: SimpleNamespace = SimpleNamespace(fields=fields)
+
+    def drop(self, column: str) -> _ColumnsFrame:
+        """Remove one column from the frame.
+
+        Args:
+            column: Column name to remove.
+
+        Returns:
+            This frame after the column is removed.
+        """
+        self.columns = [name for name in self.columns if name != column]
+        return self
 
 
 def test_success_log_row_has_present_status_and_no_reason() -> None:
@@ -69,3 +111,52 @@ def test_ingest_notebook_delegates_batching_and_failures_to_shared_adapter() -> 
     assert ".limit(1).count() > 0" in adapter_text
     assert ".limit(src_count + 1)" in adapter_text
     assert adapter_text.count("saveAsTable(log_table)") == 1
+
+
+def test_missing_target_columns_reports_required_columns_only() -> None:
+    """Void target columns are optional; missing required columns are sorted."""
+    target_fields: dict[str, Any] = {
+        "zeta": SimpleNamespace(typeName=lambda: "double"),
+        "alpha": SimpleNamespace(typeName=lambda: "string"),
+        "legacy": SimpleNamespace(typeName=lambda: "void"),
+        "present": SimpleNamespace(typeName=lambda: "int"),
+    }
+    assert ingest_spark.missing_target_columns(["present"], target_fields) == ["alpha", "zeta"]
+    assert ingest_spark.missing_target_columns(["present", "alpha", "zeta"], target_fields) == []
+
+
+def test_missing_target_column_fails_instead_of_null_filling() -> None:
+    """A source missing a target column raises a clear ingestion failure."""
+    fields: list[SimpleNamespace] = [
+        _field("service", "string"),
+        _field("fare_amount", "double"),
+        _field("airport_fee", "double"),
+        _field("legacy_void", "void"),
+    ]
+    spark: SimpleNamespace = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda table: True),
+        table=lambda table: SimpleNamespace(schema=SimpleNamespace(fields=fields)),
+    )
+    enriched: SimpleNamespace = SimpleNamespace(columns=["service", "fare_amount"])
+    with pytest.raises(
+        ValueError, match=r"missing target columns in source for bronze_yellow: airport_fee"
+    ):
+        ingest_spark._align_to_target_schema(
+            spark, enriched, "bronze_yellow", 10, 0.01, SimpleNamespace()
+        )
+
+
+def test_align_without_existing_table_still_drops_void_columns() -> None:
+    """The create-table alignment path keeps its void-column cleanup."""
+    frame: _ColumnsFrame = _ColumnsFrame(
+        ["service", "legacy_void"],
+        [_field("service", "string"), _field("legacy_void", "void")],
+    )
+    spark: SimpleNamespace = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda table: False)
+    )
+    aligned: Any = ingest_spark._align_to_target_schema(
+        spark, frame, "bronze_yellow", 3, 0.01, SimpleNamespace()
+    )
+    assert aligned is frame
+    assert aligned.columns == ["service"]
