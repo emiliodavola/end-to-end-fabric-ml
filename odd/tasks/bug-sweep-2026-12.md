@@ -44,11 +44,11 @@ Objective: fix all 50 open GitHub `bug` issues (#199–#267) with one bounded su
 | T13 | S13 | #236 | delegated (gentle-ai-worker) | done | commit `b86a60f`; sanitized `safe_error` logs, redacted/bounded Render failure output; 57 focused passed; docs in `e9fabb1`; Risk: item 3; native review approved and acknowledged (`review-9040bafaa51c7bea`, 3 lenses; CRITICAL refuted; advisory warnings non-blocking) |
 | T14 | S14 | #243 | delegated (gentle-ai-worker) | done | commit `9b4555e`; shared `complete_window_totals` predicate between dashboard and `evaluate_intervals`; 17 focused passed; Risk: item 3 |
 | T15 | S15 | #214 | delegated (gentle-ai-worker) | done | commit `af98686`; `reset_months` entries added to settings set, rebuild vs skip tests; 19 focused passed; Risk: item 3 |
-| T16 | S16 | #201 | delegated (gentle-ai-worker) | pending | |
-| T17 | S17 | #221 | delegated (gentle-ai-worker) | pending | |
-| T18 | S18 | #203 | delegated (gentle-ai-worker) | pending | |
-| T19 | S19 | #240 | delegated (gentle-ai-worker) | pending | |
-| T20 | S20 | #222 | delegated (gentle-ai-worker) | pending | |
+| T16 | S16 | #201 | delegated (gentle-ai-worker) | done | commit `d3216a6`; conditional MERGE updates incomplete `gold_monitoring` rows and freezes `complete=true`; 34 focused passed; docs in `3aa489d`; Risk: item 3 |
+| T17 | S17 | #221 | delegated (gentle-ai-worker) | done | commit `8682c55`; replay `canonical_frame` delegates to shared `silver_spark.canonical_frame`, parity tests; 20 focused passed; Risk: none |
+| T18 | S18 | #203 | delegated (gentle-ai-worker) | done | commit `5ac54e9`; `width_variation` threshold capped by achievable `h` blocks per level; 6 focused passed; docs in commit + `3aa489d`; Risk: item 3 |
+| T19 | S19 | #240 | delegated (gentle-ai-worker) | done | commit `8e31cd2`; `[client] showErrorDetails = "none"`, top-level sanitized render guard, tolerant timestamp coercion; 46 focused passed; Risk: item 3 |
+| T20 | S20 | #222 | delegated (gentle-ai-worker) | done | commit `be7cb3e`; UTC session timezone pinned in the five data-platform notebooks + contract test; 8 focused passed; Risk: item 3 |
 
 ## Log
 
@@ -81,3 +81,5 @@ L7 (2026-12-21): Wave 3 specs S11-S15 added (issues #208, #218, #236, #243, #214
 L8 (2026-12-21): Wave 3 committed per issue: `72210b4` (#208), `e577b6d` (#218), `b86a60f` (#236), `9b4555e` (#243), `af98686` (#214), plus docs `e9fabb1` (replay lease, render log redaction). Parent verification: `uv run pytest -q` 809 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green; scratch `%TEMP%\opencode\bug214-diff` removed. Native assess `beb6368..HEAD` became `high` (`shell_source` on `.github/workflows/deploy-render.yml`); START of the accumulated candidate failed with `lens_context_budget_exceeded` (no authority created), so the review was scoped to commit `b86a60f` (#236) in a temporary worktree (`C:\Users\elaze\Desktop\end-to-end-fabric-ml-worktrees\review-236`, removed after acknowledgement). User consented to review; lenses `review-risk`, `review-resilience`, `review-reliability` ran, the single CRITICAL (`R4-traceback-observability-loss`) was refuted, advisory warnings remain non-blocking, and `review acknowledge-approved` returned `gentle-ai.review-acknowledged/v1` with `authority: burned` (lineage `review-9040bafaa51c7bea`, consumed revision `sha256:0b88c2e08efa024fcda8aadd6190ccf3043a5f9ddf68fda009eca8cc0c207e9c`).
 
 L9 (2026-12-21): Wave 4 specs S16-S20 added (issues #201, #221, #203, #240, #222); delegated to five `gentle-ai-worker` subagents on disjoint surfaces.
+
+L10 (2026-12-21): Wave 4 committed per issue: `d3216a6` (#201), `8682c55` (#221), `5ac54e9` (#203), `8e31cd2` (#240), `be7cb3e` (#222), plus docs `3aa489d` (monitoring persistence, width-variation gate in README/runbook). Parent verification: `uv run pytest -q` 826 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green.
