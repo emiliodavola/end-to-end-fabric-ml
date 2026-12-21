@@ -11,9 +11,15 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import SplitResult, urlsplit
 
 from fabric_forecast.config import VALID_SERVICES
-from fabric_forecast.timegrid import DEFAULT_D_MAX_HOURS, DEFAULT_HORIZON_HOURS, month_range
+from fabric_forecast.timegrid import (
+    DEFAULT_D_MAX_HOURS,
+    DEFAULT_HORIZON_HOURS,
+    month_range,
+    parse_month,
+)
 
 IDENTIFIER_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TABLE_NAME_PATTERN: re.Pattern[str] = re.compile(
@@ -25,9 +31,13 @@ PATH_COMPONENT_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]+$")
 RESET_TABLE_PATTERN: re.Pattern[str] = re.compile(
     r"^(?:bronze_(?:yellow|green|fhv|fhvhv)(?:_\d{4}_\d{2})?|bronze_ingest_log)$"
 )
+MANIFEST_URL_HOST: str = "d37ci6vzurychx.cloudfront.net"
+MANIFEST_URL_PATH_PREFIX: str = "/trip-data/"
 
 __all__: list[str] = [
     "IDENTIFIER_PATTERN",
+    "MANIFEST_URL_HOST",
+    "MANIFEST_URL_PATH_PREFIX",
     "PATH_COMPONENT_PATTERN",
     "RESET_TABLE_PATTERN",
     "SLICE_LABEL_PATTERN",
@@ -36,6 +46,7 @@ __all__: list[str] = [
     "VALID_SERVICES",
     "validate_gold_config",
     "validate_identifier",
+    "validate_manifest_url",
     "validate_path_component",
     "validate_relative_path",
     "validate_reset_table",
@@ -43,6 +54,7 @@ __all__: list[str] = [
     "validate_slice_label",
     "validate_table_name",
     "validate_table_suffix",
+    "validate_year_month",
 ]
 
 
@@ -134,6 +146,52 @@ def validate_slice_label(value: str) -> str:
     text: str = str(value).strip()
     if not SLICE_LABEL_PATTERN.fullmatch(text):
         raise ValueError(f"invalid slice label: {value!r}")
+    return text
+
+
+def validate_year_month(value: str) -> str:
+    """Validate a strict ``YYYY-MM`` manifest month key.
+
+    Args:
+        value: Candidate month key.
+
+    Returns:
+        The unchanged month key.
+
+    Raises:
+        ValueError: If the value is not a valid ``YYYY-MM`` month.
+    """
+    text: str = str(value)
+    parse_month(text)
+    return text
+
+
+def validate_manifest_url(value: str) -> str:
+    """Validate a manifest URL against the fixed NYC TLC CloudFront location.
+
+    Args:
+        value: Candidate download URL.
+
+    Returns:
+        The unchanged URL.
+
+    Raises:
+        ValueError: If the scheme, host, path prefix, filename or URL extras
+            do not match the fixed CloudFront trip-data location.
+    """
+    text: str = str(value).strip()
+    parts: SplitResult = urlsplit(text)
+    if parts.scheme != "https" or parts.netloc != MANIFEST_URL_HOST:
+        raise ValueError(f"invalid manifest url: {value!r}")
+    if parts.query or parts.fragment or "?" in text or "#" in text:
+        raise ValueError(f"invalid manifest url: {value!r}")
+    if not parts.path.startswith(MANIFEST_URL_PATH_PREFIX):
+        raise ValueError(f"invalid manifest url: {value!r}")
+    filename: str = parts.path[len(MANIFEST_URL_PATH_PREFIX) :]
+    try:
+        validate_path_component(filename)
+    except ValueError as exc:
+        raise ValueError(f"invalid manifest url: {value!r}") from exc
     return text
 
 

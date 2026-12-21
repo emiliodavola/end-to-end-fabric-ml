@@ -11,9 +11,49 @@ import ingest_helpers
 import pandas as pd
 import pytest
 
-from fabric_forecast import ingest_spark
+from fabric_forecast import ingest, ingest_spark
 
 ROOT: Path = Path(__file__).resolve().parents[1]
+VALID_YELLOW_URL: str = (
+    "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-07.parquet"
+)
+VALID_GREEN_URL: str = (
+    "https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2026-07.parquet"
+)
+INVALID_MANIFEST_CASES: list[tuple[str, str, str, str]] = [
+    ("yellow", "2026-07' OR '1'='1", VALID_YELLOW_URL, "invalid month"),
+    ("yellow'; DROP TABLE bronze_yellow; --", "2026-07", VALID_YELLOW_URL, "invalid service"),
+    (
+        "yellow",
+        "2026-07",
+        "https://evil.example/trip-data/yellow_tripdata_2026-07.parquet",
+        "invalid manifest url",
+    ),
+    (
+        "yellow",
+        "2026-07",
+        "https://d37ci6vzurychx.cloudfront.net/other/yellow_tripdata_2026-07.parquet",
+        "invalid manifest url",
+    ),
+    (
+        "yellow",
+        "2026-07",
+        "https://d37ci6vzurychx.cloudfront.net/trip-data/../../yellow_tripdata_2026-07.parquet",
+        "invalid manifest url",
+    ),
+    (
+        "yellow",
+        "2026-07",
+        "http://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-07.parquet",
+        "invalid manifest url",
+    ),
+    (
+        "yellow",
+        "2026-07",
+        "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-07.parquet?x=1",
+        "invalid manifest url",
+    ),
+]
 
 
 def _field(name: str, type_name: str) -> SimpleNamespace:
@@ -188,6 +228,55 @@ def _fake_lit(value: Any) -> _FakeSparkLiteral:
     return _FakeSparkLiteral(value)
 
 
+class _FakeSparkCondition:
+    """Recorded equality condition for Spark filter-expression tests."""
+
+    def __init__(self, column: str, value: Any) -> None:
+        """Store the compared column name and value.
+
+        Args:
+            column: Column name in the comparison.
+            value: Value compared against the column.
+        """
+        self.column: str = column
+        self.value: Any = value
+
+
+class _FakeSparkColumn:
+    """Column reference returned by the fake Spark functions module."""
+
+    def __init__(self, name: str) -> None:
+        """Store the referenced column name.
+
+        Args:
+            name: Column name.
+        """
+        self.name: str = name
+
+    def __eq__(self, other: object) -> Any:
+        """Build a fake equality condition for a column comparison.
+
+        Args:
+            other: Value compared against the column.
+
+        Returns:
+            The fake condition capturing the column and value.
+        """
+        return _FakeSparkCondition(self.name, other)
+
+
+def _fake_col(name: str) -> _FakeSparkColumn:
+    """Return a fake Spark column reference.
+
+    Args:
+        name: Column name.
+
+    Returns:
+        The column double.
+    """
+    return _FakeSparkColumn(name)
+
+
 class _FakeLogWriter:
     """Writer double recording audit-log overwrites."""
 
@@ -260,6 +349,7 @@ class _FakeLogFrame:
         rows: list[dict[str, Any]],
         columns: list[str],
         tables: dict[str, list[dict[str, Any]]],
+        where_conditions: list[Any] | None = None,
     ) -> None:
         """Store rows, column names and shared fake table state.
 
@@ -267,10 +357,12 @@ class _FakeLogFrame:
             rows: Row mappings in the frame.
             columns: Frame column names.
             tables: Shared fake tables keyed by table name.
+            where_conditions: Optional shared list collecting ``where`` arguments.
         """
         self.rows: list[dict[str, Any]] = [dict(row) for row in rows]
         self.columns: list[str] = list(columns)
         self.tables: dict[str, list[dict[str, Any]]] = tables
+        self.where_conditions: list[Any] = where_conditions if where_conditions is not None else []
 
     def select(self, *columns: str) -> _FakeLogFrame:
         """Return a frame projected to the requested columns.
@@ -285,6 +377,7 @@ class _FakeLogFrame:
             [{column: row.get(column) for column in columns} for row in self.rows],
             list(columns),
             self.tables,
+            self.where_conditions,
         )
 
     def withColumn(self, name: str, value: Any) -> _FakeLogFrame:
@@ -302,7 +395,38 @@ class _FakeLogFrame:
         columns: list[str] = list(self.columns)
         if name not in columns:
             columns.append(name)
-        return _FakeLogFrame(rows, columns, self.tables)
+        return _FakeLogFrame(rows, columns, self.tables, self.where_conditions)
+
+    def where(self, condition: Any) -> _FakeLogFrame:
+        """Record a filter condition and return the same frame.
+
+        Args:
+            condition: Filter condition passed by the adapter.
+
+        Returns:
+            This frame.
+        """
+        self.where_conditions.append(condition)
+        return self
+
+    def limit(self, count: int) -> _FakeLogFrame:
+        """Accept a row limit without changing the frame.
+
+        Args:
+            count: Maximum number of rows requested.
+
+        Returns:
+            This frame.
+        """
+        return self
+
+    def count(self) -> int:
+        """Return the number of stored rows.
+
+        Returns:
+            Row count of the frame.
+        """
+        return len(self.rows)
 
     def join(self, other: _FakeLogFrame, columns: list[str], how: str) -> _FakeLogFrame:
         """Apply the left-anti key exclusion used by the audit-log merge.
@@ -331,6 +455,7 @@ class _FakeLogFrame:
             ],
             self.columns,
             self.tables,
+            self.where_conditions,
         )
 
     def unionByName(self, other: _FakeLogFrame) -> _FakeLogFrame:
@@ -342,7 +467,9 @@ class _FakeLogFrame:
         Returns:
             The combined frame.
         """
-        return _FakeLogFrame(self.rows + other.rows, self.columns, self.tables)
+        return _FakeLogFrame(
+            self.rows + other.rows, self.columns, self.tables, self.where_conditions
+        )
 
     def collect(self) -> list[dict[str, Any]]:
         """Return the frame rows.
@@ -378,6 +505,8 @@ class _FakeIngestSpark:
         self.catalog: SimpleNamespace = SimpleNamespace(
             tableExists=lambda name: name in self.tables
         )
+        self.where_conditions: list[Any] = []
+        self.sql_statements: list[str] = []
 
     def table(self, name: str) -> _FakeLogFrame:
         """Return a frame over the stored table rows.
@@ -390,7 +519,15 @@ class _FakeIngestSpark:
         """
         rows: list[dict[str, Any]] = self.tables.get(name, [])
         columns: list[str] = list(rows[0].keys()) if rows else list(ingest_helpers.LOG_COLUMNS)
-        return _FakeLogFrame(rows, columns, self.tables)
+        return _FakeLogFrame(rows, columns, self.tables, self.where_conditions)
+
+    def sql(self, statement: str) -> None:
+        """Record a SQL statement executed by the adapter.
+
+        Args:
+            statement: SQL statement text.
+        """
+        self.sql_statements.append(statement)
 
     def createDataFrame(
         self,
@@ -421,6 +558,7 @@ def _install_fake_ingest_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
     sql_module: Any = ModuleType("pyspark.sql")
     functions_module: Any = ModuleType("pyspark.sql.functions")
     functions_module.lit = _fake_lit
+    functions_module.col = _fake_col
     sql_module.functions = functions_module
     pyspark_module.sql = sql_module
     monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
@@ -442,6 +580,22 @@ def _failing_urlopen(request: Any, timeout: Any = 300) -> Any:
         OSError: Always, to simulate a failed download attempt.
     """
     raise OSError("simulated download failure")
+
+
+def _forbidden_urlopen(request: Any, timeout: Any = 300) -> Any:
+    """Fail the test if validation allowed a network request.
+
+    Args:
+        request: URL request passed by the ingester.
+        timeout: Ignored request timeout.
+
+    Returns:
+        Never returns; the function always raises.
+
+    Raises:
+        AssertionError: Always, to prove no network operation occurred.
+    """
+    raise AssertionError(f"unexpected network request: {request!r}")
 
 
 class _CrashAfterFirstProgress:
@@ -496,14 +650,14 @@ def test_failure_row_is_persisted_before_a_later_crash(
             {
                 "service": "yellow",
                 "year_month": "2026-07",
-                "url": "https://example.test/yellow.parquet",
+                "url": VALID_YELLOW_URL,
                 "size": "10",
                 "etag": "etag-yellow",
             },
             {
                 "service": "green",
                 "year_month": "2026-07",
-                "url": "https://example.test/green.parquet",
+                "url": VALID_GREEN_URL,
                 "size": "10",
                 "etag": "etag-green",
             },
@@ -546,7 +700,7 @@ def test_failed_rerun_preserves_previous_successful_audit_history(
     previous_row: tuple[object, ...] = ingest_helpers.success_log_row(
         service="yellow",
         year_month="2026-07",
-        url="https://example.test/yellow.parquet",
+        url=VALID_YELLOW_URL,
         size_bytes=10,
         etag="etag-old",
         last_modified="Mon, 01 Jul 2026 00:00:00 GMT",
@@ -561,7 +715,7 @@ def test_failed_rerun_preserves_previous_successful_audit_history(
             {
                 "service": "yellow",
                 "year_month": "2026-07",
-                "url": "https://example.test/yellow.parquet",
+                "url": VALID_YELLOW_URL,
                 "size": "10",
                 "etag": "etag-new",
             }
@@ -624,3 +778,161 @@ def test_audit_write_upgrades_legacy_log_columns_and_keeps_history() -> None:
     assert rows[0]["status"] == "failed"
     assert rows[1]["reason"] == "new failure"
     assert rows[1]["batch_id"] == "yellow-2026-07-new00001"
+
+
+def _manifest_frame(service: str, year_month: str, url: str) -> pd.DataFrame:
+    """Build a one-row manifest frame for validation tests.
+
+    Args:
+        service: Manifest service value.
+        year_month: Manifest month value.
+        url: Manifest URL value.
+
+    Returns:
+        A one-row manifest DataFrame with all manifest columns.
+    """
+    return pd.DataFrame(
+        [
+            {
+                "service": service,
+                "year_month": year_month,
+                "url": url,
+                "size": "10",
+                "etag": "etag-yellow",
+                "last_modified": "Tue",
+                "status": "present",
+            }
+        ]
+    )
+
+
+def test_load_manifest_keeps_valid_rows_unchanged(tmp_path: Path) -> None:
+    """A valid manifest CSV loads with its values intact.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    manifest_path: Path = tmp_path / "manifest.csv"
+    _manifest_frame("yellow", "2026-07", VALID_YELLOW_URL).to_csv(manifest_path, index=False)
+    loaded: pd.DataFrame = ingest.load_manifest(str(manifest_path))
+    assert list(loaded["service"]) == ["yellow"]
+    assert list(loaded["year_month"]) == ["2026-07"]
+    assert list(loaded["url"]) == [VALID_YELLOW_URL]
+
+
+@pytest.mark.parametrize(("service", "year_month", "url", "match"), INVALID_MANIFEST_CASES)
+def test_load_manifest_rejects_invalid_rows(
+    tmp_path: Path,
+    service: str,
+    year_month: str,
+    url: str,
+    match: str,
+) -> None:
+    """The loader rejects invalid service, month and URL values.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        service: Manifest service value.
+        year_month: Manifest month value.
+        url: Manifest URL value.
+        match: Expected error substring.
+    """
+    manifest_path: Path = tmp_path / "manifest.csv"
+    _manifest_frame(service, year_month, url).to_csv(manifest_path, index=False)
+    with pytest.raises(ValueError, match=match):
+        ingest.load_manifest(str(manifest_path))
+
+
+@pytest.mark.parametrize(("service", "year_month", "url", "match"), INVALID_MANIFEST_CASES)
+def test_run_bronze_ingest_rejects_invalid_rows_before_operations(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    service: str,
+    year_month: str,
+    url: str,
+    match: str,
+) -> None:
+    """The Spark adapter rejects invalid manifest rows before I/O or SQL.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        tmp_path: Temporary directory fixture.
+        service: Manifest service value.
+        year_month: Manifest month value.
+        url: Manifest URL value.
+        match: Expected error substring.
+    """
+    _install_fake_ingest_pyspark(monkeypatch)
+    monkeypatch.setattr(ingest_spark, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(ingest_spark.time, "sleep", lambda seconds: None)
+    result_dir: Path = tmp_path / "ingest_log"
+    result_dir.mkdir()
+    landing_dir: Path = tmp_path / "landing"
+    spark: _FakeIngestSpark = _FakeIngestSpark()
+    with pytest.raises(ValueError, match=match):
+        ingest_spark.run_bronze_ingest(
+            spark,
+            manifest=_manifest_frame(service, year_month, url),
+            config={"services": ["yellow"]},
+            max_cast_null_drift=0.01,
+            keep_landing=False,
+            landing_dir=str(landing_dir),
+            result_dir=str(result_dir),
+            log_table="bronze_ingest_log",
+        )
+    assert list(result_dir.iterdir()) == []
+    assert not landing_dir.exists()
+    assert spark.sql_statements == []
+    assert spark.where_conditions == []
+
+
+def test_run_bronze_ingest_filters_with_column_expression(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Year-month filtering uses a DataFrame column expression, not raw SQL.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        tmp_path: Temporary directory fixture.
+    """
+    _install_fake_ingest_pyspark(monkeypatch)
+    monkeypatch.setattr(ingest_spark, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(ingest_spark.time, "sleep", lambda seconds: None)
+    result_dir: Path = tmp_path / "ingest_log"
+    result_dir.mkdir()
+    previous_row: tuple[object, ...] = ingest.success_log_row(
+        service="yellow",
+        year_month="2026-07",
+        url=VALID_YELLOW_URL,
+        size_bytes=10,
+        etag="etag-yellow",
+        last_modified="Tue",
+        row_count=5,
+        ingested_at="2026-12-01T00:00:00+00:00",
+        batch_id="yellow-2026-07-aaaaaaaa",
+    )
+    previous: dict[str, Any] = ingest.row_as_dict(previous_row)
+    spark: _FakeIngestSpark = _FakeIngestSpark(
+        {
+            "bronze_ingest_log": [previous],
+            "bronze_yellow": [{"year_month": "2026-07"}],
+        }
+    )
+    summary: dict[str, object] = ingest_spark.run_bronze_ingest(
+        spark,
+        manifest=_manifest_frame("yellow", "2026-07", VALID_YELLOW_URL),
+        config={"services": ["yellow"]},
+        max_cast_null_drift=0.01,
+        keep_landing=False,
+        landing_dir=str(tmp_path / "landing"),
+        result_dir=str(result_dir),
+        log_table="bronze_ingest_log",
+    )
+    assert summary["skipped"] == 1
+    assert len(spark.where_conditions) == 1
+    condition: Any = spark.where_conditions[0]
+    assert not isinstance(condition, str)
+    assert isinstance(condition, _FakeSparkCondition)
+    assert condition.column == "year_month"
+    assert condition.value == "2026-07"

@@ -27,8 +27,14 @@ from fabric_forecast.ingest import (
     build_progress_payload,
     failure_log_row,
     success_log_row,
+    validate_manifest_entry,
 )
 from fabric_forecast.quality import cast_null_drift_counts, cast_null_drift_rate
+from fabric_forecast.validation import (
+    validate_service,
+    validate_table_name,
+    validate_year_month,
+)
 
 
 def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
@@ -114,6 +120,7 @@ def _already_ingested(
     year_month: str,
     etag: str,
     table: str,
+    F: Any,
 ) -> bool:
     """Return True when the log etag matches and the target partition exists.
 
@@ -124,15 +131,23 @@ def _already_ingested(
         year_month: Month key, ``YYYY-MM``.
         etag: The manifest ETag for the file.
         table: Target bronze table for the service.
+        F: ``pyspark.sql.functions`` module used for column expressions.
 
     Returns:
         True when the file can be skipped safely.
+
+    Raises:
+        ValueError: If the service, month or table identifier is invalid.
     """
-    if ingested.get((service, year_month)) != etag:
+    validated_service: str = validate_service(service)
+    validated_year_month: str = validate_year_month(year_month)
+    validated_table: str = validate_table_name(table)
+    if ingested.get((validated_service, validated_year_month)) != etag:
         return False
-    if not spark.catalog.tableExists(table):
+    if not spark.catalog.tableExists(validated_table):
         return False
-    return spark.table(table).where(f"year_month = '{year_month}'").limit(1).count() > 0
+    condition: Any = F.col("year_month") == validated_year_month
+    return spark.table(validated_table).where(condition).limit(1).count() > 0
 
 
 def missing_target_columns(
@@ -183,7 +198,8 @@ def _align_to_target_schema(
             if cast-null drift exceeds ``max_cast_null_drift``.
     """
     aligned: Any = enriched
-    if not spark.catalog.tableExists(table):
+    validated_table: str = validate_table_name(table)
+    if not spark.catalog.tableExists(validated_table):
         void_columns: list[str] = [
             field.name for field in enriched.schema.fields if field.dataType.typeName() == "void"
         ]
@@ -191,11 +207,13 @@ def _align_to_target_schema(
             aligned = aligned.drop(column_name)
         return aligned
     target_fields: dict[str, Any] = {
-        field.name: field.dataType for field in spark.table(table).schema.fields
+        field.name: field.dataType for field in spark.table(validated_table).schema.fields
     }
     missing: list[str] = missing_target_columns(enriched.columns, target_fields)
     if missing:
-        raise ValueError(f"missing target columns in source for {table}: {', '.join(missing)}")
+        raise ValueError(
+            f"missing target columns in source for {validated_table}: {', '.join(missing)}"
+        )
     cast_targets: dict[str, Any] = {}
     for field_name, data_type in target_fields.items():
         if data_type.typeName() != "void" and field_name in enriched.columns:
@@ -257,17 +275,44 @@ def run_bronze_ingest(
 
     Raises:
         RuntimeError: If any file failed; the summary and error files are kept.
-        ValueError: If a downloaded size, ETag, cast-null drift or row count fails.
+        ValueError: If a manifest row, identifier, downloaded size, ETag,
+            cast-null drift or row count fails.
     """
     from pyspark.sql import functions as F
+
+    validated_log_table: str = validate_table_name(log_table)
+    missing_columns: set[str] = {"service", "year_month", "url"} - set(manifest.columns)
+    if missing_columns:
+        raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
+    manifest_rows: list[tuple[str, str, str, int, str]] = []
+    for index, (_, row) in enumerate(manifest.iterrows(), start=1):
+        try:
+            validated_entry: tuple[str, str, str] = validate_manifest_entry(
+                service=str(row["service"]),
+                year_month=str(row["year_month"]),
+                url=str(row["url"]),
+            )
+        except ValueError as exc:
+            raise ValueError(f"manifest row {index}: {exc}") from exc
+        expected_size_value: int = int(row["size"]) if str(row["size"]).isdigit() else 0
+        expected_etag_value: str = str(row["etag"]).strip('"')
+        manifest_rows.append(
+            (
+                validated_entry[0],
+                validated_entry[1],
+                validated_entry[2],
+                expected_size_value,
+                expected_etag_value,
+            )
+        )
 
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
 
     ingested: dict[tuple[str, str], str] = {}
     latest_present_at: dict[tuple[str, str], str] = {}
-    if spark.catalog.tableExists(log_table):
-        existing_log: Any = spark.table(log_table)
+    if spark.catalog.tableExists(validated_log_table):
+        existing_log: Any = spark.table(validated_log_table)
         has_ingested_at: bool = "ingested_at" in existing_log.columns
         selected_columns: list[str] = ["service", "year_month", "etag", "status"]
         if has_ingested_at:
@@ -287,16 +332,16 @@ def run_bronze_ingest(
     per_service: dict[str, int] = {}
     cdf_enabled: set[str] = set()
 
-    target_tables: set[str] = {f"bronze_{service}" for service in manifest["service"].unique()}
+    target_tables: set[str] = {f"bronze_{row[0]}" for row in manifest_rows}
     for target_table in sorted(target_tables):
         ensure_cdf_once(spark, target_table, cdf_enabled)
 
-    for _, row in manifest.iterrows():
-        service: str = str(row["service"])
-        year_month: str = str(row["year_month"])
-        url: str = str(row["url"])
-        expected_size: int = int(row["size"]) if str(row["size"]).isdigit() else 0
-        expected_etag: str = str(row["etag"]).strip('"')
+    for manifest_row in manifest_rows:
+        service: str = manifest_row[0]
+        year_month: str = manifest_row[1]
+        url: str = manifest_row[2]
+        expected_size: int = manifest_row[3]
+        expected_etag: str = manifest_row[4]
         table: str = f"bronze_{service}"
 
         _write_progress(
@@ -311,7 +356,7 @@ def run_bronze_ingest(
             ),
         )
 
-        if _already_ingested(spark, ingested, service, year_month, expected_etag, table):
+        if _already_ingested(spark, ingested, service, year_month, expected_etag, table, F):
             skipped += 1
             continue
 
@@ -374,7 +419,7 @@ def run_bronze_ingest(
             # has more than src_count rows, limit(src_count + 1) exposes the drift.
             dest_count: int = (
                 spark.table(table)
-                .where(f"year_month = '{year_month}'")
+                .where(F.col("year_month") == year_month)
                 .limit(src_count + 1)
                 .count()
             )
@@ -383,7 +428,7 @@ def run_bronze_ingest(
 
             _persist_log_row(
                 spark,
-                log_table,
+                validated_log_table,
                 success_log_row(
                     service=service,
                     year_month=year_month,
@@ -409,7 +454,7 @@ def run_bronze_ingest(
             failed_at: str = datetime.now(UTC).isoformat()
             _persist_log_row(
                 spark,
-                log_table,
+                validated_log_table,
                 failure_log_row(
                     service=service,
                     year_month=year_month,
