@@ -967,9 +967,12 @@ CD is deliberately separate: Fabric authentication, `parameter.yml` generation i
 `fabric-cicd` publication remain out of scope until their own decision and issue. The Render
 dashboard deploy workflow (`.github/workflows/deploy-render.yml`) is gated on CI success:
 automatic runs use a completed `CI` `workflow_run` for `main` pushes (checking `conclusion ==
-success`, `event == push`, `head_branch == main` and the deployable changed paths), and manual
-dispatches require a completed successful `CI` push run for the exact commit. The workflow is
-active (re-enabled 2026-12-18).
+success`, `event == push`, `head_branch == main` and the deployable changed paths, including
+`src/fabric_forecast/**`), and manual dispatches require a completed successful `CI` push run for
+the exact commit. The gate skips a commit superseded by a newer `main` commit with deployable
+changes, and the post-deploy readiness check only accepts a `dashboard readiness` line from the new
+deploy (deploy start timestamp plus the target commit from `RENDER_GIT_COMMIT`) (#197). The workflow
+is active (re-enabled 2026-12-18).
 
 ### D38 - Public release security posture `[decided]`
 

@@ -120,6 +120,7 @@ provision the platform and run the pipeline with commands, with no portal clicks
 | 2026-12-18 | Render workflow reactivated + image package fix (#194) | Re-enabled `deploy-render.yml` after #193; the Render image now copies `src/fabric_forecast` onto `PYTHONPATH=/app/src` because `scripts/dashboard.py` imports `fabric_forecast.intervals`; the workflow resumes its CI-gated automatic deploy. |
 | 2026-12-18 | Notebooks minimal + shared logic (#191) | Moved all 168 notebook-local `def`/`class` declarations from the 15 Fabric notebooks into `src/fabric_forecast`; added `Dataplatform_Environment` and attached `Forecast_Environment` to all five analytics notebooks; `check_conventions.py` now rejects notebook-local definitions. |
 | 2026-12-19 | #191 live Fabric rollout + smoke | Bootstrapped both profiles; published `Dataplatform_Environment` (Full, 413.3s) and `Forecast_Environment` with the updated wheel (Full, 531.5s); republished all 10 data-platform and 5 analytics notebooks; `Enable_Bronze_CDF` and `Analytics_Smoke` Fabric jobs completed. |
+| 2026-12-19 | Render deploy rollback + stale readiness fix (#197) | A queued manual dispatch redeployed the pre-fix commit `cb4e180` over the fixed `16d01ed` and matched a stale readiness line; the gate now skips commits superseded by newer deployable `main` changes, includes `src/fabric_forecast/**` in the deploy paths, and the readiness check is scoped to the new deploy (`--start` + `RENDER_GIT_COMMIT` in the log line). Redeployed current `main` (`c13bcad`) with run 50497030003, readiness `status=ready category=ok`. |
 
 ## Environment layout (current)
 
@@ -939,11 +940,13 @@ and deploys after a successful `CI` run on `main`.
 The deploy workflow is gated on CI: its automatic trigger is a completed `CI` `workflow_run` for a
 push to `main`, and the `gate` job requires `conclusion == success`, `event == push`,
 `head_branch == main` and the same repository, then checks the tested commit's changed paths
-against the deploy paths (`app/**`, `scripts/dashboard.py`, `Dockerfile`, `.dockerignore`,
-`render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `uv.lock`,
+against the deploy paths (`app/**`, `scripts/dashboard.py`, `src/fabric_forecast/**`, `Dockerfile`,
+`.dockerignore`, `render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `uv.lock`,
 `.github/workflows/deploy-render.yml`). Manual dispatch on `main` also requires a completed
 successful `CI` push run for the exact commit (verified through the GitHub API with `actions: read`).
-The deploy job checks out and deploys the gated commit (`needs.gate.outputs.commit`); a commit whose
+The gate skips a commit that a newer `main` commit with deployable changes has superseded, so a
+queued run cannot roll the service back to an older image (#197). The deploy job checks out and
+deploys the gated commit (`needs.gate.outputs.commit`); a commit whose
 CI failed cannot deploy. The workflow is active (re-enabled 2026-12-18).
 
 The complete, reproducible, field-by-field procedure — Azure service principal and Fabric
@@ -956,10 +959,11 @@ Secret ID, Render 403 key scopes and the CLI binary-name bug) — is in
 expiry caveat (D26) are recorded there as well.
 
 The container also runs a bounded SQL/authentication readiness probe (`app/readiness.py`,
-`SELECT 1`) before Streamlit starts and logs a structured `dashboard readiness` line. The deploy
-workflow verifies the latest line reports `status=ready category=ok` in addition to Render's
-`/_stcore/health` liveness check; the probe categories and troubleshooting are in
-`render-deployment.md`.
+`SELECT 1`) before Streamlit starts and logs a structured `dashboard readiness` line. On Render the
+line ends with `commit=<RENDER_GIT_COMMIT>`, and the deploy workflow reads logs from the deploy start
+timestamp (`--start`) and requires a line matching `status=ready category=ok` for the target commit
+in addition to Render's `/_stcore/health` liveness check (#197); the probe categories and
+troubleshooting are in `render-deployment.md`.
 
 ## Interval evaluation
 

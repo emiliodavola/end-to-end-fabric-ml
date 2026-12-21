@@ -89,6 +89,13 @@ jobs:
         run: |
           set -euo pipefail
           allowed=false
+          is_deployable() {
+            case "$1" in
+              app/*|scripts/dashboard.py|src/fabric_forecast/*|Dockerfile|.dockerignore|render.yaml|.streamlit/config.toml|pyproject.toml|uv.lock|.github/workflows/deploy-render.yml)
+                return 0 ;;
+              *) return 1 ;;
+            esac
+          }
           if [ "$EVENT_NAME" = "workflow_run" ]; then
             if [ "$RUN_CONCLUSION" != "success" ]; then
               echo "::notice::CI concluded ${RUN_CONCLUSION:-unknown} for ${SHA}; skipping deploy"
@@ -107,10 +114,9 @@ jobs:
             fi
             while IFS= read -r file; do
               [ -n "$file" ] || continue
-              case "$file" in
-                app/*|scripts/dashboard.py|Dockerfile|.dockerignore|render.yaml|.streamlit/config.toml|pyproject.toml|uv.lock|.github/workflows/deploy-render.yml)
-                  allowed=true ;;
-              esac
+              if is_deployable "$file"; then
+                allowed=true
+              fi
             done <<< "$changed"
           else
             runs="$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&branch=main&per_page=100")"
@@ -126,6 +132,23 @@ jobs:
               exit 1
             fi
             allowed=true
+          fi
+          if [ "$allowed" = "true" ]; then
+            tip="$(gh api "repos/${REPOSITORY}/commits/main" --jq '.sha')"
+            if [ -n "$tip" ] && [ "$tip" != "$SHA" ]; then
+              superseded=false
+              newer_files="$(gh api "repos/${REPOSITORY}/compare/${SHA}...${tip}" --jq '.files[]?.filename' || true)"
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                if is_deployable "$file"; then
+                  superseded=true
+                fi
+              done <<< "$newer_files"
+              if [ "$superseded" = "true" ]; then
+                echo "::notice::${SHA} is superseded by ${tip} with newer deployable changes; skipping stale deploy"
+                allowed=false
+              fi
+            fi
           fi
           echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
           echo "deploy_allowed=${allowed} commit=${SHA}"
@@ -166,12 +189,27 @@ jobs:
           COMMIT: ${{ needs.gate.outputs.commit }}
         run: |
           set -euo pipefail
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           render deploys create "$SRV" --wait --confirm --commit "$COMMIT" > /tmp/render-deploy.json
-          status="$(jq -r '.deploy.status' /tmp/render-deploy.json)"
-          deploy_id="$(jq -r '.deploy.id' /tmp/render-deploy.json)"
+          status="$(jq -r '.deploy.status // .status // empty' /tmp/render-deploy.json)"
+          deploy_id="$(jq -r '.deploy.id // .id // empty' /tmp/render-deploy.json)"
+          deployed_commit="$(jq -r '.deploy.commit.id // .commit.id // empty' /tmp/render-deploy.json)"
+          if [ -z "$deploy_id" ] || [ -z "$status" ]; then
+            echo "::error::could not parse the Render deploy response"
+            cat /tmp/render-deploy.json
+            exit 1
+          fi
           echo "status=${status}" >> "$GITHUB_OUTPUT"
           echo "deploy_id=${deploy_id}" >> "$GITHUB_OUTPUT"
           echo "::notice::Render deploy ${deploy_id} reached status: ${status}"
+          if [ "$status" != "live" ]; then
+            echo "::error::Render deploy ${deploy_id} finished with status ${status}"
+            exit 1
+          fi
+          if [ -n "$deployed_commit" ] && [ "$deployed_commit" != "$COMMIT" ]; then
+            echo "::error::Render deployed commit ${deployed_commit}, expected ${COMMIT}"
+            exit 1
+          fi
 
       - name: Resolve Render workspace
         env:
@@ -193,12 +231,14 @@ jobs:
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           SRV: ${{ secrets.RENDER_SERVICE_ID }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+          DEPLOY_STARTED_AT: ${{ steps.deploy.outputs.started_at }}
         run: |
           set -euo pipefail
           line=""
           for attempt in 1 2 3 4 5 6; do
-            logs="$(render logs -r "$SRV" --start 10m --limit 500 || true)"
-            line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | tail -n 1 || true)"
+            logs="$(render logs -r "$SRV" --start "$DEPLOY_STARTED_AT" --limit 500 || true)"
+            line="$(printf '%s\n' "$logs" | grep 'dashboard readiness ' | grep "commit=${COMMIT}" | tail -n 1 || true)"
             if [ -n "$line" ]; then
               break
             fi
@@ -206,7 +246,7 @@ jobs:
           done
           if [ -z "$line" ]; then
             printf '%s\n' "$logs"
-            echo "::error::Dashboard readiness probe log line was not found"
+            echo "::error::Dashboard readiness probe log line for commit ${COMMIT} was not found"
             exit 1
           fi
           echo "::notice::${line}"
