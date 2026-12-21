@@ -94,11 +94,11 @@ Objective: fix all 50 open GitHub `bug` issues (#199–#267) with one bounded su
 | T38 | S38 | #233 | delegated (gentle-ai-worker) | done | commit `9f477c1`; manifest service/month/URL validated at loader and Spark adapter, column-expression filters; 25 focused passed; Risk: item 3 |
 | T39 | S39 | #235 | delegated (gentle-ai-worker) | done | commit `5c4413c`; validators and literal escaping inside CDF/replay SQL builders; 69 focused passed; Risk: item 3 |
 | T40 | S40 | #238 | delegated (gentle-ai-worker) | done | commit `4fcd6fd`; `.dockerignore` mirrors log/tmp/scratch/IDE patterns with runtime-inclusion tests; 29 focused passed; Risk: none |
-| T41 | S41 | #206 | delegated (gentle-ai-worker) | pending | |
-| T42 | S42 | #241 | delegated (gentle-ai-worker) | pending | |
-| T43 | S43 | #242 | delegated (gentle-ai-worker) | pending | |
-| T44 | S44 | #247 | delegated (gentle-ai-worker) | pending | |
-| T45 | S45 | #261 | delegated (gentle-ai-worker) | pending | |
+| T41 | S41 | #206 | delegated (gentle-ai-worker) | done | commit `d50b82a`; champion block stores/reads `interval_method`, residuals keyed to effective serving version, retained candidate cannot override; 52 focused passed; docs in commit; Risk: item 3 |
+| T42 | S42 | #241 | delegated (gentle-ai-worker) | done | commit `b9d67cb`; deploy gate uses `app/**` and `src/fabric_forecast/**` with segment-aware tests; 31 focused passed; Risk: item 3 |
+| T43 | S43 | #242 | delegated (gentle-ai-worker) | done | commit `0c26a01`; `load_actuals` derives `total` only from hours with all expected channels; 22 focused passed; Risk: item 3 |
+| T44 | S44 | #247 | delegated (gentle-ai-worker) | done | commit `3385c2b`; all-series legend flags derived from non-null rendered values; 46 focused passed; Risk: none |
+| T45 | S45 | #261 | delegated (gentle-ai-worker) | done | commit `3d381f8`; lazy profile loading, dead globals removed, per-profile duplicate item keys, `--help` works with malformed profiles; 20 focused passed; Risk: item 3 |
 
 ## Log
 
@@ -151,3 +151,5 @@ L17 (2026-12-21): Wave 8 specs S36-S40 added (issues #205, #228, #233, #235, #23
 L18 (2026-12-21): Wave 8 committed per issue: `9c2fb0b` (#205), `8ced427` (#228), `9f477c1` (#233), `5c4413c` (#235), `4fcd6fd` (#238). Parent verification: `uv run pytest -q` 936 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green. Native assess `b86a60f..HEAD`: risk `medium`, `review_due: false`, `review_due_reason: under_budget`.
 
 L19 (2026-12-21): Wave 9 specs S41-S45 added (issues #206, #241, #242, #247, #261); delegated to five `gentle-ai-worker` subagents on disjoint surfaces. Note: #261 must re-check the `schedule_forecast` error contract already normalized by #254.
+
+L20 (2026-12-21): Wave 9 committed per issue: `d50b82a` (#206), `b9d67cb` (#241), `0c26a01` (#242), `3385c2b` (#247), `3d381f8` (#261). Parent verification: `uv run pytest -q` 955 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green; scratch paths from #241 removed.
