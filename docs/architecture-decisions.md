@@ -1179,7 +1179,7 @@ docs/fabric-versions.md # generated Fabric platform version snapshot
   horizon. A target-relative lag (`y[t−1]`) is only valid for `h = 0`.
 - **Horizon**: how many hours ahead a forecast goes. Here, 672 hours (4 weeks, D40).
 - **Issuance**: one run that produces a forecast path. Here, once per hour, after the last
-  finalized hour; the product window is `H+1…H+168` (D23/#28).
+  finalized hour; the product window is `H+1…H+672` (4 weeks, D23 revised by D40).
 - **DST**: daylight saving time; the clock shifts twice a year, so days are not always 24 hours.
 - **D_max**: the maximum trip duration accepted (2 h); it bounds the truth delay of an hour.
 - **MASE**: mean absolute error divided by the train error of a naive seasonal baseline; allows

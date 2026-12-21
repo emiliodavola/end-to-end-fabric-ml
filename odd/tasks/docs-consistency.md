@@ -22,8 +22,8 @@ Objective: implement every open `documentation` issue in the repository: onboard
 
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| T1 | S8 | inline | pending | remove `docs/process-diagram_ES.md`; refresh stale branch line in `docs/process-diagram.md` |
-| T2 | S9, S10 | inline | pending | dates, horizon glossary, runtime/config comments, task summaries, README open item |
+| T1 | S8 | inline | done | removed `docs/process-diagram_ES.md`; refreshed `docs/process-diagram.md` scope; commit `f0c32fb`; docs tests 8 passed |
+| T2 | S9, S10 | inline | done | refreshed dates, D40 horizon glossary, runtime/config comments, task summaries, README open item; stale-claim test added; docs tests 9 passed |
 | T3 | S1, S2, S3 | inline | pending | runbook + AGENTS deploy order and docs test |
 | T4 | S4, S5 | inline | pending | runbook analytics-consumer paragraph and stale-phrase test |
 | T5 | S6, S7, S13 | inline | pending | inventories in AGENTS/runbook/ADR/README and inventory test |
@@ -32,3 +32,7 @@ Objective: implement every open `documentation` issue in the repository: onboard
 ## Log
 
 L1 (2026-12-21): User request verbatim: "revisá los issues de tipo documentación e implementalos". Scope confirmed as the six open `documentation` issues: #265, #266, #268, #269, #270, #271. Branched `docs/docs-consistency-inventories` from `main` (`a37ae6e`). Baseline: `tests/test_docs_consistency.py` and `tests/test_justfile.py` pass (13 passed). Working inline per ODD; no writer/verifier trigger fired (docs-only passive change).
+
+L2 (2026-12-21): T1 committed `f0c32fb`. Deleted the unreferenced Spanish duplicate `docs/process-diagram_ES.md` (rule 5; no links referenced it), corrected `docs/process-diagram.md` scope to `main` after #196 instead of the merged feature branch, and listed the new feature document in the AGENTS/runbook/ADR task inventories so `tests/test_docs_consistency.py` stays green (8 passed).
+
+L3 (2026-12-21): T2 implemented on the working tree: runbook `Updated` 2026-12-21 (aggregate check against the latest dated decision), fabric-item-deployment review date, ADR glossary product window `H+1…H+672`, pyproject runtime comment, analytics.toml folder comment, interval-calibration L6 merge/closure note (L5 marked historical), notebook-functions-refactor delivery status, README open line dropping closed #39, plus `test_current_state_dates_and_claims_are_current`; docs tests 9 passed. Commit follows.

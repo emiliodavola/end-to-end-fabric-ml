@@ -160,6 +160,30 @@ def test_docs_do_not_contain_stale_status_claims() -> None:
             assert phrase not in text, f"{relative} still contains {phrase!r}"
 
 
+def test_current_state_dates_and_claims_are_current() -> None:
+    """Stale dates, horizon, runtime comments and open-item claims stay fixed."""
+    runbook: str = _read("docs/runbook.md")
+    updated: re.Match[str] | None = re.search(
+        r"^- \*\*Updated\*\*: (\d{4}-\d{2}-\d{2})$", runbook, re.MULTILINE
+    )
+    assert updated is not None
+    latest_entry: str = max(re.findall(r"^\| (\d{4}-\d{2}-\d{2}) \|", runbook, re.MULTILINE))
+    assert updated.group(1) >= latest_entry
+    stale: dict[str, tuple[str, ...]] = {
+        "docs/fabric-item-deployment.md": ("docs, 2026-12-03.",),
+        "docs/architecture-decisions.md": ("the product window is `H+1…H+168`",),
+        "pyproject.toml": ("The Fabric runtime is not pinned yet",),
+        "conf/analytics.toml": ("`ml` holds the lakehouse and the smoke notebook",),
+        "odd/tasks/interval-calibration.md": ("PR #76 remains open",),
+        "odd/tasks/notebook-functions-refactor.md": ("await separate authorization",),
+        "README.md": ("#39/D26",),
+    }
+    for relative, phrases in stale.items():
+        text: str = _normalized(_read(relative))
+        for phrase in phrases:
+            assert phrase not in text, f"{relative} still contains {phrase!r}"
+
+
 def test_security_gate_docs_record_enforced_state_without_pending_todos() -> None:
     """Security docs record the enforced gates and no pending UI TODO."""
     runbook: str = _normalized(_read("docs/runbook.md"))

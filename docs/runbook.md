@@ -5,7 +5,7 @@
 
 ## Status snapshot
 
-- **Updated**: 2026-12-18
+- **Updated**: 2026-12-21
 - **Tenant**: `estudiantes.untref.edu.ar` (UNTREF student tenant)
 - **Account**: student account (no Entra directory roles)
 - **Capacity**: Fabric trial, SKU `FTL64` (64 CU), region South Central US, state Active

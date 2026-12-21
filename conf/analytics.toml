@@ -6,8 +6,9 @@
 capacity = ""
 workspace = "ws_analytics_dev"
 
-# Workspace folders: `ml` holds the lakehouse and the smoke notebook; `ops`
-# holds the validation notebook. Folders are organizational only (D33).
+# Workspace folders: `ml` holds lh_analytics, Forecast_Environment, ml/registry
+# and the forecast/monitoring notebooks; `ops` holds Validate_Analytics. Folders
+# are organizational only (D33).
 folders = ["ml", "ops"]
 enable_schemas = true
 
