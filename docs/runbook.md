@@ -543,7 +543,8 @@ requires an authenticated `fab` session and is not part of CI.
 `gold_demand_hourly` by four-part reference, builds the UTC model series and:
 
 1. tunes `AutoMLForecast` per scheme (`A_full`, `B_postcovid`) with the smoke or full budget;
-2. reports per-family MASE per channel, WAPE per level and rolling-origin MASE on `val`;
+2. reports per-family MASE per channel and WAPE per level on `val`, plus the reconciled selection
+   score on `selection.primary_metric`;
 3. refits the winning scheme/family on `train + val` (never August);
 4. writes `forecast_monitoring_baseline` from the **out-of-sample** `val` windows (the model fitted
    on `train` predicting `val`), one median `R_k` per series;
@@ -551,6 +552,13 @@ requires an authenticated `fab` session and is not part of CI.
    August holdout and promotes only on a win; otherwise the candidate stays in `Staging`;
 6. evaluates the challenger once on August as a walk-forward (`update`, no refit) when August is
    available.
+
+Tuning passes an explicit `AutoMLForecast.fit` loss derived from `selection.primary_metric` (#209):
+`mase` minimizes the mean per-channel hourly MASE with the lag-168 naive train scale
+(`mase_by_series`), and `wape` minimizes the city-total hourly WAPE (channels summed per timestamp).
+The CV cadence uses `cv.step_size` (168, weekly origins). mlforecast has no CV mode switch: its
+backtest is a rolling/expanding-origin split, so `cv.mode` is validated to `rolling` and any other
+value is rejected. The unused `calibration_from_cv`/`rolling_origin_mase` helpers were removed.
 
 `SMOKE = False` at the top of the notebook selects the full budget (`num_samples=40`,
 `timeout=1200`, `n_windows=8`); set it to `True` for the smoke budget (`5`/`300`/`3`). The summary
@@ -785,8 +793,9 @@ day/week window holds one aggregate point and its `R_k` is noise. The threshold 
 run and filtered by the serving `registered_version`.
 
 An incomplete window (pipeline outage, or the current partial UTC day) is persisted with
-`complete = false`, has no `R_k`, breaks the consecutive streak and raises a `dq_alert` with
-`dq_reason = incomplete-window` instead of a model alert. It is updated on each hourly run while
+`complete = false` and no `R_k`, raises a `dq_alert` with `dq_reason = incomplete-window`, and does
+not break the consecutive streak or clear an alert from completed windows; it carries the streak and
+alert state of the latest completed window. It is updated on each hourly run while
 still incomplete and matures in place once the full 24 hours are observed; a completed row is
 frozen. With no baseline for the serving version, the monitor still writes the windows (status
 `baseline-missing`) and stays quiet. When the predictions and the finalized demand do not overlap
@@ -799,9 +808,10 @@ frozen. With no baseline for the serving version, the monitor still writes the w
 `(series, level, window_start)`. The MERGE inserts new windows and updates a matching row only
 while the stored `complete` flag is false: the first-seen partial UTC-day row
 (`complete = false`, null `r_k`) is replaced by the full-window row (`complete = true` with a valid
-`r_k`), and completed rows are frozen so later runs never rewrite them. `retrain_requested`,
-`alerts` and `dq_alerts` in the summary reflect the latest window per series, so the trigger clears
-when the latest state is clean.
+`r_k`), and completed rows are frozen so later runs never rewrite them. `retrain_requested` and
+`alerts` in the summary derive from the latest completed window per series, so the trigger clears
+when that completed window is clean; `dq_alerts` still reflects the latest window per series,
+including a trailing incomplete one.
 The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the decision and the
 triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
@@ -834,10 +844,12 @@ outputs, reports `primary_metric` at each configured level and ranks by their me
 configuration is persisted in the summary/model metadata, the final champion is refitted from that
 configuration on `train + val` without tuning again, and serving reads the selected reconciliation
 method (falling back to `bottom_up` when metadata is absent). The old `rolling_origin_mase`
-selection computation was removed. If the training summary is lost while a `Production` model
-exists, bootstrap promotion is refused as `production-without-summary`; it promotes only when the
-registry has no Production model. Smoke runs and runs without a full holdout never promote; the
-candidate stays in `Staging` and the summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
+selection computation and the unused `calibration_from_cv` helper were removed (the tuning objective
+and cadence are documented under Training and registry). If the training summary is lost while a
+`Production` model exists, bootstrap promotion is refused as `production-without-summary`; it
+promotes only when the registry has no Production model. Smoke runs and runs without a full holdout
+never promote; the candidate stays in `Staging` and the summary keeps `champion` pointing at the
+serving model. The fault-injection plan (D32) is covered
 by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
 three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
 separate alert. Live holdout validation completed on 2026-12-15: the full-budget candidate v4 was
