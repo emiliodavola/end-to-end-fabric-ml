@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
+import pytest
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
 from fabric_forecast.train import (
@@ -84,6 +85,122 @@ def test_selection_fit_uses_raw_steps_and_the_budget() -> None:
     assert auto.fit_kwargs["num_samples"] == BUDGET.num_samples
     assert auto.fit_kwargs["optimize_kwargs"] == {"timeout": BUDGET.timeout_s}
     assert auto.fit_kwargs["fitted"] is True
+
+
+def test_selection_fit_passes_configured_loss_and_cadence() -> None:
+    """Selection passes the configured metric loss and configured step size to tuning."""
+    cadence: ForecastConfig = replace(CONFIG, cv=replace(CONFIG.cv, step_size=24))
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    auto: Any = fit_selection(frame, cadence, BUDGET, models={"fake": object()}, factory=factory)
+    assert auto.fit_kwargs["step_size"] == 24
+    assert callable(auto.fit_kwargs["loss"])
+
+
+def test_selection_fit_keeps_prediction_intervals() -> None:
+    """Selection still passes the conformal interval configuration to tuning."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    auto: Any = fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
+    intervals: Any = auto.fit_kwargs["prediction_intervals"]
+    assert intervals.n_windows == BUDGET.n_windows
+    assert intervals.h == CONFIG.raw_steps
+    assert intervals.method == "conformal_distribution"
+
+
+def test_selection_loss_pins_mean_channel_mase_with_lag_168() -> None:
+    """The mase objective is mean per-channel hourly MASE with the lag-168 scale."""
+    from utilsforecast.losses import smape
+
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    auto: Any = fit_selection(frame, CONFIG, BUDGET, models={"fake": object()}, factory=factory)
+    loss: Any = auto.fit_kwargs["loss"]
+    times: pd.DatetimeIndex = pd.date_range("2026-01-01", periods=400, freq="h", tz="UTC")
+    train_rows: list[dict[str, Any]] = []
+    for index, series in enumerate(("a", "b")):
+        for step, timestamp in enumerate(times):
+            value: float = float(step * (index + 1) + (step % 24))
+            train_rows.append({"unique_id": series, "ds": timestamp, "y": value})
+    train: pd.DataFrame = pd.DataFrame(train_rows)
+    errors: dict[str, float] = {"a": 1.0, "b": -2.0}
+    validation_rows: list[dict[str, Any]] = []
+    for series in ("a", "b"):
+        group: pd.DataFrame = train.loc[train["unique_id"] == series].sort_values("ds")
+        tail: pd.DataFrame = group.tail(24)
+        for timestamp, actual in zip(tail["ds"], tail["y"], strict=True):
+            validation_rows.append(
+                {
+                    "unique_id": series,
+                    "ds": timestamp,
+                    "y": float(actual),
+                    "model": float(actual) + errors[series],
+                }
+            )
+    validation: pd.DataFrame = pd.DataFrame(validation_rows)
+    expected_scores: list[float] = []
+    for series in ("a", "b"):
+        values: list[float] = (
+            train.loc[train["unique_id"] == series].sort_values("ds")["y"].tolist()
+        )
+        diffs: list[float] = [
+            abs(values[index] - values[index - 168]) for index in range(168, len(values))
+        ]
+        scale: float = sum(diffs) / len(diffs)
+        expected_scores.append(abs(errors[series]) / scale)
+    expected: float = sum(expected_scores) / len(expected_scores)
+    observed: float = loss(validation, train_df=train)
+    assert observed == pytest.approx(expected)
+    assert observed != pytest.approx(float(smape(validation, models=["model"])["model"].mean()))
+
+
+def test_selection_loss_maps_wape_to_city_total() -> None:
+    """The wape objective sums channels per timestamp before computing WAPE."""
+    wape_config: ForecastConfig = replace(
+        CONFIG, selection=replace(CONFIG.selection, primary_metric="wape")
+    )
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    auto: Any = fit_selection(
+        frame, wape_config, BUDGET, models={"fake": object()}, factory=factory
+    )
+    loss: Any = auto.fit_kwargs["loss"]
+    stamps: pd.DatetimeIndex = pd.date_range("2026-01-01", periods=2, freq="h", tz="UTC")
+    validation: pd.DataFrame = pd.DataFrame(
+        [
+            {"unique_id": "a", "ds": stamps[0], "y": 10.0, "model": 12.0},
+            {"unique_id": "b", "ds": stamps[0], "y": 20.0, "model": 18.0},
+            {"unique_id": "a", "ds": stamps[1], "y": 30.0, "model": 27.0},
+            {"unique_id": "b", "ds": stamps[1], "y": 40.0, "model": 41.0},
+        ]
+    )
+    assert loss(validation, train_df=frame) == pytest.approx(0.02)
+
+
+def test_selection_fit_rejects_unsupported_cv_mode() -> None:
+    """A non-rolling cv.mode is rejected instead of being silently ignored."""
+    sliding: ForecastConfig = replace(CONFIG, cv=replace(CONFIG.cv, mode="sliding"))
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    with pytest.raises(ValueError, match=r"cv\.mode"):
+        fit_selection(frame, sliding, BUDGET, models={"fake": object()}, factory=factory)
+
+
+def test_selection_fit_rejects_unknown_primary_metric() -> None:
+    """An unsupported selection metric fails instead of falling back to SMAPE."""
+    unknown: ForecastConfig = replace(
+        CONFIG, selection=replace(CONFIG.selection, primary_metric="smape")
+    )
+    frame: pd.DataFrame = pd.DataFrame(
+        {"unique_id": ["a"], "ds": [pd.Timestamp("2026-01-01")], "y": [1.0]}
+    )
+    with pytest.raises(ValueError, match="primary_metric"):
+        fit_selection(frame, unknown, BUDGET, models={"fake": object()}, factory=factory)
 
 
 class FakeMLForecast:

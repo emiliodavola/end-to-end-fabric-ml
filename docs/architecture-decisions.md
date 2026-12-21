@@ -555,6 +555,13 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
   `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
   Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 31 days.
+- **Tuning objective and cadence (#209)**: `fit_selection` passes an explicit loss to
+  `AutoMLForecast.fit` derived from `selection.primary_metric`: `mase` minimizes the mean
+  per-channel hourly MASE with the lag-168 naive train scale, and `wape` minimizes the city-total
+  hourly WAPE (channels summed per timestamp). The CV uses `cv.step_size` (168, weekly origins).
+  mlforecast has no CV `mode` switch — its backtest is a rolling/expanding-origin split — so
+  `cv.mode` is validated to `rolling` and any other value is rejected. The unused
+  `calibration_from_cv`/`rolling_origin_mase` helpers were removed.
 
 ### D22 — Model promotion: aliases and guarded auto-promotion `[decided]`
 

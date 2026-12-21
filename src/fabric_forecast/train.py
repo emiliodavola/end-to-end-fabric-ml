@@ -9,7 +9,7 @@ the split slicing and MLflow logging.
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -29,7 +29,7 @@ from fabric_forecast.reconcile import (
     reconcile_cross_sectional,
 )
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
-from fabric_forecast.select import mase_by_series, wape
+from fabric_forecast.select import SEASONALITY_HOURS, mase_by_series, wape
 from fabric_forecast.series import OBSERVATION_FLAG_COLUMNS, filter_for_metrics
 from fabric_forecast.tune import (
     AutomlFactory,
@@ -39,6 +39,7 @@ from fabric_forecast.tune import (
 )
 
 WINDOW_KINDS: tuple[str, ...] = ("train", "val", "test")
+TUNING_MODEL_COLUMN: str = "model"
 _AUTOML_ONLY_FIT_KEYS: frozenset[str] = frozenset(
     {
         "n_windows",
@@ -243,73 +244,6 @@ def evaluate_base(
         result[f"mase_{row['series']}"] = float(row["mase"])
     result.update(wape_by_level(actuals, predictions))
     return result
-
-
-def calibration_from_cv(
-    forecast: Any,
-    train: pd.DataFrame,
-    config: ForecastConfig,
-    *,
-    model_name: str,
-    n_windows: int | None = None,
-) -> pd.DataFrame:
-    """Build a held-out calibration frame from rolling-origin predictions.
-
-    Args:
-        forecast: Fitted ``MLForecast``-compatible model.
-        train: In-sample rows.
-        config: Forecast configuration.
-        model_name: Model column to select.
-        n_windows: Override the CV window count (smoke budget).
-
-    Returns:
-        Rows with ``unique_id``, ``ds``, ``y`` and ``y_hat``.
-
-    Raises:
-        ValueError: If the CV output has no model column.
-    """
-    cv: pd.DataFrame = forecast.cross_validation(
-        df=train,
-        n_windows=n_windows or config.cv.n_windows,
-        h=config.raw_steps,
-        step_size=config.cv.step_size,
-        refit=False,
-    )
-    if model_name not in cv.columns:
-        raise ValueError(f"model column {model_name!r} is missing from cross_validation()")
-    merged: pd.DataFrame = (
-        cv
-        if "y" in cv.columns
-        else cv.merge(train[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner")
-    )
-    return merged.rename(columns={model_name: "y_hat"})[["unique_id", "ds", "y", "y_hat"]]
-
-
-def rolling_origin_mase(
-    forecast: Any,
-    train: pd.DataFrame,
-    config: ForecastConfig,
-    *,
-    model_name: str,
-    n_windows: int | None = None,
-) -> float:
-    """Compute the mean rolling-origin MASE per channel.
-
-    Args:
-        forecast: Fitted ``MLForecast``-compatible model.
-        train: In-sample rows.
-        config: Forecast configuration.
-        model_name: Model column to select.
-        n_windows: Override the CV window count (smoke budget).
-
-    Returns:
-        The mean MASE across channels.
-    """
-    calibration: pd.DataFrame = calibration_from_cv(
-        forecast, train, config, model_name=model_name, n_windows=n_windows
-    )
-    by_series: pd.DataFrame = mase_by_series(calibration, calibration, train)
-    return float(by_series["mase"].mean())
 
 
 def build_calibration_frame(
@@ -1153,6 +1087,73 @@ def build_interval_report(
     return report.loc[:, list(REPORT_COLUMNS)].sort_values(group_columns).reset_index(drop=True)
 
 
+def _tuning_loss(metric: str) -> Callable[[pd.DataFrame, pd.DataFrame], float]:
+    """Build the ``AutoMLForecast`` loss callable for a selection metric.
+
+    The mapping is pinned to the selection contract (D21): ``mase`` scores each
+    channel's hourly forecast with the lag-168 naive train scale and averages
+    the channels; ``wape`` sums the channels per timestamp and scores the city
+    total as ``sum|y - y_hat| / sum|y|``. mlforecast calls the loss as
+    ``loss(validation, train_df=train)`` where ``validation`` carries the
+    ``model`` prediction column.
+
+    Args:
+        metric: Configured ``selection.primary_metric`` (``mase`` or ``wape``).
+
+    Returns:
+        A callable ``(validation, train_df) -> float`` suitable for
+        ``AutoMLForecast.fit(loss=...)``.
+
+    Raises:
+        ValueError: If ``metric`` is not a supported selection metric.
+    """
+    if metric == "mase":
+
+        def mase_loss(validation: pd.DataFrame, train_df: pd.DataFrame) -> float:
+            """Return the mean per-channel hourly MASE with the lag-168 scale.
+
+            Args:
+                validation: Validation rows with ``unique_id``, ``ds``, ``y``
+                    and the ``model`` prediction column.
+                train_df: Training rows used for the naive lag-168 scale.
+
+            Returns:
+                The mean MASE across channels.
+            """
+            actuals: pd.DataFrame = validation.loc[:, ["unique_id", "ds", "y"]]
+            predictions: pd.DataFrame = validation.loc[
+                :, ["unique_id", "ds", TUNING_MODEL_COLUMN]
+            ].rename(columns={TUNING_MODEL_COLUMN: "y_hat"})
+            by_series: pd.DataFrame = mase_by_series(
+                actuals, predictions, train_df, seasonality=SEASONALITY_HOURS
+            )
+            return float(by_series["mase"].mean())
+
+        return mase_loss
+    if metric == "wape":
+
+        def wape_loss(validation: pd.DataFrame, train_df: pd.DataFrame) -> float:
+            """Return the city-total hourly WAPE over validation rows.
+
+            Args:
+                validation: Validation rows with ``unique_id``, ``ds``, ``y``
+                    and the ``model`` prediction column.
+                train_df: Unused; kept for the mlforecast loss signature.
+
+            Returns:
+                ``sum|total_y - total_y_hat| / sum|total_y|`` per timestamp.
+            """
+            del train_df
+            frame: pd.DataFrame = validation.loc[:, ["unique_id", "ds", "y", TUNING_MODEL_COLUMN]]
+            totals: pd.DataFrame = frame.groupby("ds", as_index=False)[
+                ["y", TUNING_MODEL_COLUMN]
+            ].sum()
+            return float(wape(totals["y"], totals[TUNING_MODEL_COLUMN]))
+
+        return wape_loss
+    raise ValueError(f"unknown selection.primary_metric {metric!r}; expected 'mase' or 'wape'")
+
+
 def _fit(
     frame: pd.DataFrame,
     config: ForecastConfig,
@@ -1161,7 +1162,13 @@ def _fit(
     models: Mapping[str, Any] | None,
     factory: AutomlFactory | None,
 ) -> Any:
-    """Fit an ``AutoMLForecast`` with the shared interval configuration.
+    """Fit an ``AutoMLForecast`` with the selection objective and intervals.
+
+    The tuning loss is derived from ``config.selection.primary_metric`` via
+    :func:`_tuning_loss` and the CV cadence uses ``config.cv.step_size``
+    (weekly origins). mlforecast has no CV ``mode`` switch: its backtest is a
+    rolling/expanding-origin split, so ``config.cv.mode`` must be ``rolling``
+    and any other value is rejected instead of being silently ignored.
 
     Args:
         frame: Training rows (``unique_id``, ``ds``, ``y``).
@@ -1172,13 +1179,26 @@ def _fit(
 
     Returns:
         The fitted ``AutoMLForecast``.
+
+    Raises:
+        ValueError: If ``config.cv.mode`` is not ``rolling`` or the configured
+            selection metric has no tuning loss.
     """
+    if config.cv.mode != "rolling":
+        raise ValueError(
+            f"unsupported cv.mode {config.cv.mode!r}: mlforecast backtests are rolling-origin only"
+        )
+    loss: Callable[[pd.DataFrame, pd.DataFrame], float] = _tuning_loss(
+        config.selection.primary_metric
+    )
     auto_forecast: Any = build_automlforecast(config, models=models, factory=factory)
     auto_forecast.fit(
         df=frame,
         n_windows=budget.n_windows,
         h=config.raw_steps,
         num_samples=budget.num_samples,
+        step_size=config.cv.step_size,
+        loss=loss,
         optimize_kwargs={"timeout": budget.timeout_s},
         fitted=True,
         prediction_intervals=prediction_intervals(budget.n_windows, config.raw_steps),

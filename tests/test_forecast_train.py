@@ -17,12 +17,10 @@ from fabric_forecast.train import (
     august_walk_forward,
     build_calibration_frame,
     build_interval_residuals,
-    calibration_from_cv,
     evaluate_base,
     fit_weekly_lag_candidate,
     has_full_product_window,
     predict_window,
-    rolling_origin_mase,
     wape_by_level,
     weekly_lag_present,
     window_frame,
@@ -101,34 +99,6 @@ class FakeWindowForecast:
         del validate_new_data
         self.updates.append(frame.copy())
         self.last = pd.Timestamp(frame["ds"].max())
-
-    def cross_validation(
-        self,
-        df: pd.DataFrame,
-        n_windows: int,
-        h: int,
-        step_size: int | None = None,
-        refit: bool = False,
-    ) -> pd.DataFrame:
-        """Return the last ``h`` rows per channel as fake CV predictions.
-
-        Args:
-            df: Value passed as ``df``.
-            n_windows: Value passed as ``n_windows``.
-            h: Value passed as ``h``.
-            step_size: Value passed as ``step_size``.
-            refit: Value passed as ``refit``.
-
-        Returns:
-            Result of ``cross_validation``.
-        """
-        del n_windows, step_size, refit
-        rows: list[pd.DataFrame] = []
-        for _, group in df.groupby("unique_id"):
-            window: Any = group.sort_values("ds").tail(h).copy()
-            window["family"] = window["y"] * 0.9 + 1.0
-            rows.append(window[["unique_id", "ds", "y", "family"]])
-        return pd.concat(rows, ignore_index=True)
 
 
 class Float32Forecast:
@@ -327,18 +297,6 @@ def test_evaluate_base_reports_mase_and_level_wape() -> None:
     assert "mase_mean" in metrics
     assert all(f"mase_{service}" in metrics for service in SERVICES)
     assert {"wape_hour", "wape_day", "wape_week"} <= set(metrics)
-
-
-def test_calibration_from_cv_and_rolling_mase() -> None:
-    """The CV output becomes a held-out calibration frame."""
-    train: pd.DataFrame = channel_frame("2026-01-01", 400)
-    forecast: FakeWindowForecast = FakeWindowForecast(train["ds"].max())
-    calibration: Any = calibration_from_cv(
-        forecast, train, CONFIG, model_name="family", n_windows=2
-    )
-    assert set(calibration.columns) == {"unique_id", "ds", "y", "y_hat"}
-    assert not calibration.empty
-    assert rolling_origin_mase(forecast, train, CONFIG, model_name="family", n_windows=2) >= 0.0
 
 
 def test_weekly_lag_present_reads_the_tuned_config() -> None:
