@@ -1365,3 +1365,518 @@ def test_write_silver_without_guard_replaces_the_slice_idempotently(
     )
     assert second == 1
     assert state.tables[silver_table] == canonical_rows
+
+
+class _ValidationExpr:
+    """Chainable expression stub for the validation query builder."""
+
+    def cast(self, data_type: str) -> _ValidationExpr:
+        """Accept a cast and return this expression.
+
+        Args:
+            data_type: Target Spark SQL type name.
+
+        Returns:
+            This expression stub.
+        """
+        return self
+
+    def alias(self, name: str) -> _ValidationExpr:
+        """Accept an output alias and return this expression.
+
+        Args:
+            name: Output column name.
+
+        Returns:
+            This expression stub.
+        """
+        return self
+
+    def __ge__(self, other: object) -> Any:
+        """Accept a greater-or-equal filter predicate.
+
+        Args:
+            other: Right-hand expression or literal.
+
+        Returns:
+            This expression stub.
+        """
+        return self
+
+    def __le__(self, other: object) -> Any:
+        """Accept a less-or-equal filter predicate.
+
+        Args:
+            other: Right-hand expression or literal.
+
+        Returns:
+            This expression stub.
+        """
+        return self
+
+    def __lt__(self, other: object) -> Any:
+        """Accept a less-than filter predicate.
+
+        Args:
+            other: Right-hand expression or literal.
+
+        Returns:
+            This expression stub.
+        """
+        return self
+
+
+class _ValidationFrame:
+    """Chainable frame stub that yields configured validation mismatches."""
+
+    def __init__(self, mismatched: list[dict[str, Any]]) -> None:
+        """Store the mismatch rows returned by ``collect``.
+
+        Args:
+            mismatched: Rows a validation scan would report.
+        """
+        self.mismatched: list[dict[str, Any]] = mismatched
+
+    def where(self, predicate: Any) -> _ValidationFrame:
+        """Ignore a filter predicate.
+
+        Args:
+            predicate: Ignored filter expression.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def withColumn(self, name: str, expression: Any) -> _ValidationFrame:
+        """Ignore a derived column.
+
+        Args:
+            name: Column name.
+            expression: Column expression.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def groupBy(self, *columns: str) -> _ValidationFrame:
+        """Ignore a grouping.
+
+        Args:
+            *columns: Grouping column names.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def agg(self, *expressions: Any) -> _ValidationFrame:
+        """Ignore aggregations.
+
+        Args:
+            *expressions: Aggregate expressions.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def select(self, *columns: Any) -> _ValidationFrame:
+        """Ignore a projection.
+
+        Args:
+            *columns: Selected columns or expressions.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def join(self, other: Any, on: Any, how: str) -> _ValidationFrame:
+        """Ignore a join.
+
+        Args:
+            other: Right-hand frame.
+            on: Join keys.
+            how: Join type.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def fillna(self, value: Any, subset: Any = None) -> _ValidationFrame:
+        """Ignore a null fill.
+
+        Args:
+            value: Replacement value.
+            subset: Optional column subset.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def limit(self, count: int) -> _ValidationFrame:
+        """Ignore a row limit.
+
+        Args:
+            count: Row limit.
+
+        Returns:
+            This frame stub.
+        """
+        return self
+
+    def collect(self) -> list[dict[str, Any]]:
+        """Return the configured mismatch rows.
+
+        Returns:
+            Copies of the mismatch rows.
+        """
+        return [dict(row) for row in self.mismatched]
+
+
+class _ValidationSpark:
+    """Spark stand-in serving validation scans and recording every call."""
+
+    def __init__(self, mismatched: list[dict[str, Any]]) -> None:
+        """Store the mismatch rows and call recorders.
+
+        Args:
+            mismatched: Rows a validation scan would report.
+        """
+        self.mismatched: list[dict[str, Any]] = mismatched
+        self.parquet_reads: list[str] = []
+        self.tables: list[str] = []
+        self.table_exists_calls: list[str] = []
+        self.catalog: Any = SimpleNamespace(tableExists=self._table_exists)
+        self.read: Any = SimpleNamespace(parquet=self._parquet)
+
+    def _table_exists(self, name: str) -> bool:
+        """Record a table existence check and report it present.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            Always ``True``.
+        """
+        self.table_exists_calls.append(name)
+        return True
+
+    def _parquet(self, path: str) -> _ValidationFrame:
+        """Record a parquet read and return a mismatch frame.
+
+        Args:
+            path: Replay root path.
+
+        Returns:
+            A frame whose rows are the configured mismatches.
+        """
+        self.parquet_reads.append(path)
+        return _ValidationFrame(self.mismatched)
+
+    def table(self, name: str) -> _ValidationFrame:
+        """Record a table read and return a mismatch frame.
+
+        Args:
+            name: Table name.
+
+        Returns:
+            A frame whose rows are the configured mismatches.
+        """
+        self.tables.append(name)
+        return _ValidationFrame(self.mismatched)
+
+
+def _install_validation_pyspark(
+    monkeypatch: pytest.MonkeyPatch,
+    literals: list[Any],
+) -> None:
+    """Install a minimal fake ``pyspark.sql.functions`` for validation probes.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        literals: Sink collecting every literal passed to ``lit``.
+    """
+
+    def lit(value: Any) -> Any:
+        """Record a literal value.
+
+        Args:
+            value: Literal value.
+
+        Returns:
+            A placeholder expression stub.
+        """
+        literals.append(value)
+        return _ValidationExpr()
+
+    functions: Any = SimpleNamespace(
+        col=lambda name: _ValidationExpr(),
+        lit=lit,
+        date_trunc=lambda fmt, column: _ValidationExpr(),
+        count=lambda column: _ValidationExpr(),
+    )
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = functions.col
+    functions_module.lit = functions.lit
+    functions_module.date_trunc = functions.date_trunc
+    functions_module.count = functions.count
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _patch_validation_io(
+    monkeypatch: pytest.MonkeyPatch,
+    mismatched: list[dict[str, Any]],
+) -> None:
+    """Make validation source checks succeed and return mismatch frames.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        mismatched: Rows a validation scan would report.
+    """
+    monkeypatch.setattr(
+        shared_month,
+        "os",
+        SimpleNamespace(path=SimpleNamespace(exists=lambda path: True)),
+    )
+    monkeypatch.setattr(
+        shared_month,
+        "canonical_frame",
+        lambda frame, service: _ValidationFrame(mismatched),
+    )
+
+
+def test_partial_cycle_skips_full_window_scan_and_unfinalized_mismatches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#217: a partial ledger cycle neither scans the month nor reports future hours.
+
+    Args:
+        tmp_path: Temporary result directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    literals: list[Any] = []
+    _install_validation_pyspark(monkeypatch, literals)
+    mismatched: list[dict[str, Any]] = [
+        {
+            "pickup_hour": datetime(2026, 8, 1, 6, 0),
+            "source_trips": 4,
+            "gold_trips": 0,
+        }
+    ]
+    _patch_validation_io(monkeypatch, mismatched)
+    spark: _ValidationSpark = _ValidationSpark(mismatched)
+    config: Any = shared_month.ReplayConfig(
+        replay_start="2026-08-01T0300",
+        replay_end="2026-08-01T0600",
+        services="yellow",
+        mode="accelerated",
+        max_slices=1,
+        result_dir=str(tmp_path),
+    )
+    plan: Any = shared_month.build_plan(config)
+    ledger: list[Any] = shared_replay.initial_ledger(plan)
+
+    def fake_process(
+        spark_arg: Any,
+        row: Any,
+        run_id: str,
+        *,
+        config: Any,
+    ) -> dict[str, Any]:
+        """Return a minimal slice result without touching Spark.
+
+        Args:
+            spark_arg: Ignored Spark session.
+            row: Claimed ledger row.
+            run_id: Cycle run identifier.
+            config: Replay configuration.
+
+        Returns:
+            A minimal slice result with its ledger key.
+        """
+        return {
+            "slice_id": shared_replay.as_utc(row.slice_id).isoformat(),
+            "service": row.service,
+            "silver_rows": 1,
+            "gold_rows": 1,
+        }
+
+    monkeypatch.setattr(shared_month, "load_ledger", lambda spark_arg, plan_arg, **kwargs: ledger)
+    monkeypatch.setattr(shared_month, "claim_ledger", lambda *args, **kwargs: True)
+    monkeypatch.setattr(shared_month, "write_ledger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "write_clock", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "process_row", fake_process)
+    summary: Any = shared_month.run_ledger(spark, config)
+    assert summary["complete"] is False
+    assert len(summary["processed"]) == 1
+    assert spark.table_exists_calls == []
+    assert spark.parquet_reads == []
+    assert spark.tables == []
+    assert summary["post_run_validation"] == {
+        "ok": True,
+        "missing": [],
+        "quarantined_keys": [],
+        "incomplete_hours": [],
+    }
+    assert summary["status"] == "ok"
+
+
+def test_quarantined_partial_window_reports_incomplete_hours_without_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#217: an incomplete quarantined window reports incomplete hours without scanning.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    literals: list[Any] = []
+    _install_validation_pyspark(monkeypatch, literals)
+    mismatched: list[dict[str, Any]] = [
+        {
+            "pickup_hour": datetime(2026, 8, 1, 4, 0),
+            "source_trips": 2,
+            "gold_trips": 0,
+        }
+    ]
+    _patch_validation_io(monkeypatch, mismatched)
+    spark: _ValidationSpark = _ValidationSpark(mismatched)
+    plan: Any = shared_replay.ReplayPlan(
+        replay_start=slot_to_aware("2026-08-01T0300"),
+        replay_end=slot_to_aware("2026-08-01T0600"),
+        services=("yellow",),
+    )
+    ledger: list[Any] = shared_replay.initial_ledger(plan)
+    ledger = shared_replay.apply_row(ledger, shared_replay.quarantine(ledger[0]))
+    config: Any = shared_month.ReplayConfig(
+        replay_start="2026-08-01T0300",
+        replay_end="2026-08-01T0600",
+        services="yellow",
+    )
+    result: Any = shared_month.validate_replay_window(spark, plan, config=config, ledger=ledger)
+    assert spark.table_exists_calls == []
+    assert spark.parquet_reads == []
+    assert spark.tables == []
+    assert result["missing"] == []
+    assert result["ok"] is False
+    assert result["quarantined_keys"] == [
+        {
+            "slice_id": slot_to_aware("2026-08-01T0300").astimezone(UTC).isoformat(),
+            "service": "yellow",
+        }
+    ]
+    assert result["incomplete_hours"] == [
+        {
+            "service": "yellow",
+            "from_hour": "2026-08-01T03:00:00",
+            "through_hour": "2026-08-01T03:00:00",
+            "hour_count": 1,
+        }
+    ]
+
+
+def test_completed_window_validates_the_full_replay_month(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#217: completing the window validates the full month and reports mismatches.
+
+    Args:
+        tmp_path: Temporary result directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    literals: list[Any] = []
+    _install_validation_pyspark(monkeypatch, literals)
+    mismatched: list[dict[str, Any]] = [
+        {
+            "pickup_hour": datetime(2026, 8, 31, 23, 0),
+            "source_trips": 5,
+            "gold_trips": 0,
+        }
+    ]
+    _patch_validation_io(monkeypatch, mismatched)
+    spark: _ValidationSpark = _ValidationSpark(mismatched)
+    config: Any = shared_month.ReplayConfig(
+        replay_start="2026-08-01T0300",
+        replay_end="2026-08-01T0300",
+        services="yellow",
+        mode="slot",
+        result_dir=str(tmp_path),
+    )
+    plan: Any = shared_month.build_plan(config)
+    ledger: list[Any] = shared_replay.initial_ledger(plan)
+
+    def fake_load(spark_arg: Any, plan_arg: Any, **kwargs: Any) -> list[Any]:
+        """Return the initial pending ledger.
+
+        Args:
+            spark_arg: Ignored Spark session.
+            plan_arg: Ignored replay plan.
+            **kwargs: Ignored loader options.
+
+        Returns:
+            The pending ledger rows.
+        """
+        return list(ledger)
+
+    def fake_process(
+        spark_arg: Any,
+        row: Any,
+        run_id: str,
+        *,
+        config: Any,
+    ) -> dict[str, Any]:
+        """Return a minimal slice result for the final ledger row.
+
+        Args:
+            spark_arg: Ignored Spark session.
+            row: Claimed ledger row.
+            run_id: Cycle run identifier.
+            config: Replay configuration.
+
+        Returns:
+            A minimal slice result with its ledger key.
+        """
+        return {
+            "slice_id": shared_replay.as_utc(row.slice_id).isoformat(),
+            "service": row.service,
+            "silver_rows": 1,
+            "gold_rows": 1,
+        }
+
+    monkeypatch.setattr(shared_month, "load_ledger", fake_load)
+    monkeypatch.setattr(shared_month, "claim_ledger", lambda *args, **kwargs: True)
+    monkeypatch.setattr(shared_month, "write_ledger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "write_clock", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_month, "process_row", fake_process)
+    summary: Any = shared_month.run_ledger(spark, config)
+    assert summary["complete"] is True
+    assert spark.table_exists_calls == [config.gold_table]
+    assert spark.parquet_reads == [f"{config.replay_root}/yellow"]
+    assert datetime(2026, 8, 1, 0, 0) in literals
+    assert datetime(2026, 8, 31, 23, 0) in literals
+    assert summary["post_run_validation"] == {
+        "ok": False,
+        "missing": [
+            {
+                "service": "yellow",
+                "pickup_hour": "2026-08-31 23:00:00",
+                "source_trips": 5,
+                "gold_trips": 0,
+            }
+        ],
+        "quarantined_keys": [],
+        "incomplete_hours": [],
+    }
+    assert summary["status"] == "partial"

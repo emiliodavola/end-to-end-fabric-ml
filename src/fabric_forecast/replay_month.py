@@ -1511,20 +1511,34 @@ def validate_replay_window(
 ) -> dict[str, Any]:
     """Compare replay source slices with gold for the replay month.
 
+    The source-to-gold scan is gated on :func:`window_complete` when a ledger is
+    supplied. While the window is still incomplete, the check stays read-only
+    and bounded to the ledger payload, reporting quarantined keys and
+    incomplete hours without scanning the month or reporting unfinalized hours
+    as mismatches; once every row is done, the full replay window is compared.
+
     Args:
         spark: Active Spark session.
         plan: Replay plan in scope.
         config: Replay configuration.
-        ledger: Optional ledger rows; quarantined rows are reported as
-            incomplete hours and fail the check.
+        ledger: Optional ledger rows; an incomplete ledger bounds the check to
+            the pure ledger payload, while a complete ledger validates the full
+            replay window.
 
     Returns:
         Check payload with ``ok``, missing source-hour keys, quarantined keys
         and incomplete hour ranges.
     """
+    rows: list[LedgerRow] = list(ledger) if ledger is not None else []
+    if ledger is not None and not window_complete(rows):
+        return build_validation_result(
+            [],
+            rows,
+            replay_end=config.replay_end,
+            d_max_hours=config.d_max_hours,
+        )
     from pyspark.sql import functions as F
 
-    rows: list[LedgerRow] = list(ledger) if ledger is not None else []
     not_before: datetime
     not_after: datetime
     not_before, not_after = replay_month_bounds(config.replay_start)
