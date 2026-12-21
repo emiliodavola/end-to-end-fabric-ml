@@ -498,6 +498,55 @@ def format_local_timestamp(value: Any) -> str:
     return parsed.tz_convert(LOCAL_TIMEZONE_LABEL).strftime("%Y-%m-%d %H:%M %Z")
 
 
+def _coerce_utc_timestamps(values: pd.Series) -> pd.Series:
+    """Coerce timestamp-like values to UTC, mapping malformed values to ``NaT``.
+
+    Mixed formats and timezone offsets are accepted so one bad row or driver
+    type value cannot raise during rendering.
+
+    Args:
+        values: Timestamp-like values as strings, datetimes or a mix.
+
+    Returns:
+        A timezone-aware UTC datetime series; unparseable values become ``NaT``.
+    """
+    return pd.to_datetime(values, utc=True, errors="coerce", format="mixed")
+
+
+def _coerce_naive_timestamps(values: pd.Series) -> pd.Series:
+    """Coerce timestamp values to timezone-naive wall times, tolerating bad input.
+
+    Existing naive values keep their displayed wall-clock time, timezone-aware
+    values are normalized to UTC before the offset is dropped, and malformed
+    values become ``NaT``.
+
+    Args:
+        values: Timestamp-like values as strings, datetimes or a mix.
+
+    Returns:
+        A timezone-naive datetime series with ``NaT`` for unparseable values.
+    """
+    return _coerce_utc_timestamps(values).dt.tz_localize(None)
+
+
+def _coerce_monitoring_timestamps(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a monitoring frame copy with timestamp columns coerced to UTC.
+
+    Args:
+        frame: Monitoring rows with optional ``window_start``, ``window_end``
+            and ``created_at`` columns.
+
+    Returns:
+        A copy whose present timestamp columns are timezone-aware UTC datetimes
+        with malformed values mapped to ``NaT``.
+    """
+    normalized: pd.DataFrame = frame.copy()
+    for column in ("window_start", "window_end", "created_at"):
+        if column in normalized.columns:
+            normalized[column] = _coerce_utc_timestamps(normalized[column])
+    return normalized
+
+
 @dataclass(frozen=True)
 class DashboardError:
     """A sanitized user-facing error with a server-log correlation reference.
@@ -834,7 +883,7 @@ def _display_frame(rows: pd.DataFrame) -> pd.DataFrame:
         The copy with timestamp parsed and formatted label columns.
     """
     display: pd.DataFrame = rows.copy()
-    display["target_start_local"] = pd.to_datetime(display["target_start_local"])
+    display["target_start_local"] = _coerce_naive_timestamps(display["target_start_local"])
     for column in ("y_hat", "lo_85", "hi_85", "lo_90", "hi_90"):
         if column in display.columns:
             display[f"{column}_label"] = display[column].map(format_number)
@@ -1048,10 +1097,13 @@ def build_forecast_chart(
     for layer in layers[1:]:
         chart = chart + layer
     if day_rules:
-        times: pd.Series = pd.to_datetime(display["target_start_local"])
-        boundaries: pd.DatetimeIndex = pd.date_range(
-            times.min().normalize(), times.max().normalize(), freq="D"
-        )[1:]
+        times: pd.Series = _coerce_naive_timestamps(display["target_start_local"])
+        valid_times: pd.Series = times.dropna()
+        boundaries: pd.DatetimeIndex = pd.DatetimeIndex([])
+        if not valid_times.empty:
+            boundaries = pd.date_range(
+                valid_times.min().normalize(), valid_times.max().normalize(), freq="D"
+            )[1:]
         if len(boundaries) > 0:
             guides: pd.DataFrame = pd.DataFrame(
                 {
@@ -1138,7 +1190,7 @@ def render_forecast_table(
     with st.expander("Data table", expanded=False):
         numeric: list[str] = [column for column in NUMERIC_COLUMNS if column in rows.columns]
         display: pd.DataFrame = rows.copy()
-        display["target_start_local"] = pd.to_datetime(display["target_start_local"])
+        display["target_start_local"] = _coerce_naive_timestamps(display["target_start_local"])
         table_columns: list[str] = [
             column
             for column in (
@@ -1592,7 +1644,8 @@ def monitoring_latest_display(monitoring: pd.DataFrame) -> pd.DataFrame:
         One display row per series with the current R_k, breach, alert and
         data-quality status, excluding internal model/run identifiers.
     """
-    latest: pd.DataFrame = dashboard.latest_monitoring(monitoring)
+    normalized: pd.DataFrame = _coerce_monitoring_timestamps(monitoring)
+    latest: pd.DataFrame = dashboard.latest_monitoring(normalized)
     columns: list[str] = [
         column
         for column in (
@@ -1611,8 +1664,9 @@ def monitoring_latest_display(monitoring: pd.DataFrame) -> pd.DataFrame:
     display: pd.DataFrame = latest.loc[:, columns].copy()
     for column in ("window_start", "window_end"):
         if column in display.columns:
-            display[column] = pd.to_datetime(display[column]).dt.tz_localize("UTC")
-            display[column] = display[column].dt.strftime("%Y-%m-%d %H:%M UTC")
+            display[column] = _coerce_utc_timestamps(display[column]).dt.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
     renames: dict[str, str] = {
         "window_start": "window_start (UTC)",
         "window_end": "window_end (UTC)",
@@ -1687,6 +1741,7 @@ def render_monitoring_view() -> None:
         if monitoring_error is not None:
             st.caption(monitoring_error.message)
         return
+    monitoring = _coerce_monitoring_timestamps(monitoring)
     summary: dict[str, Any] = dashboard.summarize_monitoring(monitoring)
     values = [
         ("Windows", format_decimal(summary["windows"], 0)),
@@ -1712,7 +1767,7 @@ def render_monitoring_view() -> None:
     ).copy()
     for column in ("window_start", "window_end", "created_at"):
         if column in display.columns:
-            display[column] = pd.to_datetime(display[column], utc=True).dt.strftime(
+            display[column] = _coerce_utc_timestamps(display[column]).dt.strftime(
                 "%Y-%m-%d %H:%M UTC"
             )
     display = display.rename(
@@ -1726,8 +1781,21 @@ def render_monitoring_view() -> None:
 
 
 def main() -> None:
-    """Render the dashboard."""
+    """Render the dashboard behind a sanitized top-level error guard.
+
+    Uncaught rendering errors become generic sanitized guidance with a
+    server-log correlation reference instead of a traceback or raw exception
+    text.
+    """
     st.set_page_config(page_title="Fabric demand forecast", layout="wide")
+    try:
+        _render_dashboard()
+    except Exception as exc:
+        st.error(safe_error(exc, context="render dashboard").message)
+
+
+def _render_dashboard() -> None:
+    """Render the authenticated dashboard and the selected view."""
     require_authentication()
     try:
         origins: list[object] = load_origins()

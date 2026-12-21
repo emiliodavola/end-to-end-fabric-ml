@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import tomllib
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -877,3 +878,158 @@ def test_app_monitoring_renders_stale_and_fresh_watermark_states() -> None:
     }
     assert fresh_metrics["Watermark state"].lower() == "fresh"
     assert not fresh_app.warning
+
+
+def test_streamlit_config_disables_client_error_details() -> None:
+    """The committed Streamlit config hides client error details."""
+    config_path: Path = ROOT / ".streamlit" / "config.toml"
+    config: dict[str, Any] = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert config["client"]["showErrorDetails"] == "none"
+
+
+def test_forecast_table_tolerates_malformed_and_tz_aware_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed or timezone-aware forecast timestamps coerce without raising.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    rows: pd.DataFrame = _total_hour_rows()
+    rows["target_start_local"] = ["not-a-timestamp", "2026-09-01T08:00:00-04:00"]
+    captured: dict[str, Any] = _capture_forecast_table(monkeypatch, rows)
+    table: pd.DataFrame = captured["table"]
+    start_column: str = next(
+        column for column in table.columns if column.startswith("target_start_local")
+    )
+    assert pd.isna(table[start_column].iloc[0])
+    assert table[start_column].iloc[1] == pd.Timestamp("2026-09-01 12:00:00")
+    csv_text: str = captured["csv"].decode("utf-8")
+    assert "Traceback" not in csv_text
+    assert "not-a-timestamp" not in csv_text
+
+
+def test_build_forecast_chart_tolerates_malformed_timestamps() -> None:
+    """A forecast chart builds even when every display timestamp is malformed."""
+    rows: pd.DataFrame = _total_hour_rows()
+    rows["target_start_local"] = ["not-a-timestamp", None]
+    chart: Any = streamlit_app.build_forecast_chart(
+        rows,
+        series="total",
+        x_title="America/New_York time",
+        x_format="%H:%M",
+        day_rules=True,
+    )
+    assert chart is not None
+
+
+def test_monitoring_latest_display_tolerates_malformed_and_tz_aware_timestamps() -> None:
+    """Monitoring timestamps coerce malformed values and normalize timezones."""
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "green"],
+            "window_start": [
+                "2026-07-31T00:00:00Z",
+                "not-a-timestamp",
+                "2026-08-02T00:00:00-04:00",
+            ],
+            "window_end": [
+                "2026-08-02 00:00:00+00:00",
+                "2026-08-03 00:00:00+00:00",
+                "2026-08-03 00:00:00+00:00",
+            ],
+            "r_k": [0.5, 0.9, 0.4],
+            "threshold": [0.6, 0.6, 0.6],
+            "breach": [False, True, False],
+            "alert": [False, True, False],
+            "dq_alert": [False, False, True],
+            "dq_reason": ["", "", "incomplete-window"],
+        }
+    )
+    display: pd.DataFrame = streamlit_app.monitoring_latest_display(frame)
+    assert len(display) == 2
+    yellow: pd.Series = display.loc[display["series"] == "yellow"].iloc[0]
+    green: pd.Series = display.loc[display["series"] == "green"].iloc[0]
+    assert pd.isna(yellow["window_start (UTC)"])
+    assert yellow["window_end (UTC)"] == "2026-08-03 00:00 UTC"
+    assert green["window_start (UTC)"] == "2026-08-02 04:00 UTC"
+
+
+@pytest.mark.parametrize(
+    ("window_start", "window_end", "created_at"),
+    [
+        ("not-a-timestamp", "2026-09-02T00:00:00Z", "not-a-timestamp"),
+        (
+            "2026-09-01T00:00:00-04:00",
+            "2026-09-02T00:00:00+00:00",
+            "2026-09-02T01:00:00Z",
+        ),
+    ],
+    ids=["malformed", "tz_aware"],
+)
+def test_app_monitoring_tolerates_bad_timestamps(
+    window_start: str,
+    window_end: str,
+    created_at: str,
+) -> None:
+    """Malformed or timezone-aware monitoring timestamps do not break the view.
+
+    Args:
+        window_start: Window start value injected into the fixture.
+        window_end: Window end value injected into the fixture.
+        created_at: Creation timestamp injected into the fixture.
+    """
+    extra: str = f"""MONITORING = MONITORING.assign(
+    window_start={window_start!r},
+    window_end={window_end!r},
+    created_at={created_at!r},
+)"""
+    app_test: AppTest = _run_app(extra=extra, params={"view": "Monitoring"})
+    assert not app_test.exception
+    assert not app_test.error
+    rendered: str = " ".join(
+        str(item.value) for item in [*app_test.warning, *app_test.error, *app_test.caption]
+    )
+    assert "Traceback" not in rendered
+
+
+def test_app_forecast_view_tolerates_malformed_and_tz_aware_timestamps() -> None:
+    """Malformed forecast timestamps render without an exception or traceback."""
+    extra: str = """PREDICTIONS = PREDICTIONS.assign(
+    target_start_local=[
+        "not-a-timestamp",
+        "2026-09-01T07:00:00-04:00",
+        "not-a-timestamp",
+        "2026-09-01T08:00:00Z",
+    ]
+)"""
+    app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    assert not app_test.error
+    rendered: str = " ".join(str(item.value) for item in app_test.exception)
+    assert "Traceback" not in rendered
+
+
+def test_app_sanitizes_injected_render_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An uncaught render error renders sanitized guidance without a traceback.
+
+    Args:
+        caplog: Pytest log capture fixture.
+    """
+    extra: str = """def failing_chart(*args, **kwargs):
+    raise RuntimeError("SECRET-RENDER-TRACE-DO-NOT-SHOW")
+
+app.build_forecast_chart = failing_chart"""
+    with caplog.at_level(logging.ERROR, logger="fabric_forecast.dashboard"):
+        app_test: AppTest = _run_app(extra=extra)
+    assert not app_test.exception
+    rendered: str = " ".join(str(item.value) for item in app_test.error)
+    assert "Reference:" in rendered
+    assert "SECRET-RENDER-TRACE-DO-NOT-SHOW" not in rendered
+    assert "Traceback" not in rendered
+    assert "Traceback" not in " ".join(str(item.value) for item in app_test.exception)
+    assert "SECRET-RENDER-TRACE-DO-NOT-SHOW" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "reference=" in caplog.text
