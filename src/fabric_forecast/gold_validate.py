@@ -557,7 +557,7 @@ def check_daily(spark: Any) -> dict[str, Any]:
 
 
 def check_dst(spark: Any, grid_start: datetime, grid_end: datetime) -> dict[str, Any]:
-    """Check the DST fold and gap flags and the 2026-11-01 fold logic.
+    """Check the DST fold and gap flags and the 2026 fold and spring-gap logic.
 
     Args:
         spark: Spark session injected by the Fabric notebook runtime.
@@ -588,7 +588,9 @@ def check_dst(spark: Any, grid_start: datetime, grid_end: datetime) -> dict[str,
     logic_2026: bool = is_dst_fold(datetime(2026, 11, 1, 1))
     logic_2026_gap: bool = is_dst_skip(datetime(2026, 3, 8, 2))
     return {
-        "ok": expected_fold_ok and fold_flag_ok and skip_rows == 0 and logic_2026,
+        "ok": (
+            expected_fold_ok and fold_flag_ok and skip_rows == 0 and logic_2026 and logic_2026_gap
+        ),
         "fold_hours_in_range": len(folds),
         "fold_rows": fold_rows,
         "expected_fold_rows": expected_folds,

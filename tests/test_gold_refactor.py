@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -661,6 +661,233 @@ def test_dst_hours_in_range_filters_to_the_grid() -> None:
         )
         == []
     )
+
+
+class _FakeDstColumn:
+    """Column reference or membership predicate for offline ``check_dst`` tests."""
+
+    def __init__(self, name: str, values: tuple[datetime, ...] | None = None) -> None:
+        """Store the column name and optional membership values.
+
+        Args:
+            name: Referenced column name.
+            values: Membership candidates for an ``isin`` predicate, or ``None``.
+        """
+        self.name: str = name
+        self.values: tuple[datetime, ...] | None = values
+
+    def isin(self, values: list[datetime]) -> _FakeDstColumn:
+        """Return an ``isin`` predicate for this column.
+
+        Args:
+            values: Candidate values to match.
+
+        Returns:
+            A predicate column carrying the candidate values.
+        """
+        return _FakeDstColumn(self.name, tuple(values))
+
+
+class _FakeDstFunctions:
+    """Fake ``pyspark.sql.functions`` subset used by offline DST tests."""
+
+    @staticmethod
+    def col(name: str) -> _FakeDstColumn:
+        """Return a fake column reference.
+
+        Args:
+            name: Column name.
+
+        Returns:
+            The column reference.
+        """
+        return _FakeDstColumn(name)
+
+
+class _FakeDstFrame:
+    """Minimal Spark DataFrame stand-in supporting the ``check_dst`` queries."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        """Store the rows represented by the frame.
+
+        Args:
+            rows: Row mappings keyed by column name.
+        """
+        self._rows: list[dict[str, Any]] = rows
+
+    def where(self, condition: _FakeDstColumn) -> _FakeDstFrame:
+        """Filter rows by a boolean column or ``isin`` predicate.
+
+        Args:
+            condition: Column reference or membership predicate.
+
+        Returns:
+            A frame with the matching rows.
+        """
+        rows: list[dict[str, Any]] = []
+        for row in self._rows:
+            keep: bool
+            if condition.values is None:
+                keep = bool(row[condition.name])
+            else:
+                keep = row[condition.name] in condition.values
+            if keep:
+                rows.append(row)
+        return _FakeDstFrame(rows)
+
+    def select(self, column: str) -> _FakeDstFrame:
+        """Project the frame to a single column.
+
+        Args:
+            column: Column name to keep.
+
+        Returns:
+            A frame with one-column rows.
+        """
+        return _FakeDstFrame([{column: row[column]} for row in self._rows])
+
+    def distinct(self) -> _FakeDstFrame:
+        """Remove duplicate rows.
+
+        Returns:
+            A frame with unique rows in first-seen order.
+        """
+        rows: list[dict[str, Any]] = []
+        for row in self._rows:
+            if row not in rows:
+                rows.append(row)
+        return _FakeDstFrame(rows)
+
+    def count(self) -> int:
+        """Count the rows in the frame.
+
+        Returns:
+            The row count.
+        """
+        return len(self._rows)
+
+    def collect(self) -> list[dict[str, Any]]:
+        """Return the frame rows.
+
+        Returns:
+            A copy of the row mappings.
+        """
+        return list(self._rows)
+
+
+def _install_fake_dst_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a minimal fake ``pyspark.sql.functions`` import for DST tests.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture restoring ``sys.modules``.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _FakeDstFunctions.col
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _dst_rows() -> list[dict[str, Any]]:
+    """Build hourly rows satisfying the 2026 DST fold and skip invariants.
+
+    Returns:
+        One fall-back fold row and one ordinary row for one service.
+    """
+    return [
+        {"service": "yellow", "pickup_hour": datetime(2026, 11, 1, 1), "is_dst_fold": True},
+        {"service": "yellow", "pickup_hour": datetime(2026, 11, 1, 0), "is_dst_fold": False},
+    ]
+
+
+def test_check_dst_fails_validation_when_dst_gap_logic_regresses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wrong spring-gap result makes ``check_dst`` and validation fail.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_dst_pyspark(monkeypatch)
+    monkeypatch.setattr(gold_validate, "is_dst_skip", lambda *args: False)
+    config_path: Path = tmp_path / "gold.json"
+    result_dir: Path = tmp_path / "_validation"
+    result_dir.mkdir()
+    config_path.write_text(
+        json.dumps({"services": ["yellow"], "start_month": "2026-01", "end_month": "2026-12"}),
+        encoding="utf-8",
+    )
+    expected_months: list[str] = gold_validate.expected_coverage_months("2026-01", "2026-12")
+    expected_set: set[str] = set(expected_months)
+    events: list[str] = []
+    real_check_dst: Any = gold_validate.check_dst
+    spark: Any = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda name: True),
+        table=lambda *args: _FakeDstFrame(_dst_rows()),
+    )
+    monkeypatch.setattr(gold_validate, "latest_silver_month", lambda *args: "2026-12")
+    _patch_validation_checks(monkeypatch, events, expected_set, daily_ok=True)
+    monkeypatch.setattr(
+        gold_validate,
+        "check_dst",
+        lambda *args: _record_event(events, "dst", real_check_dst(*args)),
+    )
+    expected_checks: dict[str, bool] = {
+        "dimensions": True,
+        "hourly": True,
+        "daily": True,
+        "dst": False,
+        "features": True,
+        "expected_coverage": True,
+    }
+    with pytest.raises(RuntimeError) as error:
+        gold_validate.run_gold_validation(
+            spark,
+            config_path=str(config_path),
+            silver_table="ws.lh.dbo.silver_trips",
+            reference_dir=str(tmp_path / "reference"),
+            result_dir=str(result_dir),
+        )
+    assert str(error.value) == f"gold validation failed: {expected_checks}"
+    written: dict[str, Any] = json.loads(
+        (result_dir / "gold_validation.json").read_text(encoding="utf-8")
+    )
+    assert written["status"] == "failed"
+    assert written["checks"] == expected_checks
+    assert written["dst"]["ok"] is False
+    assert written["dst"]["logic_2026_03_08_gap"] is False
+
+
+def test_check_dst_passes_with_correct_dst_gap_logic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Correct spring-gap logic and fold rows keep the DST check green.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_dst_pyspark(monkeypatch)
+    spark: Any = SimpleNamespace(table=lambda *args: _FakeDstFrame(_dst_rows()))
+    payload: dict[str, Any] = gold_validate.check_dst(
+        spark, datetime(2026, 1, 1), datetime(2026, 12, 31, 23)
+    )
+    assert payload == {
+        "ok": True,
+        "fold_hours_in_range": 1,
+        "fold_rows": 1,
+        "expected_fold_rows": 1,
+        "fold_flags_match": True,
+        "skip_hours_in_range": 1,
+        "skip_rows_present": 0,
+        "logic_2026_11_01_fold": True,
+        "logic_2026_03_08_gap": True,
+    }
 
 
 def test_run_gold_validation_preserves_gold_json_contract_and_writes_result(
