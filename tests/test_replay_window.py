@@ -29,6 +29,14 @@ NOTEBOOK: Path = (
     / "Replay_Month.Notebook"
     / "notebook-content.py"
 )
+REPLAY_TABLES: dict[str, Any] = {
+    "silver_table": "ws_dataplatform_dev.lh_silver.dbo.silver_trips",
+    "gold_table": "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly",
+    "daily_table": "ws_dataplatform_dev.lh_gold.dbo.gold_demand_daily",
+    "ledger_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger",
+    "watermark_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark",
+    "clock_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock",
+}
 
 
 def _constant(name: str) -> str:
@@ -251,6 +259,7 @@ def test_run_ledger_reports_stuck_window_and_still_validates(
         services="yellow",
         mode="slot",
         result_dir=str(tmp_path),
+        **REPLAY_TABLES,
     )
     plan: Any = shared_month.build_plan(config)
     ledger: list[Any] = [
@@ -373,6 +382,7 @@ def test_run_ledger_requeues_quarantined_rows_when_requested(
         services="yellow",
         mode="slot",
         requeue_quarantined=True,
+        **REPLAY_TABLES,
     )
     requeue_calls: list[str] = []
 
@@ -435,6 +445,7 @@ def test_replay_notebook_exposes_the_requeue_parameter() -> None:
     config: Any = shared_month.ReplayConfig(
         replay_start="2026-08-01T0300",
         replay_end="2026-08-01T0600",
+        **REPLAY_TABLES,
     )
     assert config.requeue_quarantined is False
 
@@ -1169,8 +1180,7 @@ def test_active_slice_renews_its_lease_while_processing(
         replay_start="2026-08-01T0000",
         replay_end="2026-08-01T0000",
         services="yellow",
-        silver_table="silver_trips",
-        ledger_table=ledger_table,
+        **{**REPLAY_TABLES, "silver_table": "silver_trips", "ledger_table": ledger_table},
     )
     monkeypatch.setattr(shared_month, "read_slice", lambda *args, **kwargs: object())
     monkeypatch.setattr(shared_month, "write_silver", fake_write_silver)
@@ -1684,6 +1694,7 @@ def test_partial_cycle_skips_full_window_scan_and_unfinalized_mismatches(
         mode="accelerated",
         max_slices=1,
         result_dir=str(tmp_path),
+        **REPLAY_TABLES,
     )
     plan: Any = shared_month.build_plan(config)
     ledger: list[Any] = shared_replay.initial_ledger(plan)
@@ -1763,6 +1774,7 @@ def test_quarantined_partial_window_reports_incomplete_hours_without_scan(
         replay_start="2026-08-01T0300",
         replay_end="2026-08-01T0600",
         services="yellow",
+        **REPLAY_TABLES,
     )
     result: Any = shared_month.validate_replay_window(spark, plan, config=config, ledger=ledger)
     assert spark.table_exists_calls == []
@@ -1813,6 +1825,7 @@ def test_completed_window_validates_the_full_replay_month(
         services="yellow",
         mode="slot",
         result_dir=str(tmp_path),
+        **REPLAY_TABLES,
     )
     plan: Any = shared_month.build_plan(config)
     ledger: list[Any] = shared_replay.initial_ledger(plan)

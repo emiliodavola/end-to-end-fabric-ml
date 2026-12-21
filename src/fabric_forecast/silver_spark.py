@@ -45,7 +45,6 @@ from fabric_forecast.silver import (
 )
 
 REPLAY_ROOT: str = "Files/_replay"
-DEFAULT_REPLAY_LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
 BATCH_METADATA_COLUMNS: frozenset[str] = frozenset(
     {"_source_url", "_etag", "_ingested_at", "_batch_id"}
 )
@@ -167,7 +166,7 @@ def replay_reconciliation(
     services: Sequence[str],
     bronze_prefix: str,
     replay_root: str | None = None,
-    ledger_table: str = DEFAULT_REPLAY_LEDGER_TABLE,
+    ledger_table: str,
 ) -> dict[str, Any]:
     """Reconcile replay silver rows with replay chunks and the replay ledger.
 
@@ -184,7 +183,7 @@ def replay_reconciliation(
         services: Services in validation scope.
         bronze_prefix: Qualified ``workspace.lakehouse.schema`` bronze prefix.
         replay_root: Optional explicit chunk root path.
-        ledger_table: Qualified replay ledger table name.
+        ledger_table: Required qualified replay ledger table name.
 
     Returns:
         Reconciliation payload with ``ok``, ``present``, ledger status counts,
@@ -679,7 +678,7 @@ def run_silver_validation(
     result_dir: str,
     tolerance: float = FH_HV_TOTAL_TOLERANCE,
     replay_root: str | None = None,
-    replay_ledger_table: str = DEFAULT_REPLAY_LEDGER_TABLE,
+    replay_ledger_table: str,
 ) -> dict[str, Any]:
     """Run reconciliation, quality and schema validation for the silver table.
 
@@ -691,7 +690,7 @@ def run_silver_validation(
         tolerance: Allowed fhvhv passenger-total difference.
         replay_root: Optional replay chunk root; defaults to the OneLake path
             derived from ``bronze_prefix``.
-        replay_ledger_table: Qualified replay ledger table name.
+        replay_ledger_table: Required qualified replay ledger table name.
 
     Returns:
         The validation result mapping written to ``silver_validation.json``.

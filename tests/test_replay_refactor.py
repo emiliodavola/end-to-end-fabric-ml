@@ -36,6 +36,14 @@ NOTEBOOKS: dict[str, Path] = {
     "Validate_Replay": OPS / "Validate_Replay.Notebook" / "notebook-content.py",
 }
 SHARED: Path = ROOT / "src" / "fabric_forecast"
+REPLAY_TABLES: dict[str, Any] = {
+    "silver_table": "ws_dataplatform_dev.lh_silver.dbo.silver_trips",
+    "gold_table": "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly",
+    "daily_table": "ws_dataplatform_dev.lh_gold.dbo.gold_demand_daily",
+    "ledger_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger",
+    "watermark_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark",
+    "clock_table": "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock",
+}
 
 
 def _shared_text(name: str) -> str:
@@ -161,6 +169,7 @@ def test_shared_dst_guards_and_build_plan() -> None:
             replay_start="2026-08-01T0000",
             replay_end="2026-08-01T0030",
             services="yellow",
+            **REPLAY_TABLES,
         )
     )
     assert plan.slot_count() == 3
@@ -171,8 +180,57 @@ def test_shared_dst_guards_and_build_plan() -> None:
                 replay_start="2026-03-08T0000",
                 replay_end="2026-03-08T1200",
                 services="yellow",
+                **REPLAY_TABLES,
             )
         )
+
+
+def test_replay_config_requires_explicit_table_names() -> None:
+    """S27: ReplayConfig rejects omitted or blank table names with a clear error."""
+    missing_arguments: dict[str, Any] = {
+        "replay_start": "2026-08-01T0000",
+        "replay_end": "2026-08-01T0030",
+    }
+    with pytest.raises(TypeError) as missing_error:
+        shared_month.ReplayConfig(**missing_arguments)
+    message: str = str(missing_error.value)
+    for field_name in (
+        "silver_table",
+        "gold_table",
+        "daily_table",
+        "ledger_table",
+        "watermark_table",
+        "clock_table",
+    ):
+        assert field_name in message
+    with pytest.raises(ValueError, match="silver_table"):
+        shared_month.ReplayConfig(
+            replay_start="2026-08-01T0000",
+            replay_end="2026-08-01T0030",
+            **{**REPLAY_TABLES, "silver_table": "  "},
+        )
+
+
+def test_replay_config_keeps_explicit_table_names() -> None:
+    """S27: explicit table names remain accepted and preserved on ReplayConfig."""
+    config: Any = shared_month.ReplayConfig(
+        replay_start="2026-08-01T0000",
+        replay_end="2026-08-01T0030",
+        **REPLAY_TABLES,
+    )
+    assert config.silver_table == REPLAY_TABLES["silver_table"]
+    assert config.gold_table == REPLAY_TABLES["gold_table"]
+    assert config.daily_table == REPLAY_TABLES["daily_table"]
+    assert config.ledger_table == REPLAY_TABLES["ledger_table"]
+    assert config.watermark_table == REPLAY_TABLES["watermark_table"]
+    assert config.clock_table == REPLAY_TABLES["clock_table"]
+
+
+def test_replay_month_source_embeds_no_workspace_default() -> None:
+    """S27: the replay library module contains no workspace-specific default."""
+    source: str = _shared_text("replay_month.py")
+    for identifier in ("ws_dataplatform_dev", "lh_silver", "lh_gold"):
+        assert identifier not in source, identifier
 
 
 def test_replay_split_reuses_timegrid_and_exposes_month_helpers() -> None:
@@ -446,7 +504,7 @@ def test_shared_modules_keep_the_replay_io_tokens() -> None:
         'canonical.select("year_month").distinct()',
         'canonical.write.mode("append")',
         "MERGE INTO {table}",
-        "gold_demand_daily",
+        "write_daily",
         "unfinished_horizon",
         "source.last_hour >= target.last_hour",
         "source.simulated_now >= target.simulated_now",

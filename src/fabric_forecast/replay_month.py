@@ -170,6 +170,12 @@ class ReplayConfig:
     Attributes:
         replay_start: First configured slot label.
         replay_end: Last configured slot label, inclusive.
+        silver_table: Required target silver table name; no workspace default.
+        gold_table: Required target hourly gold table name; no workspace default.
+        daily_table: Required target daily gold table name; no workspace default.
+        ledger_table: Required replay ledger table name; no workspace default.
+        watermark_table: Required replay watermark table name; no workspace default.
+        clock_table: Required replay clock table name; no workspace default.
         services: Comma-separated service names; empty for all four channels.
         slice_minutes: Slot width in minutes.
         mode: ``slot`` or ``accelerated`` batch mode.
@@ -180,12 +186,6 @@ class ReplayConfig:
         run_id: Explicit run identifier; empty generates one.
         replay_root: Lakehouse-relative replay root.
         table_suffix: Validated replay table suffix.
-        silver_table: Target silver table name.
-        gold_table: Target hourly gold table name.
-        daily_table: Target daily gold table name.
-        ledger_table: Replay ledger table name.
-        watermark_table: Replay watermark table name.
-        clock_table: Replay clock table name.
         result_dir: Result directory under the lakehouse Files area.
         service: Manual-run service; empty for the ledger cycle.
         slice_label: Manual-run slot label; empty for the ledger cycle.
@@ -198,6 +198,12 @@ class ReplayConfig:
 
     replay_start: str
     replay_end: str
+    silver_table: str
+    gold_table: str
+    daily_table: str
+    ledger_table: str
+    watermark_table: str
+    clock_table: str
     services: str = ""
     slice_minutes: int = DEFAULT_SLICE_MINUTES
     mode: str = "accelerated"
@@ -208,12 +214,6 @@ class ReplayConfig:
     run_id: str = ""
     replay_root: str = REPLAY_ROOT
     table_suffix: str = ""
-    silver_table: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
-    gold_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
-    daily_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_daily"
-    ledger_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
-    watermark_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark"
-    clock_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock"
     result_dir: str = RESULT_DIR
     service: str = ""
     slice_label: str = ""
@@ -221,6 +221,26 @@ class ReplayConfig:
     clock_every_rows: int = CLOCK_EVERY_ROWS
     progress_every_rows: int = PROGRESS_EVERY_ROWS
     requeue_quarantined: bool = False
+
+    def __post_init__(self) -> None:
+        """Reject blank workspace-qualified table names.
+
+        Raises:
+            ValueError: If any required replay table name is empty.
+        """
+        required_tables: tuple[tuple[str, str], ...] = (
+            ("silver_table", self.silver_table),
+            ("gold_table", self.gold_table),
+            ("daily_table", self.daily_table),
+            ("ledger_table", self.ledger_table),
+            ("watermark_table", self.watermark_table),
+            ("clock_table", self.clock_table),
+        )
+        missing: list[str] = [name for name, value in required_tables if not str(value).strip()]
+        if missing:
+            raise ValueError(
+                "ReplayConfig requires explicit table names; missing: " + ", ".join(missing)
+            )
 
 
 def ledger_schema() -> Any:
@@ -1025,7 +1045,7 @@ def write_daily(
         spark: Active Spark session.
         service: Channel name.
         hours: Finalized local hours written to hourly gold.
-        daily_table: Target daily gold table name.
+        daily_table: Target daily gold table name, such as ``gold_demand_daily``.
         gold_table: Source hourly gold table name.
 
     Returns:

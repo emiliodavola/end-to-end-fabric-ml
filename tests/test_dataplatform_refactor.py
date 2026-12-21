@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from fabric_forecast import (
 )
 
 ROOT: Path = Path(__file__).resolve().parents[1]
+REPLAY_LEDGER_TABLE: str = "ws.lh_gold.dbo.gold_replay_ledger"
 NOTEBOOKS: dict[str, Path] = {
     "Ingest_Bronze": ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py",
     "Build_Silver": ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py",
@@ -221,7 +223,8 @@ def test_script_shims_reexport_shared_dataplatform_contracts() -> None:
     assert maintenance_helpers.optimize_sql is maintenance.optimize_sql
     assert maintenance_helpers.vacuum_sql is maintenance.vacuum_sql
     assert maintenance_helpers.replay_slice_day is maintenance.replay_slice_day
-    assert maintenance_helpers.DEFAULT_MAINTENANCE_TABLES is maintenance.DEFAULT_MAINTENANCE_TABLES
+    assert not hasattr(maintenance_helpers, "DEFAULT_MAINTENANCE_TABLES")
+    assert not hasattr(maintenance, "DEFAULT_MAINTENANCE_TABLES")
 
 
 def test_target_notebooks_are_minimal_and_keep_serialized_parameters() -> None:
@@ -260,6 +263,11 @@ def test_target_notebooks_are_minimal_and_keep_serialized_parameters() -> None:
     assert "left_anti" in validate_silver_text
     assert 'BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"' in validate_silver_text
     assert "FH_HV_TOTAL_TOLERANCE: float = 1.0" in validate_silver_text
+    assert (
+        'REPLAY_LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"'
+        in validate_silver_text
+    )
+    assert "replay_ledger_table=REPLAY_LEDGER_TABLE" in validate_silver_text
 
     cdf_text: str = NOTEBOOKS["Enable_Bronze_CDF"].read_text(encoding="utf-8")
     assert "mssparkutils.notebook.exit" in cdf_text
@@ -1200,7 +1208,7 @@ def test_replay_reconciliation_passes_when_chunks_ledger_and_silver_agree(
         monkeypatch: Pytest monkeypatch fixture.
     """
     _install_fake_replay_pyspark(monkeypatch)
-    ledger_table: str = silver_spark.DEFAULT_REPLAY_LEDGER_TABLE
+    ledger_table: str = REPLAY_LEDGER_TABLE
     spark: _FakeReplaySpark = _FakeReplaySpark(
         tables={
             ledger_table: [
@@ -1230,7 +1238,11 @@ def test_replay_reconciliation_passes_when_chunks_ledger_and_silver_agree(
         ]
     )
     payload: dict[str, Any] = silver_spark.replay_reconciliation(
-        spark, silver_frame, services=["yellow"], bronze_prefix="ws.lh_bronze.dbo"
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
     )
     assert payload["ok"] is True
     assert payload["present"] is True
@@ -1251,7 +1263,7 @@ def test_replay_reconciliation_fails_on_silver_chunk_mismatch(
         monkeypatch: Pytest monkeypatch fixture.
     """
     _install_fake_replay_pyspark(monkeypatch)
-    ledger_table: str = silver_spark.DEFAULT_REPLAY_LEDGER_TABLE
+    ledger_table: str = REPLAY_LEDGER_TABLE
     spark: _FakeReplaySpark = _FakeReplaySpark(
         tables={ledger_table: [{"service": "yellow", "status": "done"}]},
         chunks={
@@ -1271,7 +1283,11 @@ def test_replay_reconciliation_fails_on_silver_chunk_mismatch(
         ]
     )
     payload: dict[str, Any] = silver_spark.replay_reconciliation(
-        spark, silver_frame, services=["yellow"], bronze_prefix="ws.lh_bronze.dbo"
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
     )
     assert payload["ok"] is False
     assert payload["mismatches"] == [
@@ -1288,7 +1304,7 @@ def test_replay_reconciliation_fails_when_ledger_has_unfinished_rows(
         monkeypatch: Pytest monkeypatch fixture.
     """
     _install_fake_replay_pyspark(monkeypatch)
-    ledger_table: str = silver_spark.DEFAULT_REPLAY_LEDGER_TABLE
+    ledger_table: str = REPLAY_LEDGER_TABLE
     spark: _FakeReplaySpark = _FakeReplaySpark(
         tables={
             ledger_table: [
@@ -1308,7 +1324,11 @@ def test_replay_reconciliation_fails_when_ledger_has_unfinished_rows(
         ]
     )
     payload: dict[str, Any] = silver_spark.replay_reconciliation(
-        spark, silver_frame, services=["yellow"], bronze_prefix="ws.lh_bronze.dbo"
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
     )
     assert payload["ok"] is False
     assert payload["ledger_status_counts"] == {"done": 1, "quarantined": 1}
@@ -1324,15 +1344,20 @@ def test_replay_reconciliation_is_skipped_without_replay_artifacts(
         monkeypatch: Pytest monkeypatch fixture.
     """
     _install_fake_replay_pyspark(monkeypatch)
+    ledger_table: str = REPLAY_LEDGER_TABLE
     spark: _FakeReplaySpark = _FakeReplaySpark(tables={}, chunks={})
     silver_frame: _FakeReplayFrame = _FakeReplayFrame([])
     payload: dict[str, Any] = silver_spark.replay_reconciliation(
-        spark, silver_frame, services=["yellow"], bronze_prefix="ws.lh_bronze.dbo"
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
     )
     assert payload == {
         "ok": True,
         "present": False,
-        "ledger_table": silver_spark.DEFAULT_REPLAY_LEDGER_TABLE,
+        "ledger_table": ledger_table,
         "ledger_status_counts": {},
         "chunk_root": (
             "abfss://ws@onelake.dfs.fabric.microsoft.com/lh_bronze.Lakehouse/Files/_replay"
@@ -1341,6 +1366,36 @@ def test_replay_reconciliation_is_skipped_without_replay_artifacts(
         "chunk_rows": 0,
         "mismatches": [],
     }
+
+
+def test_replay_reconciliation_requires_explicit_ledger_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S27: replay reconciliation has no workspace ledger default.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    spark: _FakeReplaySpark = _FakeReplaySpark(tables={}, chunks={})
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame([])
+    arguments: dict[str, Any] = {
+        "services": ["yellow"],
+        "bronze_prefix": "ws.lh_bronze.dbo",
+    }
+    with pytest.raises(TypeError, match="ledger_table"):
+        silver_spark.replay_reconciliation(spark, silver_frame, **arguments)
+
+
+def test_silver_spark_requires_explicit_validation_ledger_table() -> None:
+    """S27: silver_spark embeds no workspace ledger default and needs the table."""
+    source: str = (ROOT / "src/fabric_forecast/silver_spark.py").read_text(encoding="utf-8")
+    assert "ws_dataplatform_dev" not in source
+    assert "DEFAULT_REPLAY_LEDGER_TABLE" not in source
+    parameters: dict[str, inspect.Parameter] = dict(
+        inspect.signature(silver_spark.run_silver_validation).parameters
+    )
+    assert parameters["replay_ledger_table"].default is inspect.Parameter.empty
 
 
 def test_replay_reconciliation_gate_controls_validation_status() -> None:

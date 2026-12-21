@@ -34,6 +34,7 @@ CONFIG_PATH: str = "/lakehouse/default/Files/_config/silver.json"
 WINDOW_PATH: str = "/lakehouse/default/Files/_config/window.json"
 RESULT_DIR: str = "/lakehouse/default/Files/_validation"
 BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"
+REPLAY_LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"
 FH_HV_TOTAL_TOLERANCE: float = 1.0
 
 spark.conf.set("spark.sql.session.timeZone", "UTC")
@@ -56,6 +57,7 @@ result: dict[str, Any] = run_silver_validation(
     bronze_prefix=BRONZE_PREFIX,
     result_dir=RESULT_DIR,
     tolerance=FH_HV_TOTAL_TOLERANCE,
+    replay_ledger_table=REPLAY_LEDGER_TABLE,
 )
 
 
