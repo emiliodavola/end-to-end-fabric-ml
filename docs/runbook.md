@@ -315,8 +315,11 @@ canonical `window.json`; a fresh workspace has none until step 10 runs. The silv
 `start_month`/`end_month`; upload the same file to every lakehouse `_config`.
 
 **Required before deploy/run (verified 2026-12-18):** `window.json` must exist in each lakehouse
-`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, or
-`Build_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `deploy.py`
+`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, `Build_Gold`, or
+`Validate_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `Build_Gold`
+and `Validate_Gold` load `window.json` the same way, and validation derives the effective end month
+(including a replay month present in silver) for its grid, sample-month reconciliation, expected
+coverage, and daily replay-month check. `deploy.py`
 publishes definitions only and does not upload runtime config files, so upload `conf/window.json`
 and the current `ingest.json`/`silver.json`/`gold.json` first. On 2026-12-18 the three `_config`
 folders were updated and all 9 dataplatform notebooks were republished from branch
@@ -862,6 +865,7 @@ Read-only status (human-readable by default; `--json` for machines):
 ```powershell
 uv run python scripts/status.py --profile dataplatform
 uv run python scripts/status.py --profile analytics --json
+uv run python scripts/status.py --profile dataplatform --table-suffix _replay_test
 ```
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
@@ -869,8 +873,14 @@ uv run python scripts/status.py --profile analytics --json
 `lh_analytics/Files/_serve_log/summary.json`). For `--profile dataplatform` it additionally reports
 manifest coverage of the canonical window, ingest summary/progress, latest silver/gold validation
 results, replay ledger/watermark/clock table presence plus replay summary/progress, and silver/gold
-lakehouse table/file-entry counts (all paths from `[dataplatform_status]`). It never writes to
-Fabric; a genuinely missing summary/validation is reported as unknown, while a Fabric/auth query
+lakehouse table/file-entry counts (all paths from `[dataplatform_status]`). Manifest coverage
+derives its expected service channels from `conf/ingest.json` (`services`; empty or absent means
+all four) rather than from manifest rows, so a service missing from the manifest is reported
+incomplete. Replay table checks honor `TABLE_SUFFIX`: `--table-suffix <suffix>` (default
+`$TABLE_SUFFIX`, empty for production) resolves and reports the suffixed
+`gold_replay_ledger{suffix}`, `gold_replay_watermark{suffix}` and `gold_replay_clock{suffix}`
+tables via `table_suffix` and the per-section table names. It never writes to Fabric; a genuinely
+missing summary/validation is reported as unknown, while a Fabric/auth query
 failure or malformed payload exits nonzero with the error instead of printing zero runs or an
 unknown summary. `scripts/upload_configs.py` (or `just upload-configs`) uploads every file mapped
 in the profile's `[uploads]` table with `fab cp ... -f`, so rerunning is idempotent.
@@ -1173,8 +1183,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
       uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --json
       uv run fab job run-status "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --id <id> --json
       ```
-      The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator writes
-      `lh_gold/Files/_validation/gold_validation.json` and fails the job on any mismatch.
+      The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator reads the same
+      `window.json` and writes `lh_gold/Files/_validation/gold_validation.json`, failing the job
+      on any mismatch. When silver holds a replay month past the configured window end (for
+      example August after the 2019-02 → 2026-07 window), validation extends the effective end
+      month to that replay month, uses it as the hourly sample month and expected-coverage end,
+      and reports the replay month in the daily reconciliation payload.
 8. **End state**: `gold_code_lookup` (41), `gold_taxi_zone` (265), `gold_demand_hourly` (262,816),
    `gold_demand_daily` (10,952) and `gold_features` (1,830,528) for 2019-02 → 2026-07. Measured
    2026-12-05: full build ~4 minutes, full validation ~3.5 minutes; 0 reconciliation mismatches;
@@ -1381,8 +1395,12 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   persisted `gold_demand_hourly`.
 - **Validation failures preserve their details.** `Validate_Gold` writes
   `gold_validation.json` with per-check counts before it raises; on failure the payload carries a
-  `details` object. The hourly reconciliation mirrors the builder's `year_month` range, so stray
-  trips in an adjacent month partition are not double-counted or missed.
+  `details` object. It loads `window.json` like `Build_Gold` and extends the effective end month to
+  the latest replay month in silver, so the hourly reconciliation filter, sample month and expected
+  coverage include that replay month; the daily check also reports the replay month explicitly.
+  The hourly reconciliation mirrors the builder's `year_month` range, so stray trips in an adjacent
+  month partition are not double-counted or missed. Callers that omit `window.json` and have no
+  legacy month keys in `gold.json` fall back to the default months with a `RuntimeWarning`.
 - **Fabric MLflow creates `MLExperiment`/`MLModel` at the workspace root.** `bootstrap.py` reads the
   `[ml]` block and creates or moves them into `ml/registry` (`scripts/ml_registry.py`). `fab mkdir`
   can create an ML item directly in a nested folder; `fab mv` does not support ML items, so the
