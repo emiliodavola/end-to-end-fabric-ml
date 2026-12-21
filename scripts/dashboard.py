@@ -357,6 +357,48 @@ def load_predictions(
     return frame.loc[:, list(DASHBOARD_COLUMNS)].reset_index(drop=True)
 
 
+def complete_window_totals(
+    windows: pd.DataFrame,
+    hourly: pd.Series,
+) -> tuple[pd.Series, pd.Series]:
+    """Sum observed hourly demand for windows with complete hour coverage.
+
+    A window is covered only when its local bounds lie inside the observed
+    hourly span and every expected local hour is present. A missing interior
+    hour leaves the window uncovered even when its first and last hours exist.
+
+    Args:
+        windows: Window rows with ``start_local`` and ``end_local`` naive local
+            timestamps.
+        hourly: Non-empty observed demand indexed by sorted hourly buckets.
+
+    Returns:
+        ``(sums, covered)`` aligned to ``windows.index``: the summed demand per
+        window and the boolean completeness predicate.
+    """
+    index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
+    prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
+    left: Any = index.searchsorted(windows["start_local"], side="left")
+    right: Any = index.searchsorted(windows["end_local"], side="left")
+    sums: pd.Series = pd.Series(
+        prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy(),
+        index=windows.index,
+        dtype="float64",
+    )
+    observed_start: pd.Timestamp = index.min()
+    observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
+    expected_hours: pd.Series = (
+        (windows["end_local"] - windows["start_local"]).dt.total_seconds() // 3600
+    ).astype(int)
+    present_hours: pd.Series = pd.Series(right - left, index=windows.index, dtype="int64")
+    covered: pd.Series = (
+        (windows["start_local"] >= observed_start)
+        & (windows["end_local"] <= observed_end)
+        & (present_hours == expected_hours)
+    )
+    return sums, covered
+
+
 def load_actuals(
     engine: Engine,
     *,
@@ -448,24 +490,11 @@ def load_actuals(
         hourly: pd.Series | None = actuals_by_series.get(str(series_name))
         if hourly is None or hourly.empty:
             continue
-        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
-        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left: Any = index.searchsorted(group["start_local"], side="left")
-        right: Any = index.searchsorted(group["end_local"], side="left")
-        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
-        observed_start: pd.Timestamp = index.min()
-        observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
-        expected_hours: pd.Series = (
-            (group["end_local"] - group["start_local"]).dt.total_seconds() // 3600
-        ).astype(int)
-        present_hours: pd.Series = pd.Series(right - left, index=group.index, dtype="int64")
-        covered: pd.Series = (
-            (group["start_local"] >= observed_start)
-            & (group["end_local"] <= observed_end)
-            & (present_hours == expected_hours)
-        )
+        sums: pd.Series
+        covered: pd.Series
+        sums, covered = complete_window_totals(group, hourly)
         selected: pd.DataFrame = group.loc[covered, ["origin", "series", "level", "h"]].copy()
-        selected["y"] = sums[covered.to_numpy()]
+        selected["y"] = sums[covered.to_numpy()].to_numpy()
         outputs.append(selected)
     if not outputs:
         return empty

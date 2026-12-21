@@ -5,13 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import dashboard
 import evaluate_intervals
 import pandas as pd
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
-from fabric_forecast.intervals import add_calendar_columns
+from fabric_forecast.intervals import add_calendar_columns, interval_metrics
 
 
 def _capture_sql(engine: Engine) -> list[str]:
@@ -209,3 +210,196 @@ def test_main_rejects_invalid_schema_before_connecting(
     captured: Any = capsys.readouterr()
     assert exit_code == 1
     assert "invalid schema identifier" in captured.err
+
+
+GAP_PREDICTIONS_DDL: str = """
+CREATE TABLE gold_predictions (
+    origin TEXT,
+    origin_local TEXT,
+    series TEXT,
+    level TEXT,
+    h INTEGER,
+    target_start_local TEXT,
+    target_end_local TEXT,
+    target_start_utc TEXT,
+    target_end_utc TEXT,
+    y_hat REAL,
+    lo_85 REAL,
+    hi_85 REAL,
+    lo_90 REAL,
+    hi_90 REAL,
+    variant TEXT,
+    model_uri TEXT,
+    run_id TEXT,
+    created_at TEXT
+)
+"""
+
+GAP_DEMAND_DDL: str = """
+CREATE TABLE gold_demand_hourly (
+    service TEXT,
+    pickup_hour TEXT,
+    trips INTEGER
+)
+"""
+
+
+def _gap_engine(tmp_path: Path) -> Engine:
+    """Build a SQLite fixture with complete and gapped target windows.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+
+    Returns:
+        The engine.
+    """
+    engine: Engine = create_engine(f"sqlite:///{tmp_path / 'gap_intervals.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(GAP_PREDICTIONS_DDL))
+        connection.execute(text(GAP_DEMAND_DDL))
+        rows: list[dict[str, Any]] = [
+            {
+                "h": 0,
+                "start_utc": "2026-08-01 04:00:00",
+                "end_utc": "2026-08-01 05:00:00",
+                "y_hat": 10.0,
+            },
+            {
+                "h": 1,
+                "start_utc": "2026-08-01 05:00:00",
+                "end_utc": "2026-08-01 07:00:00",
+                "y_hat": 15.0,
+            },
+            {
+                "h": 2,
+                "start_utc": "2026-08-01 07:00:00",
+                "end_utc": "2026-08-01 08:00:00",
+                "y_hat": 25.0,
+            },
+        ]
+        for row in rows:
+            y_hat: float = float(row["y_hat"])
+            connection.execute(
+                text(
+                    "INSERT INTO gold_predictions VALUES ("
+                    ":origin, :origin_local, 'yellow', 'hour', :h, "
+                    ":start_utc, :end_utc, :start_utc, :end_utc, :y_hat, "
+                    ":lo_85, :hi_85, :lo_90, :hi_90, 'reconciled', "
+                    "'models:/demand/Production', 'run-1', '2026-08-01T02:00:00')"
+                ),
+                {
+                    "origin": ORIGIN,
+                    "origin_local": ORIGIN,
+                    "h": row["h"],
+                    "start_utc": row["start_utc"],
+                    "end_utc": row["end_utc"],
+                    "y_hat": y_hat,
+                    "lo_85": y_hat - 2.0,
+                    "hi_85": y_hat + 2.0,
+                    "lo_90": y_hat - 3.0,
+                    "hi_90": y_hat + 3.0,
+                },
+            )
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
+                {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 20},
+                {"service": "yellow", "pickup_hour": "2026-08-01 03:00:00", "trips": 40},
+            ],
+        )
+    return engine
+
+
+def test_build_evaluation_frame_uses_dashboard_completeness_predicate() -> None:
+    """Incomplete or out-of-span windows are excluded like the dashboard."""
+    predictions: pd.DataFrame = pd.DataFrame(
+        [
+            {
+                "origin": ORIGIN,
+                "series": "yellow",
+                "level": "hour",
+                "h": 0,
+                "target_start_utc": "2026-08-01 04:00:00",
+                "target_end_utc": "2026-08-01 05:00:00",
+                "y_hat": 10.0,
+                "lo_85": 8.0,
+                "hi_85": 12.0,
+                "lo_90": 7.0,
+                "hi_90": 13.0,
+            },
+            {
+                "origin": ORIGIN,
+                "series": "yellow",
+                "level": "hour",
+                "h": 1,
+                "target_start_utc": "2026-08-01 05:00:00",
+                "target_end_utc": "2026-08-01 07:00:00",
+                "y_hat": 15.0,
+                "lo_85": 13.0,
+                "hi_85": 17.0,
+                "lo_90": 12.0,
+                "hi_90": 18.0,
+            },
+            {
+                "origin": ORIGIN,
+                "series": "yellow",
+                "level": "hour",
+                "h": 2,
+                "target_start_utc": "2026-08-01 07:00:00",
+                "target_end_utc": "2026-08-01 08:00:00",
+                "y_hat": 25.0,
+                "lo_85": 23.0,
+                "hi_85": 27.0,
+                "lo_90": 22.0,
+                "hi_90": 28.0,
+            },
+            {
+                "origin": ORIGIN,
+                "series": "yellow",
+                "level": "hour",
+                "h": 3,
+                "target_start_utc": "2026-08-01 03:30:00",
+                "target_end_utc": "2026-08-01 04:30:00",
+                "y_hat": 30.0,
+                "lo_85": 28.0,
+                "hi_85": 32.0,
+                "lo_90": 27.0,
+                "hi_90": 33.0,
+            },
+        ]
+    )
+    actuals: pd.DataFrame = pd.DataFrame(
+        [
+            {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
+            {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 20},
+            {"service": "yellow", "pickup_hour": "2026-08-01 03:00:00", "trips": 40},
+        ]
+    )
+    frame: pd.DataFrame = evaluate_intervals.build_evaluation_frame(predictions, actuals)
+    assert list(frame["h"]) == [0, 2]
+    assert list(frame["y"]) == [10.0, 40.0]
+
+
+def test_cli_and_dashboard_metrics_agree_on_gapped_data(tmp_path: Path) -> None:
+    """Gapped windows are excluded identically by CLI and dashboard metrics.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    engine: Engine = _gap_engine(tmp_path)
+    cli_frame: pd.DataFrame = add_calendar_columns(
+        evaluate_intervals.load_evaluation_frame(engine, schema="main", origin=ORIGIN)
+    )
+    assert list(cli_frame["h"]) == [0, 2]
+    assert list(cli_frame["y"]) == [10.0, 40.0]
+    cli_metrics: dict[str, float] = interval_metrics(cli_frame)
+    predictions: pd.DataFrame = dashboard.load_predictions(engine, origin=ORIGIN, schema="main")
+    actuals: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="main")
+    joined: pd.DataFrame = dashboard.attach_actuals(predictions, actuals)
+    complete: pd.DataFrame = joined.dropna(subset=["y"])
+    assert list(complete["h"]) == [0, 2]
+    dashboard_metrics: dict[str, float] = dashboard.accuracy_metrics(joined)
+    assert dashboard_metrics["n"] == cli_metrics["n"] == 2.0
+    for key, value in cli_metrics.items():
+        assert dashboard_metrics[key] == pytest.approx(value)

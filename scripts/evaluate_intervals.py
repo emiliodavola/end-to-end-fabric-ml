@@ -162,14 +162,11 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
         hourly: pd.Series | None = by_series.get(str(series_name))
         if hourly is None or hourly.empty:
             continue
-        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
-        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left: Any = index.searchsorted(group["start_local"], side="left")
-        right: Any = index.searchsorted(group["end_local"], side="left")
-        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
-        matched: pd.Series = pd.Series(right > left, index=group.index)
+        sums: pd.Series
+        covered: pd.Series
+        sums, covered = dashboard.complete_window_totals(group, hourly)
         selected: pd.DataFrame = group.loc[
-            matched,
+            covered,
             [
                 "origin",
                 "series",
@@ -186,7 +183,7 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
         if selected.empty:
             continue
         selected["target_start_local"] = selected["start_local"]
-        selected["y"] = sums[matched.to_numpy()]
+        selected["y"] = sums[covered.to_numpy()].to_numpy()
         outputs.append(selected.loc[:, list(EVALUATION_COLUMNS)])
     if not outputs:
         return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
