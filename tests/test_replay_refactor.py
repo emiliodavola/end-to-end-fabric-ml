@@ -12,6 +12,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pandas as pd
 import pytest
 import replay
 import replay_gold
@@ -1180,3 +1181,514 @@ def test_bulk_and_replay_canonicalization_match_for_every_service(
     assert fhvhv_rows[0]["total_amount"] == pytest.approx(18.35)
     assert fhvhv_rows[0]["hvfhs_license_num"] == "HV0003"
     assert fhvhv_rows[1]["total_amount"] == pytest.approx(5.0)
+
+
+_VALIDATION_PROD_GOLD: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+_VALIDATION_PROD_SILVER: str = "ws_dataplatform_dev.lh_silver.dbo.silver_trips"
+_VALIDATION_TABLE_SUFFIX: str = "_replay_test"
+
+
+class _ValidationPredicate:
+    """Predicate evaluated over a row mapping."""
+
+    def __init__(self, matcher: Callable[[dict[str, Any]], bool]) -> None:
+        """Store the predicate callable.
+
+        Args:
+            matcher: Function returning whether a row matches.
+        """
+        self._matcher: Callable[[dict[str, Any]], bool] = matcher
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        """Evaluate the predicate for one row.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            Whether the row matches.
+        """
+        return self._matcher(row)
+
+
+class _ValidationColumn:
+    """Column reference supporting the comparisons used by replay validation."""
+
+    def __init__(self, name: str) -> None:
+        """Store the referenced column name.
+
+        Args:
+            name: Column name.
+        """
+        self.name: str = name
+
+    def value(self, row: dict[str, Any]) -> Any:
+        """Return this column's value for one row.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            The column value, or ``None`` when absent.
+        """
+        return row.get(self.name)
+
+    def __ge__(self, other: Any) -> _ValidationPredicate:
+        """Build a greater-than-or-equal predicate.
+
+        Args:
+            other: Literal or column expression to compare against.
+
+        Returns:
+            The comparison predicate.
+        """
+        return _ValidationPredicate(
+            lambda row: _validation_operand(self, row) >= _validation_operand(other, row)
+        )
+
+    def __lt__(self, other: Any) -> _ValidationPredicate:
+        """Build a less-than predicate.
+
+        Args:
+            other: Literal or column expression to compare against.
+
+        Returns:
+            The comparison predicate.
+        """
+        return _ValidationPredicate(
+            lambda row: _validation_operand(self, row) < _validation_operand(other, row)
+        )
+
+    def isin(self, values: list[Any]) -> _ValidationPredicate:
+        """Build a membership predicate.
+
+        Args:
+            values: Candidate values.
+
+        Returns:
+            The membership predicate.
+        """
+        return _ValidationPredicate(lambda row: _validation_operand(self, row) in values)
+
+
+def _validation_operand(value: Any, row: dict[str, Any]) -> Any:
+    """Evaluate a literal or column operand for one row.
+
+    Args:
+        value: Literal value or ``_ValidationColumn``.
+        row: Row mapping.
+
+    Returns:
+        The evaluated operand value.
+    """
+    if isinstance(value, _ValidationColumn):
+        return value.value(row)
+    return value
+
+
+class _ValidationFunctions:
+    """Fake ``pyspark.sql.functions`` subset for replay validation tests."""
+
+    @staticmethod
+    def col(name: str) -> _ValidationColumn:
+        """Return a column reference.
+
+        Args:
+            name: Column name.
+
+        Returns:
+            The column reference.
+        """
+        return _ValidationColumn(name)
+
+    @staticmethod
+    def lit(value: Any) -> Any:
+        """Return a literal expression value.
+
+        Args:
+            value: Literal value.
+
+        Returns:
+            The literal value itself.
+        """
+        return value
+
+
+class _ValidationFrame:
+    """Minimal Spark DataFrame double for replay validation tests."""
+
+    def __init__(self, columns: list[str], rows: list[dict[str, Any]]) -> None:
+        """Store the schema columns and row mappings.
+
+        Args:
+            columns: Column names in schema order.
+            rows: Row mappings.
+        """
+        self._columns: list[str] = list(columns)
+        self._rows: list[dict[str, Any]] = [dict(row) for row in rows]
+
+    def where(self, predicate: _ValidationPredicate) -> _ValidationFrame:
+        """Filter rows by a predicate.
+
+        Args:
+            predicate: Predicate to evaluate per row.
+
+        Returns:
+            A frame with the matching rows.
+        """
+        matching: list[dict[str, Any]] = [row for row in self._rows if predicate.matches(row)]
+        return _ValidationFrame(self._columns, matching)
+
+    def select(self, *columns: str) -> _ValidationFrame:
+        """Project the requested columns in order.
+
+        Args:
+            *columns: Column names to keep.
+
+        Returns:
+            A frame with only the selected columns.
+
+        Raises:
+            AssertionError: If a requested column is not in the schema.
+        """
+        missing: list[str] = [column for column in columns if column not in self._columns]
+        if missing:
+            raise AssertionError(f"unknown columns: {missing}")
+        rows: list[dict[str, Any]] = [
+            {column: row.get(column) for column in columns} for row in self._rows
+        ]
+        return _ValidationFrame(list(columns), rows)
+
+    def count(self) -> int:
+        """Return the row count.
+
+        Returns:
+            The number of rows.
+        """
+        return len(self._rows)
+
+    def exceptAll(self, other: _ValidationFrame) -> _ValidationFrame:
+        """Return the multiset difference of this frame and another.
+
+        Args:
+            other: Frame whose rows are subtracted from this frame.
+
+        Returns:
+            A frame with rows that have no matching row in ``other``.
+
+        Raises:
+            AssertionError: If the two frames have different column schemas.
+        """
+        if self._columns != other._columns:
+            raise AssertionError(f"exceptAll column mismatch: {self._columns} != {other._columns}")
+        remaining: list[tuple[Any, ...]] = [
+            tuple(row.get(column) for column in other._columns) for row in other._rows
+        ]
+        missing: list[dict[str, Any]] = []
+        for row in self._rows:
+            key: tuple[Any, ...] = tuple(row.get(column) for column in self._columns)
+            if key in remaining:
+                remaining.remove(key)
+            else:
+                missing.append(dict(row))
+        return _ValidationFrame(self._columns, missing)
+
+    def limit(self, count: int) -> _ValidationFrame:
+        """Return at most ``count`` rows.
+
+        Args:
+            count: Maximum number of rows.
+
+        Returns:
+            A frame with at most ``count`` rows.
+        """
+        return _ValidationFrame(self._columns, self._rows[:count])
+
+    def toPandas(self) -> pd.DataFrame:
+        """Return the rows as a pandas DataFrame.
+
+        Returns:
+            A DataFrame with the frame schema and rows.
+        """
+        return pd.DataFrame(self._rows, columns=self._columns)
+
+
+class _ValidationReader:
+    """Fake Spark reader returning configured table frames."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        """Store the table rows.
+
+        Args:
+            tables: Row mappings keyed by qualified table name.
+        """
+        self._tables: dict[str, list[dict[str, Any]]] = tables
+
+    def table(self, name: str) -> _ValidationFrame:
+        """Return a frame for one configured table.
+
+        Args:
+            name: Qualified table name.
+
+        Returns:
+            The table frame.
+
+        Raises:
+            AssertionError: If the table is not configured.
+        """
+        if name not in self._tables:
+            raise AssertionError(f"unexpected table: {name}")
+        rows: list[dict[str, Any]] = self._tables[name]
+        columns: list[str] = []
+        for row in rows:
+            for column in row:
+                if column not in columns:
+                    columns.append(column)
+        return _ValidationFrame(columns, rows)
+
+
+class _ValidationSpark:
+    """Minimal Spark session double for replay validation tests."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        """Configure the table reader.
+
+        Args:
+            tables: Row mappings keyed by qualified table name.
+        """
+        self.read: _ValidationReader = _ValidationReader(tables)
+
+
+def _install_fake_validation_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a fake ``pyspark.sql.functions`` module for validation tests.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _ValidationFunctions.col
+    functions_module.lit = _ValidationFunctions.lit
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def _validation_silver_row(**overrides: Any) -> dict[str, Any]:
+    """Build a canonical silver row for replay equivalence tests.
+
+    Args:
+        **overrides: Column values replacing the defaults.
+
+    Returns:
+        A row mapping covering every canonical silver column.
+    """
+    row: dict[str, Any] = {column: None for column in silver.CANONICAL_COLUMNS}
+    row.update(
+        {
+            "service": "yellow",
+            "year_month": "2026-07",
+            "pickup_ts": datetime(2026, 7, 1, 0, 30),
+            "dropoff_ts": datetime(2026, 7, 1, 0, 40),
+            "pu_zone": 7,
+            "do_zone": 8,
+            "trip_miles": 2.5,
+            "duration_seconds": 600,
+            "fare_amount": 10.0,
+            "tip_amount": 2.0,
+            "total_amount": 14.0,
+            "payment_type": 1,
+            "airport_fee": 0.5,
+            "cbd_fee": 0.25,
+            "vendor_id": 1,
+            "ratecode_id": 1,
+            "valid_for_count": True,
+            "rejection_reasons": [],
+            "_source_url": "https://example.test/yellow_tripdata_2026-07.parquet",
+            "_etag": "etag-yellow-2026-07",
+            "_ingested_at": "2026-12-01T00:05:00+00:00",
+            "_batch_id": "yellow-2026-07-bulk",
+        }
+    )
+    row.update(overrides)
+    return row
+
+
+def _validation_gold_row(**overrides: Any) -> dict[str, Any]:
+    """Build a canonical gold hourly row for replay equivalence tests.
+
+    Args:
+        **overrides: Column values replacing the defaults.
+
+    Returns:
+        A row mapping covering every canonical gold column.
+    """
+    row: dict[str, Any] = {column: None for column in shared_gold.GOLD_COLUMNS}
+    row.update(
+        {
+            "service": "yellow",
+            "pickup_hour": datetime(2026, 7, 1, 0, 0),
+            "trips": 12,
+            "year_month": "2026-07",
+            "hour_of_day": 0,
+            "weekday_iso": 3,
+            "iso_year": 2026,
+            "iso_week": 27,
+            "is_dst_fold": False,
+        }
+    )
+    row.update(overrides)
+    return row
+
+
+def _validation_tables(
+    *,
+    bulk_gold: list[dict[str, Any]],
+    replay_gold: list[dict[str, Any]],
+    bulk_silver: list[dict[str, Any]],
+    replay_silver: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Build the qualified table mapping consumed by the fake Spark reader.
+
+    Args:
+        bulk_gold: Bulk gold rows.
+        replay_gold: Replay gold rows.
+        bulk_silver: Bulk silver rows.
+        replay_silver: Replay silver rows.
+
+    Returns:
+        Row lists keyed by qualified table name.
+    """
+    return {
+        _VALIDATION_PROD_GOLD: bulk_gold,
+        f"{_VALIDATION_PROD_GOLD}{_VALIDATION_TABLE_SUFFIX}": replay_gold,
+        _VALIDATION_PROD_SILVER: bulk_silver,
+        f"{_VALIDATION_PROD_SILVER}{_VALIDATION_TABLE_SUFFIX}": replay_silver,
+    }
+
+
+def _run_validation(spark: _ValidationSpark, result_dir: Path) -> dict[str, Any]:
+    """Run Validate_Replay equivalence against a fake Spark session.
+
+    Args:
+        spark: Fake Spark session configured with bulk and replay tables.
+        result_dir: Directory for the validation summary artifact.
+
+    Returns:
+        The validation summary.
+    """
+    return shared_validate.run_validate(
+        spark,
+        day="2026-07-01",
+        hours=24,
+        table_suffix=_VALIDATION_TABLE_SUFFIX,
+        services_raw="yellow",
+        prod_gold=_VALIDATION_PROD_GOLD,
+        prod_silver=_VALIDATION_PROD_SILVER,
+        result_dir=str(result_dir),
+    )
+
+
+def test_validate_replay_silver_equivalence_ignores_ingest_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S24: equivalent silver data passes despite differing ingest metadata.
+
+    Args:
+        tmp_path: Temporary result directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_validation_pyspark(monkeypatch)
+    bulk_silver: dict[str, Any] = _validation_silver_row()
+    replay_silver: dict[str, Any] = _validation_silver_row(
+        _ingested_at="2026-12-02T03:04:05+00:00",
+        _batch_id="yellow-2026-07-replay",
+    )
+    spark: _ValidationSpark = _ValidationSpark(
+        _validation_tables(
+            bulk_gold=[_validation_gold_row()],
+            replay_gold=[_validation_gold_row()],
+            bulk_silver=[bulk_silver],
+            replay_silver=[replay_silver],
+        )
+    )
+    summary: dict[str, Any] = _run_validation(spark, tmp_path)
+    assert summary["status"] == "ok"
+    assert summary["silver"] == {
+        "bulk_rows": 1,
+        "replay_rows": 1,
+        "missing": 0,
+        "extra": 0,
+        "missing_sample": [],
+        "extra_sample": [],
+    }
+    assert summary["gold"]["missing"] == 0
+    assert summary["gold"]["extra"] == 0
+    written: dict[str, Any] = json.loads(
+        (tmp_path / "validate_summary.json").read_text(encoding="utf-8")
+    )
+    assert written["status"] == "ok"
+
+
+def test_validate_replay_silver_equivalence_fails_on_canonical_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S24: a canonical silver data difference still fails equivalence.
+
+    Args:
+        tmp_path: Temporary result directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_validation_pyspark(monkeypatch)
+    bulk_silver: dict[str, Any] = _validation_silver_row()
+    replay_silver: dict[str, Any] = _validation_silver_row(
+        trip_miles=9.5,
+        _ingested_at="2026-12-02T03:04:05+00:00",
+        _batch_id="yellow-2026-07-replay",
+    )
+    spark: _ValidationSpark = _ValidationSpark(
+        _validation_tables(
+            bulk_gold=[_validation_gold_row()],
+            replay_gold=[_validation_gold_row()],
+            bulk_silver=[bulk_silver],
+            replay_silver=[replay_silver],
+        )
+    )
+    summary: dict[str, Any] = _run_validation(spark, tmp_path)
+    assert summary["status"] == "mismatch"
+    assert summary["silver"]["missing"] == 1
+    assert summary["silver"]["extra"] == 1
+    assert summary["silver"]["missing_sample"][0]["trip_miles"] == 2.5
+    assert summary["silver"]["extra_sample"][0]["trip_miles"] == 9.5
+    assert summary["gold"]["missing"] == 0
+    assert summary["gold"]["extra"] == 0
+
+
+def test_validate_replay_gold_equivalence_still_compares_gold_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S24: gold equivalence still fails when a gold row differs.
+
+    Args:
+        tmp_path: Temporary result directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_validation_pyspark(monkeypatch)
+    bulk_silver: dict[str, Any] = _validation_silver_row()
+    spark: _ValidationSpark = _ValidationSpark(
+        _validation_tables(
+            bulk_gold=[_validation_gold_row()],
+            replay_gold=[_validation_gold_row(trips=13)],
+            bulk_silver=[bulk_silver],
+            replay_silver=[dict(bulk_silver)],
+        )
+    )
+    summary: dict[str, Any] = _run_validation(spark, tmp_path)
+    assert summary["status"] == "mismatch"
+    assert summary["gold"]["missing"] == 1
+    assert summary["gold"]["extra"] == 1
+    assert summary["silver"]["missing"] == 0
+    assert summary["silver"]["extra"] == 0
