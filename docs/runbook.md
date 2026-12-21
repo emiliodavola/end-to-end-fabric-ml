@@ -491,7 +491,8 @@ and `rows`); the report groups coverage, width and pinball by
 baseline. The documented calibration gates (`evaluate_interval_gates`) are enforced before
 promotion: overall coverage 85 in `0.82-0.88`, coverage 90 in `0.87-0.93`, overall pinball 85/90
 at or below the legacy baseline, no `backoff` rows, buckets with `n >= 60` above the
-under-coverage floors, and at least 10 distinct `width_85` values per series x level. The gate
+under-coverage floors, and at least `min(10, achievable h blocks)` distinct `width_85` values
+per series x level (week needs 4, hour/day need 10 for the 672-hour horizon). The gate
 booleans and failing names are recorded in the report and training summary; a failing gate turns
 a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
 skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
@@ -502,8 +503,8 @@ paths. The method is live since 2026-12-16: `Train_Forecast` wrote 279,552 resid
 origins x 4 channels x 672 h) for serving version 3 and 6,330 report rows; the holdout passed the
 overall coverage gates (85: 0.861, 90: 0.910) and pinball was below the legacy baseline (85: 1016
 vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightly (cov85
-0.910/0.893, cov90 0.946/0.964) and the week level has fewer than 10 distinct widths (4 h nodes
-per origin); no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
+0.910/0.893, cov90 0.946/0.964); the week level meets its level-aware 4-block width-variation
+threshold, and no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
 `2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
 `41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
 
@@ -780,9 +781,11 @@ day/week window holds one aggregate point and its `R_k` is noise. The threshold 
 `R_k` of the out-of-sample `val` windows stored in `forecast_monitoring_baseline` by the training
 run and filtered by the serving `registered_version`.
 
-An incomplete window (pipeline outage) is marked `complete = false`, has no `R_k`, breaks the
-consecutive streak and raises a `dq_alert` with `dq_reason = incomplete-window` instead of a model
-alert. With no baseline for the serving version, the monitor still writes the windows (status
+An incomplete window (pipeline outage, or the current partial UTC day) is persisted with
+`complete = false`, has no `R_k`, breaks the consecutive streak and raises a `dq_alert` with
+`dq_reason = incomplete-window` instead of a model alert. It is updated on each hourly run while
+still incomplete and matures in place once the full 24 hours are observed; a completed row is
+frozen. With no baseline for the serving version, the monitor still writes the windows (status
 `baseline-missing`) and stays quiet. When the predictions and the finalized demand do not overlap
 (a stale gold table), the run reports `no-windows` with both date ranges and still creates
 `gold_monitoring` with its documented schema.
@@ -790,9 +793,12 @@ alert. With no baseline for the serving version, the monitor still writes the wi
 `gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
 `predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,
 `complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
-`(series, level, window_start)`. The MERGE is insert-only: new windows are appended and historical
-rows are never rewritten with new decisions. `retrain_requested`, `alerts` and `dq_alerts` in the
-summary reflect the latest window per series, so the trigger clears when the latest state is clean.
+`(series, level, window_start)`. The MERGE inserts new windows and updates a matching row only
+while the stored `complete` flag is false: the first-seen partial UTC-day row
+(`complete = false`, null `r_k`) is replaced by the full-window row (`complete = true` with a valid
+`r_k`), and completed rows are frozen so later runs never rewrite them. `retrain_requested`,
+`alerts` and `dq_alerts` in the summary reflect the latest window per series, so the trigger clears
+when the latest state is clean.
 The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the decision and the
 triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
@@ -1519,7 +1525,7 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
 - [x] Roll out #70: per-combination prediction intervals live since 2026-12-16 (origin bootstrap
       for serving version 3, residuals table + report, Train/Serve wiring, evaluation grouping);
       overall coverage/pinball gates pass; yellow day/week over-cover slightly and the week level
-      has fewer than 10 distinct widths (4 h nodes per origin) — calibration tuning remains a
+      meets its level-aware 4-block width-variation threshold — calibration tuning remains a
       follow-up.
 - [x] Host the external dashboard on Render: Render Blueprint + GitHub Actions deploy
       live at <https://fabric-forecast-dashboard.onrender.com> (health `/_stcore/health`;

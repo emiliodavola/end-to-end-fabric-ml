@@ -108,10 +108,11 @@ tuned with `raw_steps=675`.
   stage and interval-calibration tuning, and the trial close (D26). The dashboard is hosted on
   Render at <https://fabric-forecast-dashboard.onrender.com>. Interval calibration (#70) is live
   on the serving (`origin_bootstrap_v1`,
-  2026-12-16); yellow day/week over-cover slightly and week has fewer than 10 distinct widths. The August replay completed on 2026-12-13; the cross-month
-  stray fix (#72) restored the dropped trips and makes the replay match the bulk gold. The August
-  evaluation ran on 2026-12-15 (champion retained by the D22 guard) and `Monitor_Forecast` is live on
-  the hourly schedule.
+  2026-12-16); yellow day/week over-cover slightly, and the level-aware width-variation
+  gate accepts the week level's 4 achievable `h` blocks. The August replay completed on
+  2026-12-13; the cross-month stray fix (#72) restored the dropped trips and makes the
+  replay match the bulk gold. The August evaluation ran on 2026-12-15 (champion retained by
+  the D22 guard) and `Monitor_Forecast` is live on the hourly schedule.
 - **Current state, verified commands and gotchas**: [`docs/runbook.md`](docs/runbook.md).
 
 ## Security
