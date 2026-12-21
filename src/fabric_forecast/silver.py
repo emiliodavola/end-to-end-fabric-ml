@@ -439,6 +439,7 @@ def parse_silver_build_config(
         reset_month: str = str(reset_value).strip()
         if not YEAR_MONTH_PATTERN.fullmatch(reset_month):
             raise ValueError(f"invalid reset_months value: {reset_value!r}")
+        reset_months.add(reset_month)
     months: list[str] = month_range(start_month, end_month)
     return SilverBuildSettings(
         services=services,

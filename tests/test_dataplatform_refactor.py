@@ -517,6 +517,120 @@ def test_silver_mapping_canonical_columns_and_config_parsing() -> None:
     ]
 
 
+def test_silver_reset_months_are_validated_and_collected() -> None:
+    """Valid reset months populate the settings set and invalid values fail."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    reset_config: dict[str, Any] = dict(config)
+    reset_config["reset_months"] = ["2026-06", " 2026-07 "]
+    reset_settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        reset_config, window, target_table="silver_trips"
+    )
+    assert reset_settings.reset_months == {"2026-06", "2026-07"}
+    invalid_values: list[object] = [["2026-7"], ["2026-13"], "2026-07", [None]]
+    for invalid_value in invalid_values:
+        invalid_config: dict[str, Any] = dict(config)
+        invalid_config["reset_months"] = invalid_value
+        with pytest.raises(ValueError):
+            silver.parse_silver_build_config(invalid_config, window, target_table="silver_trips")
+
+
+def test_silver_reset_months_absent_keeps_unchanged_months_skippable() -> None:
+    """Omitting reset_months preserves empty settings and unchanged-month skips."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    no_reset_config: dict[str, Any] = dict(config)
+    no_reset_config.pop("reset_months")
+    settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        no_reset_config, window, target_table="silver_trips"
+    )
+    assert settings.reset_months == set()
+    ledger: dict[tuple[str, str], silver.LedgerEntry] = {
+        ("yellow", "2026-07"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-07",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at="2026-12-18T00:00:00+00:00",
+        )
+    }
+    assert silver.can_skip_month(
+        ["yellow"],
+        "2026-07",
+        {"yellow": "10:abc"},
+        {"yellow": 10},
+        ledger,
+        settings.reset_months,
+    )
+
+
+def test_configured_reset_month_rebuilds_while_other_months_skip() -> None:
+    """A configured reset month is rebuilt even when the ledger fingerprint matches."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    reset_config: dict[str, Any] = dict(config)
+    reset_config["reset_months"] = ["2026-07"]
+    settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        reset_config, window, target_table="silver_trips"
+    )
+    assert settings.reset_months == {"2026-07"}
+    services: list[str] = ["yellow", "green"]
+    fingerprints: dict[str, str] = {"yellow": "10:abc", "green": "20:def"}
+    silver_row_counts: dict[str, int] = {"yellow": 10, "green": 20}
+    updated_at: str = "2026-12-18T00:00:00+00:00"
+    ledger: dict[tuple[str, str], silver.LedgerEntry] = {
+        ("yellow", "2026-06"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-06",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("green", "2026-06"): silver.LedgerEntry(
+            service="green",
+            year_month="2026-06",
+            source_fingerprint="20:def",
+            row_count=20,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("yellow", "2026-07"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-07",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("green", "2026-07"): silver.LedgerEntry(
+            service="green",
+            year_month="2026-07",
+            source_fingerprint="20:def",
+            row_count=20,
+            status="done",
+            updated_at=updated_at,
+        ),
+    }
+    assert not silver.can_skip_month(
+        services,
+        "2026-07",
+        fingerprints,
+        silver_row_counts,
+        ledger,
+        settings.reset_months,
+    )
+    assert silver.can_skip_month(
+        services,
+        "2026-06",
+        fingerprints,
+        silver_row_counts,
+        ledger,
+        settings.reset_months,
+    )
+
+
 def test_silver_validation_checks_and_result_contract() -> None:
     """Validation checks and the result mapping keep their documented shape."""
     valid_checks: dict[str, bool] = silver.build_validation_checks(
