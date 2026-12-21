@@ -336,6 +336,7 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
     for pattern in (
         "app/*",
         "scripts/dashboard.py",
+        "src/fabric_forecast/*",
         "Dockerfile",
         ".dockerignore",
         "render.yaml",
@@ -345,6 +346,37 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
         ".github/workflows/deploy-render.yml",
     ):
         assert pattern in run
+
+
+def test_deploy_workflow_skips_a_commit_superseded_on_main() -> None:
+    """A queued run for an older commit cannot roll back a newer deploy."""
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = list(workflow["jobs"]["gate"]["steps"])
+    decide: dict[str, Any] = next(
+        step for step in steps if "Decide whether" in str(step.get("name", ""))
+    )
+    run: str = str(decide["run"])
+    assert 'gh api "repos/${REPOSITORY}/commits/main"' in run
+    assert "compare/${SHA}...${tip}" in run
+    assert "skipping stale deploy" in run
+    assert "is_deployable" in run
+    assert "allowed=false" in run
+
+
+def test_deploy_job_requires_a_live_render_deploy_of_the_target_commit() -> None:
+    """The deploy response is parsed and must be ``live`` for the target commit."""
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = list(workflow["jobs"]["deploy"]["steps"])
+    deploy: dict[str, Any] = next(
+        step for step in steps if "Trigger Render deploy" in str(step.get("name", ""))
+    )
+    run: str = str(deploy["run"])
+    assert "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" in run
+    assert ".deploy.status // .status" in run
+    assert ".deploy.id // .id" in run
+    assert ".deploy.commit.id // .commit.id" in run
+    assert '[ "$status" != "live" ]' in run
+    assert '[ "$deployed_commit" != "$COMMIT" ]' in run
 
 
 def test_deploy_job_checks_out_the_gated_commit() -> None:
@@ -489,10 +521,15 @@ def test_deploy_workflow_verifies_dashboard_readiness() -> None:
         index for index, name in enumerate(names) if "readiness" in name.lower()
     )
     assert readiness_index > deploy_index
-    readiness_run: str = str(steps[readiness_index]["run"])
+    readiness_step: dict[str, Any] = steps[readiness_index]
+    readiness_run: str = str(readiness_step["run"])
     assert 'render logs -r "$SRV"' in readiness_run
+    assert '--start "$DEPLOY_STARTED_AT"' in readiness_run
+    assert 'grep "commit=${COMMIT}"' in readiness_run
     assert "dashboard readiness" in readiness_run
     assert "status=ready category=ok" in readiness_run
+    assert readiness_step["env"]["DEPLOY_STARTED_AT"] == "${{ steps.deploy.outputs.started_at }}"
+    assert readiness_step["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     assert "healthCheckPath" in (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "/_stcore/health" in (ROOT / "render.yaml").read_text(encoding="utf-8")
 

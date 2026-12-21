@@ -8,7 +8,7 @@ Monitoring views) and GitHub Actions deploys of the exact `main` commit.
   D13 addendum in `docs/architecture-decisions.md`.
 - Current deployment fix history: #89/#90 (Render CLI archive binary name), #91 (this runbook),
   #78 (Hugging Face Spaces, paused), #194 (Render image includes the shared `fabric_forecast`
-  package).
+  package), #197 (superseded-commit rollback guard and deploy-scoped readiness verification).
 
 ## 1. Architecture and moving parts
 
@@ -286,9 +286,11 @@ in the service's Render workspace. `gh secret list` shows only names and timesta
 
 ## 8. Trigger and verify the deployment
 
-Pushes to `main` touching `app/**`, `scripts/dashboard.py`, `Dockerfile`, `.dockerignore`,
-`render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `uv.lock` or the workflow trigger the
-deploy automatically. Manual trigger:
+Pushes to `main` touching `app/**`, `scripts/dashboard.py`, `src/fabric_forecast/**`, `Dockerfile`,
+`.dockerignore`, `render.yaml`, `.streamlit/config.toml`, `pyproject.toml`, `uv.lock` or the workflow
+trigger the deploy automatically. Manual dispatch deploys the current `main` commit; the gate skips a
+run whose commit a newer `main` commit with deployable changes has superseded, so a queued dispatch
+cannot roll the service back to an older image (#197). Manual trigger:
 
 ```powershell
 gh workflow run deploy-render.yml --ref main
@@ -323,11 +325,15 @@ dashboard readiness status=ready category=ok timeout_seconds=10 reference=-
 A failure reports `status=not_ready` with category `configuration` (missing `FABRIC_SQL_*`
 variables), `authentication` (credentials or workspace permissions), `endpoint` (unreachable host
 or timeout) or `unknown`, plus a correlation reference; secrets and raw exceptions are never
-logged. The workflow's `Verify dashboard SQL readiness` step first resolves the workspace ID from
-the Render API (`RENDER_WORKSPACE`), then reads the recent Render logs after the deploy and fails
-unless the latest readiness line is `status=ready category=ok`, in addition to Render's liveness
-gate. The probe timeout is bounded via pyodbc's connection/query timeout and can be tuned with
-`--timeout`; it is not an HTTP endpoint and leaves `/_stcore/health` unchanged.
+logged. On Render the line ends with `commit=<RENDER_GIT_COMMIT>` (for example
+`dashboard readiness status=ready category=ok timeout_seconds=10 reference=- commit=<sha>`). The
+workflow's `Verify dashboard SQL readiness` step first resolves the workspace ID from the Render API
+(`RENDER_WORKSPACE`), then reads the Render logs from the deploy start timestamp
+(`--start "$DEPLOY_STARTED_AT"`) and fails unless a `dashboard readiness` line for the target commit
+reports `status=ready category=ok`, in addition to Render's liveness gate. The `Trigger Render
+deploy` step also requires the Render deploy to finish `live` for the target commit (#197). The
+probe timeout is bounded via pyodbc's connection/query timeout and can be tuned with `--timeout`; it
+is not an HTTP endpoint and leaves `/_stcore/health` unchanged.
 
 ## 9. Rotating or correcting service secrets after creation
 
@@ -399,6 +405,7 @@ deployment and was not committed to the repo.
 | Blueprint `manual-env-vars` values empty or ignored | File not filled before `approve`, or trying to update an existing service through a later Blueprint sync (`sync: false` ignored) | Fill the generated JSON before approve; update existing env via Render Environment/API (step 9) |
 | Service builds but health check fails | Wrong port/address, missing ODBC driver, or Dockerfile build issue | Check Render build/deploy logs (`render logs -r <srv-id> --start 30m --limit 200`); confirm `0.0.0.0:${PORT:-8501}` and `/ _stcore/health` (`/_stcore/health` without space); local `docker build` smoke |
 | `ModuleNotFoundError: No module named 'fabric_forecast'` during container startup | `scripts/dashboard.py` imports the shared package, but the image syncs only the app group with `--no-install-project` | Keep `COPY --chown=appuser:appuser src/fabric_forecast ./src/fabric_forecast` and `PYTHONPATH=/app/src` in `Dockerfile`; `tests/test_render_deploy.py` guards the contract |
+| `ModuleNotFoundError: No module named 'fabric_forecast'` reappears after the image fix | A queued manual dispatch for an older commit ran after the fixed automatic deploy and redeployed the pre-fix image; the readiness step matched a stale log line from the earlier container | Fixed by the #197 gate (a commit superseded by newer deployable `main` changes is skipped) and deploy-scoped readiness checks (`--start` plus the `commit=` field); redeploy current `main` with `gh workflow run deploy-render.yml --ref main` |
 | Freez/expired Fabric data or SQL stops responding after January 2027 | Trial capacity frozen/expired (D26) | Expected platform lifecycle; no snapshot fallback in this deployment |
 | Two services exist, one at `...-<suffix>.onrender.com` | A second Blueprint/service was created while the original name was taken; Render slugs are global and never released | Repair the canonical owner service, delete the duplicate service + disconnect its Blueprint, update `RENDER_SERVICE_ID`; never rename the suffixed service (see section 2.1) |
 | Service cold/slow after idle | Render free tier sleeps after 15 min | First request wakes in ~1 minute; upgrade plan for always-on if needed |

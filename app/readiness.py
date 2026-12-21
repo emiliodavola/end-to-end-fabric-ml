@@ -4,7 +4,9 @@ The container runs this before starting Streamlit so a deploy can be checked
 for SQL/authentication readiness independently of the Streamlit process
 liveness endpoint (``/_stcore/health``). The probe only prints status,
 category, timeout and a correlation reference; secrets and raw exceptions are
-never emitted.
+never emitted. When Render provides ``RENDER_GIT_COMMIT``, the line also
+carries the deployed commit so the deploy workflow never matches a stale log
+line from an earlier deploy.
 
 Run with::
 
@@ -14,6 +16,7 @@ Run with::
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -79,7 +82,11 @@ def main(argv: list[str] | None = None) -> int:
     result: streamlit_app.ReadinessResult = streamlit_app.readiness_probe(
         timeout_seconds=int(args.timeout)
     )
-    print(result.log_line(), flush=True)
+    line: str = result.log_line()
+    commit: str = os.environ.get("RENDER_GIT_COMMIT", "").strip()
+    if commit:
+        line = f"{line} commit={commit}"
+    print(line, flush=True)
     return 0 if result.ready else 1
 
 

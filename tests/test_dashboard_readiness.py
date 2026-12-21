@@ -227,12 +227,49 @@ def test_readiness_cli_emits_ready_line_and_exit_code(
             status="ready", category="ok", timeout_seconds=timeout_seconds, reference=None
         )
 
+    monkeypatch.delenv("RENDER_GIT_COMMIT", raising=False)
     monkeypatch.setattr(readiness.streamlit_app, "readiness_probe", fake_probe)
     exit_code: int = readiness.main(["--timeout", "7"])
     captured: Any = capsys.readouterr()
     assert exit_code == 0
     assert captured.out.strip() == (
         "dashboard readiness status=ready category=ok timeout_seconds=7 reference=-"
+    )
+
+
+def test_readiness_cli_appends_render_commit_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Render's commit SHA is appended so a deploy check cannot match stale logs.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest standard stream capture fixture.
+    """
+    commit: str = "0123456789abcdef0123456789abcdef01234567"
+
+    def fake_probe(*, timeout_seconds: int = 10) -> streamlit_app.ReadinessResult:
+        """Return a ready result with the requested timeout.
+
+        Args:
+            timeout_seconds: Timeout passed to the probe.
+
+        Returns:
+            A ready result.
+        """
+        return streamlit_app.ReadinessResult(
+            status="ready", category="ok", timeout_seconds=timeout_seconds, reference=None
+        )
+
+    monkeypatch.setenv("RENDER_GIT_COMMIT", commit)
+    monkeypatch.setattr(readiness.streamlit_app, "readiness_probe", fake_probe)
+    exit_code: int = readiness.main(["--timeout", "7"])
+    captured: Any = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out.strip() == (
+        "dashboard readiness status=ready category=ok timeout_seconds=7 reference=- "
+        f"commit={commit}"
     )
 
 
@@ -263,6 +300,7 @@ def test_readiness_cli_exits_non_zero_when_not_ready(
             reference="abc123def456",
         )
 
+    monkeypatch.delenv("RENDER_GIT_COMMIT", raising=False)
     monkeypatch.setattr(readiness.streamlit_app, "readiness_probe", fake_probe)
     exit_code: int = readiness.main(["--timeout", "3"])
     captured: Any = capsys.readouterr()
