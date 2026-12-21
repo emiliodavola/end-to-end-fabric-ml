@@ -1323,6 +1323,7 @@ def apply_promotion_guard(
     champion_r: float | None,
     dm_pvalue: float | None,
     interval_gates: Mapping[str, Any] | None,
+    interval_method: str | None = None,
     version: int | str,
     smoke: bool,
     holdout_available: bool,
@@ -1341,6 +1342,8 @@ def apply_promotion_guard(
         champion_r: Serving champion August ``R_k``.
         dm_pvalue: Diebold-Mariano p-value.
         interval_gates: Interval calibration gates, if any.
+        interval_method: Interval method of the candidate, recorded in the
+            champion block when the candidate is promoted.
         version: Registered candidate version.
         smoke: Whether this is a smoke run.
         holdout_available: Whether a full August holdout is available.
@@ -1421,6 +1424,10 @@ def apply_promotion_guard(
             "model_uri": serving_uri,
             "alias_supported": alias_supported,
         }
+        if interval_method is not None:
+            champion_block["interval_method"] = interval_method
+    elif champion_block and not champion_block.get("interval_method"):
+        champion_block["interval_method"] = str(previous_summary.get("interval_method") or "legacy")
     return PromotionOutcome(
         decision=decision,
         promotion=promotion,
@@ -1440,6 +1447,7 @@ def build_interval_calibration(
     model_version: str,
     run_id: str,
     smoke: bool,
+    method: str | None = None,
 ) -> IntervalCalibration:
     """Run the origin-bootstrap interval backtest and gates when configured.
 
@@ -1451,13 +1459,14 @@ def build_interval_calibration(
         model_version: Registered model version.
         run_id: Training run id.
         smoke: Whether this is a smoke run.
+        method: Interval method override; defaults to the configured method.
 
     Returns:
         The interval calibration artifacts (empty for the legacy method).
     """
-    method: str = config.interval_calibration.method
-    if method == "legacy":
-        return IntervalCalibration(method=method, residuals=None, report=None, gates=None)
+    active_method: str = method or config.interval_calibration.method
+    if active_method == "legacy":
+        return IntervalCalibration(method=active_method, residuals=None, report=None, gates=None)
     calibration_settings: Any = config.interval_calibration
     backtest_origins: int = 8 if smoke else calibration_settings.origins
     residuals: pd.DataFrame = build_interval_residuals(
@@ -1466,14 +1475,16 @@ def build_interval_calibration(
         config,
         model_name=model_name,
         model_version=model_version,
-        interval_method=method,
+        interval_method=active_method,
         origins=backtest_origins,
         refit_weeks=calibration_settings.refit_weeks,
         run_id=run_id,
     )
     report: pd.DataFrame = build_interval_report(residuals, config)
     gates: dict[str, Any] = evaluate_interval_gates(report)
-    return IntervalCalibration(method=method, residuals=residuals, report=report, gates=gates)
+    return IntervalCalibration(
+        method=active_method, residuals=residuals, report=report, gates=gates
+    )
 
 
 def persist_interval_artifacts(
@@ -1486,18 +1497,26 @@ def persist_interval_artifacts(
     model_version: str,
     result_dir: str,
     residuals_table: str,
+    serving_interval: IntervalCalibration | None = None,
 ) -> IntervalArtifactsResult:
     """Persist calibration and interval artifacts for one training run.
+
+    ``interval`` supplies the candidate report and promotion gates. When
+    ``serving_interval`` is given, its residuals are persisted instead, keyed
+    by ``model_version`` (the effective serving version) and its method, so a
+    retained candidate never replaces the serving model's residual partition.
 
     Args:
         spark: Spark session adapter.
         calibration: Calibration frame to overwrite when promoted.
         calibration_table: Calibration table name.
         promoted: Whether the candidate was promoted.
-        interval: Interval calibration artifacts.
-        model_version: Registered model version.
+        interval: Candidate interval calibration artifacts (report and gates).
+        model_version: Effective serving model version for persisted residuals.
         result_dir: Directory for ``interval_report.json``.
         residuals_table: Residual table name.
+        serving_interval: Optional interval artifacts of the serving model whose
+            residuals are persisted instead of the candidate's.
 
     Returns:
         The persistence flags and row counts.
@@ -1511,25 +1530,19 @@ def persist_interval_artifacts(
             "overwriteSchema", "true"
         ).format("delta").saveAsTable(calibration_table)
         calibration_written = True
+    residuals_interval: IntervalCalibration = serving_interval or interval
     interval_residuals_written: bool = False
     interval_residual_rows: int = 0
     interval_report_rows: int = 0
     interval_calibration_version: str | None = None
     interval_gates_passed: bool = True
     if interval.method != "legacy":
-        if interval.residuals is None or interval.report is None:
+        if interval.report is None:
             raise ValueError("the interval calibration report was not computed")
-        interval_residual_rows = len(interval.residuals)
         interval_report_rows = len(interval.report)
-        interval_calibration_version = str(model_version)
         interval_gates_passed = bool(
             interval.gates is not None and interval.gates.get("passed", False)
         )
-        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        spark.createDataFrame(interval.residuals).write.mode("overwrite").partitionBy(
-            "model_version", "interval_method"
-        ).format("delta").saveAsTable(residuals_table)
-        interval_residuals_written = True
         report_payload: dict[str, Any] = {
             "gates": interval.gates,
             "rows": interval.report.to_dict(orient="records"),
@@ -1539,6 +1552,20 @@ def persist_interval_artifacts(
             report_payload,
             indent=2,
         )
+    if residuals_interval.method != "legacy":
+        if residuals_interval.residuals is None:
+            raise ValueError("the interval residuals were not computed")
+        residuals_frame: pd.DataFrame = residuals_interval.residuals.assign(
+            model_version=str(model_version),
+            interval_method=str(residuals_interval.method),
+        )
+        interval_residual_rows = len(residuals_frame)
+        interval_calibration_version = str(model_version)
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        spark.createDataFrame(residuals_frame).write.mode("overwrite").partitionBy(
+            "model_version", "interval_method"
+        ).format("delta").saveAsTable(residuals_table)
+        interval_residuals_written = True
     return IntervalArtifactsResult(
         calibration_written=calibration_written,
         interval_residuals_written=interval_residuals_written,
@@ -1643,6 +1670,12 @@ def select_serving_configuration(
 ) -> ServingSelection:
     """Resolve serving model, reconciliation, version and interval method.
 
+    The champion block is authoritative for the model URI, reconciliation,
+    registered version and interval method. The top-level summary reconciliation
+    and interval method are legacy fallbacks for summaries written before the
+    champion block carried them; an empty champion block falls back to the
+    legacy defaults so a retained candidate cannot change the served model.
+
     Args:
         train_summary: Training summary mapping.
         default_model_uri: Fallback model URI.
@@ -1661,8 +1694,13 @@ def select_serving_configuration(
         or default_reconciliation
     )
     serving_version: str = str(champion.get("registered_version") or "")
-    summary_method: str = str(train_summary.get("interval_method") or "")
-    interval_method: str = summary_method or "legacy"
+    champion_method: str = str(champion.get("interval_method") or "")
+    if champion_method:
+        interval_method: str = champion_method
+    elif champion:
+        interval_method = str(train_summary.get("interval_method") or "") or "legacy"
+    else:
+        interval_method = "legacy"
     return ServingSelection(
         model_uri=model_uri,
         reconciliation=reconciliation,
@@ -2508,6 +2546,7 @@ def run_train_forecast(
             champion_r=holdout.champion_r,
             dm_pvalue=holdout.dm_pvalue,
             interval_gates=interval.gates,
+            interval_method=interval.method,
             version=version,
             smoke=smoke,
             holdout_available=holdout.holdout_available,
@@ -2516,13 +2555,48 @@ def run_train_forecast(
             registered_model=registered_model,
             alias_name=champion_alias,
         )
+        champion_block: Mapping[str, Any] = promotion.champion_block
+        champion_version: str = str(champion_block.get("registered_version") or "")
+        champion_method: str = str(
+            champion_block.get("interval_method") or interval.method or "legacy"
+        )
+        effective_version: str = str(version)
+        serving_interval: IntervalCalibration = interval
+        if promotion.decision.action != "promote":
+            if not champion_version or champion_method == "legacy":
+                serving_interval = IntervalCalibration(
+                    method="legacy", residuals=None, report=None, gates=None
+                )
+                if champion_version:
+                    effective_version = champion_version
+            elif champion_version == str(version) and champion_method == interval.method:
+                effective_version = champion_version
+            else:
+                effective_version = champion_version
+                serving_uri: str = str(
+                    champion_block.get("model_uri")
+                    or f"models:/{registered_model}/{champion_version}"
+                )
+                serving_model: Any = flavor.load_model(model_uri=serving_uri)
+                serving_name: str = str(next(iter(serving_model.models_)))
+                serving_interval = build_interval_calibration(
+                    serving_model,
+                    train_and_val,
+                    config,
+                    model_name=serving_name,
+                    model_version=champion_version,
+                    run_id=run_id,
+                    smoke=smoke,
+                    method=champion_method,
+                )
         artifacts: IntervalArtifactsResult = persist_interval_artifacts(
             spark,
             calibration=calibration,
             calibration_table=calibration_table,
             promoted=promotion.decision.action == "promote",
             interval=interval,
-            model_version=str(version),
+            serving_interval=serving_interval,
+            model_version=effective_version,
             result_dir=result_dir,
             residuals_table=interval_residuals_table,
         )

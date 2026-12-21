@@ -16,11 +16,18 @@ import pandas as pd
 import pytest
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, load_forecast_config
+from fabric_forecast.horizon import ForecastOrigin
+from fabric_forecast.job import run_hourly_job
 from fabric_forecast.monitoring import AlertPolicy, attach_lag7_baseline
 from fabric_forecast.orchestration import (
     INTERVAL_RESIDUAL_SERVING_COLUMNS,
+    BaselineResult,
+    ChampionFit,
+    HoldoutResult,
     IntervalArtifactsResult,
     IntervalCalibration,
+    RegistrationResult,
+    SelectionResult,
     apply_promotion_guard,
     build_baseline_rows,
     build_failure_summary,
@@ -47,6 +54,7 @@ from fabric_forecast.orchestration import (
     register_champion,
     run_monitor_forecast,
     run_selection,
+    run_train_forecast,
     select_serving_configuration,
     serving_identity,
     write_baseline_table,
@@ -2557,6 +2565,796 @@ def test_build_training_summary_keeps_the_documented_keys() -> None:
     assert summary["interval_report_rows"] == 3
     assert summary["interval_calibration_version"] == "5"
     assert summary["finished_at"] == finished.isoformat()
+
+
+SERVING_ORIGIN: ForecastOrigin = ForecastOrigin(issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC))
+
+
+class RetainedChampion:
+    """Minimal fitted model used by the retained-candidate serving tests."""
+
+    def __init__(self) -> None:
+        """Declare one fitted model column."""
+        self.models_: dict[str, object] = {"champion": object()}
+
+    def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
+        """Predict ``h`` hourly rows per channel from ``SERVING_ORIGIN``.
+
+        Args:
+            h: Number of raw steps to predict.
+            level: Interval levels, ignored by the fake.
+
+        Returns:
+            Rows with ``unique_id``, ``ds`` and ``champion``.
+        """
+        del level
+        start: pd.Timestamp = pd.Timestamp(SERVING_ORIGIN.last_finalized) + pd.Timedelta(hours=1)
+        rows: list[dict[str, Any]] = []
+        for index, service in enumerate(SERVICES):
+            for step in range(h):
+                rows.append(
+                    {
+                        "unique_id": service,
+                        "ds": start + pd.Timedelta(hours=step),
+                        "champion": float((index + 1) * (step + 10)),
+                    }
+                )
+        return pd.DataFrame(rows)
+
+
+def serving_calibration_frame(hours: int = 48) -> pd.DataFrame:
+    """Build a synthetic legacy calibration frame for the serving tests.
+
+    Args:
+        hours: Number of hourly rows per channel.
+
+    Returns:
+        Rows with ``unique_id``, UTC ``ds``, ``y`` and ``y_hat``.
+    """
+    end: pd.Timestamp = pd.Timestamp(SERVING_ORIGIN.last_finalized)
+    times: pd.DatetimeIndex = pd.date_range(end=end, periods=hours, freq="h", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for index, service in enumerate(SERVICES):
+        for step, timestamp in enumerate(times):
+            actual: float = float((index + 1) * (step + 5))
+            rows.append(
+                {
+                    "unique_id": service,
+                    "ds": timestamp,
+                    "y": actual,
+                    "y_hat": actual * 0.9 + 1.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def bootstrap_residual_table(
+    model_version: str,
+    interval_method: str = "origin_bootstrap_v1",
+    *,
+    run_id: str = "run-champion",
+    hours: int = 168,
+) -> pd.DataFrame:
+    """Build a partition-shaped interval residual table for serving tests.
+
+    Args:
+        model_version: Registered model version to store in the partition.
+        interval_method: Interval method label.
+        run_id: Training run identifier stored with each row.
+        hours: Number of residual horizons per channel.
+
+    Returns:
+        Long residual rows with the partition columns and bootstrap inputs.
+    """
+    base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for service_index, service in enumerate(SERVICES):
+        for h in range(1, hours + 1):
+            rows.append(
+                {
+                    "model_version": model_version,
+                    "interval_method": interval_method,
+                    "origin": base,
+                    "series": service,
+                    "h": h,
+                    "residual": float((service_index + 1) * (1.0 if h % 2 == 0 else -1.0)),
+                    "run_id": run_id,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_select_serving_configuration_prefers_champion_interval_method() -> None:
+    """The champion block's interval method wins over the top-level summary."""
+    summary: dict[str, Any] = {
+        "interval_method": "legacy",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "interval_method": "origin_bootstrap_v1",
+        },
+    }
+    selected: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selected.serving_version == "4"
+    assert selected.interval_method == "origin_bootstrap_v1"
+    lost: Any = select_serving_configuration(
+        {"interval_method": "origin_bootstrap_v1", "champion": {}},
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert lost.interval_method == "legacy"
+
+
+def test_apply_promotion_guard_retains_previous_champion_interval_method() -> None:
+    """A retained candidate cannot override or replace the champion's method."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "legacy",
+    }
+    backfilled: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "origin_bootstrap_v1",
+            "champion": {"model_uri": "models:/demand/4", "registered_version": 4},
+        },
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert backfilled.decision.action == "retain"
+    assert backfilled.champion_block["registered_version"] == 4
+    assert backfilled.champion_block["interval_method"] == "origin_bootstrap_v1"
+    preserved: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "legacy",
+            "champion": {
+                "model_uri": "models:/demand/4",
+                "registered_version": 4,
+                "interval_method": "origin_bootstrap_v1",
+            },
+        },
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert preserved.decision.action == "retain"
+    assert preserved.champion_block["interval_method"] == "origin_bootstrap_v1"
+
+
+def test_apply_promotion_guard_promote_stores_champion_interval_method() -> None:
+    """Promotion records the candidate's interval method in the champion block."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    outcome: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "legacy",
+            "champion": {"model_uri": "models:/demand/4", "registered_version": 4},
+        },
+        candidate_block={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "bottom_up",
+            "selected_configuration": {},
+            "final_refit_source": "selected_configuration",
+            "model": "model_model",
+            "weekly_lag": True,
+            "candidate_used": False,
+            "model_uri": "models:/demand/5",
+            "registered_version": 5,
+            "run_id": "run-1",
+            "val_r": 0.8,
+        },
+        candidate_uri="models:/demand/5",
+        challenger_r=0.5,
+        champion_r=0.9,
+        dm_pvalue=0.01,
+        interval_gates={"passed": True},
+        interval_method="origin_bootstrap_v1",
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.champion_block["interval_method"] == "origin_bootstrap_v1"
+
+
+def test_retained_bootstrap_candidate_keeps_the_champion_interval_method() -> None:
+    """A retained bootstrap candidate keeps serving on the existing legacy champion."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    previous_summary: dict[str, Any] = {
+        "interval_method": "legacy",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "reconciliation": "bottom_up",
+        },
+    }
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "origin_bootstrap_v1",
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary=previous_summary,
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "retain"
+    interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame({"series": ["yellow"], "h": [1], "residual": [1.0]}),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    artifacts: IntervalArtifactsResult = IntervalArtifactsResult(
+        calibration_written=False,
+        interval_residuals_written=True,
+        interval_residual_rows=1,
+        interval_report_rows=1,
+        interval_calibration_version="5",
+        interval_gates_passed=False,
+    )
+    summary: dict[str, Any] = build_training_summary(
+        config=small_config(),
+        smoke=False,
+        best={"selection_score": 1.0, "family": "good"},
+        selected_configuration={},
+        best_reconciliation="bottom_up",
+        report=pd.DataFrame({"scheme": ["A"], "selection_score": [1.0]}),
+        champion_block=outcome.champion_block,
+        candidate_block=candidate_block,
+        champion_prev=outcome.champion_prev,
+        promotion=outcome.promotion,
+        august_metrics={"status": "pending"},
+        load_check_rows=1,
+        missing_counts={"yellow": 0},
+        calibration_rows=1,
+        calibration_written=False,
+        baseline_rows=1,
+        interval=interval,
+        artifacts=artifacts,
+        finished_at=now,
+    )
+    assert summary["interval_method"] == "origin_bootstrap_v1"
+    selection: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selection.serving_version == "4"
+    assert selection.interval_method == "legacy"
+    spark: FakeSpark = FakeSpark(
+        {
+            "forecast_interval_residuals": bootstrap_residual_table("5"),
+            "forecast_calibration": serving_calibration_frame(),
+        }
+    )
+    state: Any = load_serving_calibration(
+        spark,
+        interval_method=selection.interval_method,
+        serving_version=selection.serving_version,
+        residuals_table="forecast_interval_residuals",
+        calibration_table="forecast_calibration",
+    )
+    result: Any = run_hourly_job(
+        RetainedChampion(),
+        serving_calibration_frame(),
+        state.calibration,
+        SERVING_ORIGIN,
+        small_config(),
+        model_name="champion",
+        reconciliation=selection.reconciliation,
+        num_samples=50,
+        interval_method=selection.interval_method,
+        interval_residuals=state.interval_residuals,
+        issued_at=now,
+    )
+    assert len(result.predictions) == 5 * (168 + 7 + 1)
+
+
+def test_retained_bootstrap_candidate_loads_champion_residuals() -> None:
+    """A retained bootstrap candidate keeps loading the champion's bootstrap residuals."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    previous_summary: dict[str, Any] = {
+        "interval_method": "origin_bootstrap_v1",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "reconciliation": "bottom_up",
+            "interval_method": "origin_bootstrap_v1",
+        },
+    }
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "origin_bootstrap_v1",
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary=previous_summary,
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        interval_method="origin_bootstrap_v1",
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "retain"
+    assert outcome.champion_block["interval_method"] == "origin_bootstrap_v1"
+    interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame({"series": ["yellow"], "h": [1], "residual": [1.0]}),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    artifacts: IntervalArtifactsResult = IntervalArtifactsResult(
+        calibration_written=False,
+        interval_residuals_written=True,
+        interval_residual_rows=1,
+        interval_report_rows=1,
+        interval_calibration_version="5",
+        interval_gates_passed=False,
+    )
+    summary: dict[str, Any] = build_training_summary(
+        config=small_config(),
+        smoke=False,
+        best={"selection_score": 1.0, "family": "good"},
+        selected_configuration={},
+        best_reconciliation="bottom_up",
+        report=pd.DataFrame({"scheme": ["A"], "selection_score": [1.0]}),
+        champion_block=outcome.champion_block,
+        candidate_block=candidate_block,
+        champion_prev=outcome.champion_prev,
+        promotion=outcome.promotion,
+        august_metrics={"status": "pending"},
+        load_check_rows=1,
+        missing_counts={"yellow": 0},
+        calibration_rows=1,
+        calibration_written=False,
+        baseline_rows=1,
+        interval=interval,
+        artifacts=artifacts,
+        finished_at=now,
+    )
+    selection: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selection.serving_version == "4"
+    assert selection.interval_method == "origin_bootstrap_v1"
+    champion_residuals: pd.DataFrame = bootstrap_residual_table("4", run_id="run-champion")
+    candidate_residuals: pd.DataFrame = bootstrap_residual_table("5", run_id="run-candidate")
+    spark: FakeSpark = FakeSpark(
+        {
+            "forecast_interval_residuals": pd.concat(
+                [candidate_residuals, champion_residuals], ignore_index=True
+            )
+        }
+    )
+    state: Any = load_serving_calibration(
+        spark,
+        interval_method=selection.interval_method,
+        serving_version=selection.serving_version,
+        residuals_table="forecast_interval_residuals",
+        calibration_table="forecast_calibration",
+    )
+    assert state.calibration_run_id == "run-champion"
+    assert state.interval_residuals is not None
+    result: Any = run_hourly_job(
+        RetainedChampion(),
+        serving_calibration_frame(),
+        state.calibration,
+        SERVING_ORIGIN,
+        small_config(),
+        model_name="champion",
+        reconciliation=selection.reconciliation,
+        num_samples=50,
+        interval_method=selection.interval_method,
+        interval_residuals=state.interval_residuals,
+        interval_samples=50,
+        min_origins=1,
+        issued_at=now,
+    )
+    assert len(result.predictions) == 5 * (168 + 7 + 1)
+
+
+def test_persist_interval_artifacts_keys_residuals_by_effective_version(
+    tmp_path: Path,
+) -> None:
+    """Persistence writes serving residuals under the effective version and method.
+
+    Args:
+        tmp_path: Temporary directory for the interval report.
+    """
+    spark: FakeSpark = FakeSpark()
+    candidate_interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [0.1],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        ),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    serving_interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [0.2],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        ),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": True},
+    )
+    result: IntervalArtifactsResult = persist_interval_artifacts(
+        spark,
+        calibration=pd.DataFrame({"unique_id": ["yellow"]}),
+        calibration_table="forecast_calibration",
+        promoted=False,
+        interval=candidate_interval,
+        serving_interval=serving_interval,
+        model_version="4",
+        result_dir=str(tmp_path),
+        residuals_table="forecast_interval_residuals",
+    )
+    assert result.calibration_written is False
+    assert result.interval_residuals_written is True
+    assert result.interval_residual_rows == 1
+    assert result.interval_report_rows == 1
+    assert result.interval_calibration_version == "4"
+    assert result.interval_gates_passed is False
+    residual_write: dict[str, Any] = spark.writes[0]
+    assert residual_write["table"] == "forecast_interval_residuals"
+    assert residual_write["rows"]["model_version"].tolist() == ["4"]
+    assert residual_write["rows"]["interval_method"].tolist() == ["origin_bootstrap_v1"]
+    assert residual_write["rows"]["residual"].tolist() == [0.2]
+    payload: dict[str, Any] = json.loads(
+        (tmp_path / "interval_report.json").read_text(encoding="utf-8")
+    )
+    assert payload == {"gates": {"passed": False}, "rows": [{"series": "yellow", "n": 1}]}
+
+
+def test_run_train_forecast_persists_residuals_for_retained_champion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained run writes residuals under the serving champion's version and method.
+
+    Args:
+        tmp_path: Temporary directory for the training summary.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    result_dir: Path = tmp_path / "train"
+    result_dir.mkdir()
+    write_summary_json(
+        str(result_dir / "summary.json"),
+        {
+            "interval_method": "origin_bootstrap_v1",
+            "champion": {
+                "model_uri": "models:/demand/4",
+                "registered_version": 4,
+                "reconciliation": "bottom_up",
+                "interval_method": "origin_bootstrap_v1",
+            },
+            "promotion": {"promoted_at": "2026-11-01T12:00:00+00:00"},
+        },
+    )
+    times: pd.DatetimeIndex = pd.date_range("2026-07-01", periods=24, freq="h")
+    gold_rows: list[dict[str, Any]] = [
+        {
+            "service": service,
+            "pickup_hour": timestamp,
+            "trips": float(index + step + 1),
+        }
+        for index, service in enumerate(SERVICES)
+        for step, timestamp in enumerate(times)
+    ]
+    spark: FakeSpark = FakeSpark({"gold_hourly": pd.DataFrame(gold_rows)})
+    report: pd.DataFrame = pd.DataFrame(
+        [
+            {
+                "scheme": "A",
+                "family": "good",
+                "reconciliation": "bottom_up",
+                "selection_score": 2.0,
+                "mase_mean": 1.0,
+            }
+        ]
+    )
+    selection: SelectionResult = SelectionResult(
+        report=report,
+        best=report.iloc[0].to_dict(),
+        best_scheme_name="A",
+        best_family="good",
+        best_reconciliation="bottom_up",
+        best_selected={"mlf_init_params": {"lags": [24]}},
+        val_predictions={("A", "good"): pd.DataFrame()},
+        selected_configs={("A", "good"): {"mlf_init_params": {"lags": [24]}}},
+    )
+    calibrations: list[dict[str, Any]] = []
+
+    def fake_run_selection(*args: Any, **kwargs: Any) -> SelectionResult:
+        """Return the prepared selection result.
+
+        Args:
+            *args: Positional selection inputs.
+            **kwargs: Selection keywords.
+
+        Returns:
+            The prepared selection result.
+        """
+        del args, kwargs
+        return selection
+
+    def fake_fit_champion(*args: Any, **kwargs: Any) -> ChampionFit:
+        """Return a prepared champion fit.
+
+        Args:
+            *args: Positional refit inputs.
+            **kwargs: Refit keywords.
+
+        Returns:
+            The prepared champion fit.
+        """
+        del args, kwargs
+        empty: pd.DataFrame = pd.DataFrame()
+        return ChampionFit(
+            champion=make_champion("model"),
+            champion_name="model_model",
+            weekly=True,
+            candidate_used=False,
+            train_and_val=empty,
+            train=empty,
+            val=empty,
+            train_fit=empty,
+            val_fit=empty,
+        )
+
+    def fake_register_champion(*args: Any, **kwargs: Any) -> RegistrationResult:
+        """Return a prepared registration outcome.
+
+        Args:
+            *args: Positional registration inputs.
+            **kwargs: Registration keywords.
+
+        Returns:
+            The prepared registration outcome.
+        """
+        del args, kwargs
+        return RegistrationResult(
+            version=5,
+            candidate_uri="models:/demand/5",
+            calibration=pd.DataFrame({"unique_id": ["yellow"]}),
+            load_check_rows=1,
+            run_id="run-1",
+        )
+
+    def fake_build_baseline_rows(*args: Any, **kwargs: Any) -> BaselineResult:
+        """Return prepared validation baseline rows.
+
+        Args:
+            *args: Positional baseline inputs.
+            **kwargs: Baseline keywords.
+
+        Returns:
+            The prepared baseline result.
+        """
+        del args, kwargs
+        return BaselineResult(
+            candidate_r=0.5,
+            baseline_rows=pd.DataFrame({"series": ["yellow"], "r0": [0.5]}),
+        )
+
+    def fake_write_baseline_table(spark_arg: Any, rows: pd.DataFrame, *, table: str) -> None:
+        """Ignore the baseline table write.
+
+        Args:
+            spark_arg: Spark session adapter.
+            rows: Baseline rows.
+            table: Target baseline table.
+        """
+        del spark_arg, rows, table
+
+    def fake_evaluate_august_holdout(*args: Any, **kwargs: Any) -> HoldoutResult:
+        """Return a losing holdout outcome.
+
+        Args:
+            *args: Positional holdout inputs.
+            **kwargs: Holdout keywords.
+
+        Returns:
+            The losing holdout result.
+        """
+        del args, kwargs
+        return HoldoutResult(
+            holdout_available=True,
+            august_metrics={"status": "ok"},
+            challenger_r=0.1,
+            champion_r=0.9,
+            dm_pvalue=0.9,
+        )
+
+    def fake_build_interval_calibration(
+        champion_arg: Any,
+        frame: pd.DataFrame,
+        config_arg: ForecastConfig,
+        **kwargs: Any,
+    ) -> IntervalCalibration:
+        """Record calibration inputs and return versioned residuals.
+
+        Args:
+            champion_arg: Model passed to the backtest.
+            frame: Calibration history.
+            config_arg: Forecast configuration.
+            kwargs: Calibration keywords.
+
+        Returns:
+            Synthetic interval calibration artifacts.
+        """
+        del champion_arg, frame, config_arg
+        calibrations.append(dict(kwargs))
+        residual_value: float = 0.2 if kwargs.get("model_version") == "4" else 0.1
+        residuals: pd.DataFrame = pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [residual_value],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        )
+        return IntervalCalibration(
+            method="origin_bootstrap_v1",
+            residuals=residuals,
+            report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+            gates={"passed": False},
+        )
+
+    serving_model: Any = SimpleNamespace(models_={"champion": object()})
+    flavor: FakeFlavor = FakeFlavor(default_model=serving_model)
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.load_forecast_config",
+        lambda _path: small_config(),
+    )
+    monkeypatch.setattr("fabric_forecast.orchestration.run_selection", fake_run_selection)
+    monkeypatch.setattr("fabric_forecast.orchestration.fit_champion", fake_fit_champion)
+    monkeypatch.setattr("fabric_forecast.orchestration.register_champion", fake_register_champion)
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.build_baseline_rows", fake_build_baseline_rows
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.write_baseline_table", fake_write_baseline_table
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.evaluate_august_holdout", fake_evaluate_august_holdout
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.build_interval_calibration",
+        fake_build_interval_calibration,
+    )
+    summary: dict[str, Any] = run_train_forecast(
+        spark=spark,
+        config_path="unused.json",
+        result_dir=str(result_dir),
+        hourly_table="gold_hourly",
+        experiment="demand",
+        registered_model="demand",
+        champion_alias="champion",
+        baseline_table="forecast_monitoring_baseline",
+        calibration_table="forecast_calibration",
+        interval_residuals_table="forecast_interval_residuals",
+        smoke=True,
+        logger=FakeLogger(),
+        client=FakeClient(),
+        flavor=flavor,
+        now=now,
+        finished_at=now,
+    )
+    assert summary["status"] == "ok"
+    assert summary["promotion"]["action"] == "retain"
+    assert summary["champion"]["registered_version"] == 4
+    assert summary["champion"]["interval_method"] == "origin_bootstrap_v1"
+    assert summary["interval_calibration_version"] == "4"
+    assert [call.get("model_version") for call in calibrations] == ["5", "4"]
+    assert calibrations[1].get("method") == "origin_bootstrap_v1"
+    assert flavor.loaded_uris == ["models:/demand/4"]
+    residual_writes: list[dict[str, Any]] = [
+        record for record in spark.writes if record["table"] == "forecast_interval_residuals"
+    ]
+    assert len(residual_writes) == 1
+    assert residual_writes[0]["rows"]["model_version"].tolist() == ["4"]
+    assert residual_writes[0]["rows"]["interval_method"].tolist() == ["origin_bootstrap_v1"]
+    assert residual_writes[0]["rows"]["residual"].tolist() == [0.2]
+    assert not any(record["table"] == "forecast_calibration" for record in spark.writes)
 
 
 def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:

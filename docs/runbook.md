@@ -500,9 +500,13 @@ is `min(min_bucket_n, largest report bucket)` (at most the holdout origin count:
 104-origin/0.2 holdout), and the gate result reports `buckets_evaluated`. Gate booleans, failing
 names and `buckets_evaluated` are recorded in the report and training summary; a failing gate
 turns a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
-skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
-(legacy fallback until a summary records `interval_method`), loads the residuals of the served
-version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
+skips the conformal sampler and does not read `forecast_calibration`. Promotion records
+`interval_method` in the champion block; a retained candidate never overrides the serving
+champion's method. `Train_Forecast` persists residuals under the effective serving version/method
+(recalibrating the serving champion when a bootstrap champion is retained), and `Serve_Forecast`
+reads `interval_method` from the champion block (legacy fallback for old summaries), loads the
+residuals of the served version and passes them to `run_hourly_job`; `gold_predictions` gains no
+new columns. Bounds are
 marginal per node (not additive); coherence applies to the point forecasts and the simulated
 paths. The method is live since 2026-12-16: `Train_Forecast` wrote 279,552 residuals (104 weekly
 origins x 4 channels x 672 h) for serving version 3 and 6,330 report rows; the holdout passed the

@@ -152,9 +152,11 @@ to the simulated paths, not to the bounds.
   `holdout_fraction`), parsed and validated by `fabric_forecast.config`.
 - `Train_Forecast` runs the rolling-origin backtest (`build_interval_residuals`),
   writes `forecast_interval_residuals` (partitioned by
-  `model_version`/`interval_method`) and `_train_log/interval_report.json`
-  (`build_interval_report`), and records `interval_method` in the training
-  summary.
+  `model_version`/`interval_method`) under the effective serving version/method
+  (recalibrating a retained champion when it uses the bootstrap method), writes
+  `_train_log/interval_report.json` (`build_interval_report`), and records
+  `interval_method` in the champion block (plus the training summary); a
+  retained candidate cannot override the champion's method.
 - Residual observations exclude DST/missing rows. `build_interval_residuals`
   carries `is_dst_missing`/`is_dst_fold` from the model series, keeps the
   imputed gap-free values only in the model fit/update inputs, drops flagged
@@ -170,9 +172,10 @@ to the simulated paths, not to the bounds.
   `origin_bootstrap_v1` it runs the existing point reconciliation, calls
   `bootstrap_interval_paths` with the reconciled hourly points and replaces the
   `lo_*/hi_*` columns for hour, day and week.
-- `Serve_Forecast` selects the method from the training summary (legacy
-  fallback), loads the residuals for the served model version and records
-  `interval_method`/`calibration_run_id` in the serving summary.
+- `Serve_Forecast` reads `interval_method` from the champion block (legacy
+  fallback for old summaries), loads the residuals for the served model version
+  and method and records `interval_method`/`calibration_run_id` in the serving
+  summary.
 - `scripts/evaluate_intervals.py` groups coverage and pinball by level/series,
   `h`, `hour_of_day` and `weekday_iso`, and compares against the legacy
   fixed-width baseline.
