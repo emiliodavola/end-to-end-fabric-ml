@@ -490,11 +490,13 @@ and `rows`); the report groups coverage, width and pinball by
 `series x level x h x hour_of_day x weekday_iso` and compares with the legacy fixed-width
 baseline. The documented calibration gates (`evaluate_interval_gates`) are enforced before
 promotion: overall coverage 85 in `0.82-0.88`, coverage 90 in `0.87-0.93`, overall pinball 85/90
-at or below the legacy baseline, no `backoff` rows, buckets with `n >= 60` above the
+at or below the legacy baseline, no `backoff` rows, buckets at the achievable floor above the
 under-coverage floors, and at least `min(10, achievable h blocks)` distinct `width_85` values
-per series x level (week needs 4, hour/day need 10 for the 672-hour horizon). The gate
-booleans and failing names are recorded in the report and training summary; a failing gate turns
-a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
+per series x level (week needs 4, hour/day need 10 for the 672-hour horizon). The bucket floor
+is `min(min_bucket_n, largest report bucket)` (at most the holdout origin count: 21 with the
+104-origin/0.2 holdout), and the gate result reports `buckets_evaluated`. Gate booleans, failing
+names and `buckets_evaluated` are recorded in the report and training summary; a failing gate
+turns a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
 skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
 (legacy fallback until a summary records `interval_method`), loads the residuals of the served
 version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
@@ -504,7 +506,8 @@ origins x 4 channels x 672 h) for serving version 3 and 6,330 report rows; the h
 overall coverage gates (85: 0.861, 90: 0.910) and pinball was below the legacy baseline (85: 1016
 vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightly (cov85
 0.910/0.893, cov90 0.946/0.964); the week level meets its level-aware 4-block width-variation
-threshold, and no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
+threshold. Recorded series-by-level coverage showed no bucket below the under-coverage floors.
+`Serve_Forecast` reissued origin
 `2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
 `41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
 
@@ -1105,8 +1108,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    ```
    Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester
    enables CDF on every `bronze_<service>` table as it creates it, checks each partition with
-   bounded reads, writes `bronze_ingest_log` once per run, and persists failed attempts with
-   `status='failed'` and a `reason`.
+   bounded reads, and persists each `bronze_ingest_log` audit row immediately as it finishes.
+   The log is append-only, keyed by attempt (`batch_id`): failed attempts are written with
+   `status='failed'` and a `reason`, a crash after a failed file keeps that row, and a failed
+   rerun does not erase an earlier `status='present'` row for the same service-month. The schema
+   (`LOG_COLUMNS`) is unchanged; older log tables missing columns have them added as empty strings
+   on the next write, and skip checks use the latest `present` row's `ingested_at`/ETag.
 5. **Build silver** (~61 minutes for 2019-02 → 2026-07):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --json
