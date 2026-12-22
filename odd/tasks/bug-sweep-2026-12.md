@@ -173,3 +173,5 @@ L23 (2026-12-21): Wave 10 committed per issue: `087d14c` (#212), `aa8878b` (#262
 L24 (2026-12-21): Wave 11 spec S50 added (issue #234); delegated to one `gentle-ai-worker` subagent. Native assess `b9d67cb..HEAD`: risk `medium`, `review_due: false`, `review_due_reason: under_budget`.
 
 L25 (2026-12-21): Wave 11 committed: `a061c7c` (#234). Parent verification: `uv run pytest -q` 983 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green. All 50 open `bug` issues (#199-#267) implemented, one subagent per issue, max 5 concurrent, on `fix/bug-sweep-wave-1`. Delivery (push/PR) remains a human decision.
+
+L26 (2026-12-21): Final native assess `b9d67cb..HEAD` (--committed-only): risk `medium` (`configuration_change` on `.pre-commit-config.yaml`), `review_due: false`, `review_due_reason: under_budget`. Branch `fix/bug-sweep-wave-1` has 69 commits over `main` (`beb6368`); working tree clean. No push or PR opened.
