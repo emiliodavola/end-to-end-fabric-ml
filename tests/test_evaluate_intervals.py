@@ -65,7 +65,9 @@ CREATE TABLE gold_predictions (
     hi_85 REAL,
     lo_90 REAL,
     hi_90 REAL,
-    variant TEXT
+    variant TEXT,
+    reconciliation TEXT,
+    created_at TEXT
 )
 """
 
@@ -101,7 +103,8 @@ def _engine(tmp_path: Path) -> Engine:
                     text(
                         "INSERT INTO gold_predictions VALUES ("
                         ":origin, :series, 'hour', :h, :start_utc, :end_utc, "
-                        ":start_utc, :end_utc, 10.0, 5.0, 15.0, 4.0, 16.0, 'reconciled')"
+                        ":start_utc, :end_utc, 10.0, 5.0, 15.0, 4.0, 16.0, 'reconciled', "
+                        "'bottom_up', '2026-08-01T02:00:00')"
                     ),
                     {
                         "origin": ORIGIN,
@@ -188,11 +191,100 @@ def test_load_evaluation_frame_pushes_origin_filter_and_validates_schema(
         engine, schema="main", origin=ORIGIN
     )
     assert not frame.empty
-    assert "p.origin = ?" in statements[0]
+    assert any("p.origin = ?" in statement for statement in statements)
+    assert any("p.reconciliation = ?" in statement for statement in statements)
     with pytest.raises(ValueError):
         evaluate_intervals.load_evaluation_frame(
             engine, schema="main; DROP TABLE gold_predictions", origin=ORIGIN
         )
+
+
+def _method_engine(tmp_path: Path) -> Engine:
+    """Build a SQLite fixture with two reconciliation methods across origins.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+
+    Returns:
+        The engine.
+    """
+    engine: Engine = create_engine(f"sqlite:///{tmp_path / 'method_intervals.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(PREDICTIONS_DDL))
+        connection.execute(text(DEMAND_DDL))
+        rows: list[dict[str, Any]] = [
+            {
+                "origin": "2026-07-31 04:00:00",
+                "reconciliation": "bottom_up",
+                "created_at": "2026-07-31T05:00:00",
+                "y_hat": 99.0,
+            },
+            {
+                "origin": ORIGIN,
+                "reconciliation": "mint_ols",
+                "created_at": "2026-08-01T05:00:00",
+                "y_hat": 10.0,
+            },
+        ]
+        for row in rows:
+            for series in ("yellow", "total"):
+                for h in (0, 1):
+                    start_utc: str = f"2026-08-01 0{4 + h}:00:00"
+                    end_utc: str = f"2026-08-01 0{5 + h}:00:00"
+                    y_hat: float = float(row["y_hat"])
+                    connection.execute(
+                        text(
+                            "INSERT INTO gold_predictions ("
+                            "origin, series, level, h, target_start_utc, target_end_utc, "
+                            "target_start_local, target_end_local, y_hat, lo_85, hi_85, "
+                            "lo_90, hi_90, variant, reconciliation, created_at) VALUES ("
+                            ":origin, :series, 'hour', :h, :start_utc, :end_utc, "
+                            ":start_utc, :end_utc, :y_hat, :lo_85, :hi_85, :lo_90, :hi_90, "
+                            "'reconciled', :reconciliation, :created_at)"
+                        ),
+                        {
+                            "origin": row["origin"],
+                            "series": series,
+                            "h": h,
+                            "start_utc": start_utc,
+                            "end_utc": end_utc,
+                            "y_hat": y_hat,
+                            "lo_85": y_hat - 2.0,
+                            "hi_85": y_hat + 2.0,
+                            "lo_90": y_hat - 3.0,
+                            "hi_90": y_hat + 3.0,
+                            "reconciliation": row["reconciliation"],
+                            "created_at": row["created_at"],
+                        },
+                    )
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
+                {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 20},
+            ],
+        )
+    return engine
+
+
+def test_load_evaluation_frame_reads_only_active_reconciliation_method(
+    tmp_path: Path,
+) -> None:
+    """The evaluation reads only the active reconciliation method across origins.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    engine: Engine = _method_engine(tmp_path)
+    frame: pd.DataFrame = evaluate_intervals.load_evaluation_frame(engine, schema="main")
+    assert set(frame["origin"]) == {ORIGIN}
+    assert set(frame["y_hat"]) == {10.0}
+    assert len(frame) == 4
+    old_frame: pd.DataFrame = evaluate_intervals.load_evaluation_frame(
+        engine, schema="main", origin="2026-07-31 04:00:00"
+    )
+    assert set(old_frame["origin"]) == {"2026-07-31 04:00:00"}
+    assert set(old_frame["y_hat"]) == {99.0}
 
 
 def test_main_rejects_invalid_schema_before_connecting(
@@ -229,6 +321,7 @@ CREATE TABLE gold_predictions (
     lo_90 REAL,
     hi_90 REAL,
     variant TEXT,
+    reconciliation TEXT,
     model_uri TEXT,
     run_id TEXT,
     created_at TEXT
@@ -284,7 +377,7 @@ def _gap_engine(tmp_path: Path) -> Engine:
                     "INSERT INTO gold_predictions VALUES ("
                     ":origin, :origin_local, 'yellow', 'hour', :h, "
                     ":start_utc, :end_utc, :start_utc, :end_utc, :y_hat, "
-                    ":lo_85, :hi_85, :lo_90, :hi_90, 'reconciled', "
+                    ":lo_85, :hi_85, :lo_90, :hi_90, 'reconciled', 'bottom_up', "
                     "'models:/demand/Production', 'run-1', '2026-08-01T02:00:00')"
                 ),
                 {

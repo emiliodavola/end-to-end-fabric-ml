@@ -3374,6 +3374,7 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
                 "reconciled",
                 "reconciled",
             ],
+            "reconciliation": ["bottom_up"] * 6,
             "target_start_utc": [
                 old_time,
                 cutoff + timedelta(hours=1),
@@ -3399,6 +3400,7 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
         table="gold_predictions",
         lookback_days=35,
         data_through=max_time,
+        reconciliation="bottom_up",
     )
     assert loaded.cutoff == cutoff
     predictions: pd.DataFrame = loaded.predictions
@@ -3412,6 +3414,7 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
     assert "variant = 'reconciled'" in calls[0][1]
     filter_clauses: list[str] = split_conditions(calls[1][1])
     assert any("series IN" in clause for clause in filter_clauses)
+    assert "reconciliation = 'bottom_up'" in filter_clauses
     assert any(
         "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
     )
@@ -3430,6 +3433,7 @@ def test_load_monitoring_predictions_anchors_cutoff_to_data_through() -> None:
             "series": ["yellow", "yellow", "yellow"],
             "level": ["hour", "hour", "hour"],
             "variant": ["reconciled", "reconciled", "reconciled"],
+            "reconciliation": ["bottom_up", "bottom_up", "bottom_up"],
             "target_start_utc": [old_time, kept_time, horizon_end],
             "origin": [data_through, data_through, data_through],
             "y_hat": [1.0, 2.0, 3.0],
@@ -3441,15 +3445,46 @@ def test_load_monitoring_predictions_anchors_cutoff_to_data_through() -> None:
         table="gold_predictions",
         lookback_days=35,
         data_through=data_through,
+        reconciliation="bottom_up",
     )
     assert loaded.cutoff == data_through - timedelta(days=35)
     predictions: pd.DataFrame = loaded.predictions
     assert predictions["ds"].tolist() == [kept_time, horizon_end]
     assert predictions["y_hat"].tolist() == [2.0, 3.0]
     filter_clauses: list[str] = split_conditions(spark.read.calls[1][1])
+    assert "reconciliation = 'bottom_up'" in filter_clauses
     assert any(
         "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
     )
+
+
+def test_load_monitoring_predictions_reads_only_active_reconciliation_method() -> None:
+    """Monitoring keeps only rows written with the active reconciliation method."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    kept_time: pd.Timestamp = data_through - timedelta(days=1)
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow"],
+            "level": ["hour", "hour"],
+            "variant": ["reconciled", "reconciled"],
+            "reconciliation": ["bottom_up", "mint_ols"],
+            "target_start_utc": [kept_time, kept_time],
+            "origin": [data_through, data_through],
+            "y_hat": [2.0, 3.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_predictions": frame})
+    loaded: Any = load_monitoring_predictions(
+        spark,
+        table="gold_predictions",
+        lookback_days=35,
+        data_through=data_through,
+        reconciliation="bottom_up",
+    )
+    predictions: pd.DataFrame = loaded.predictions
+    assert predictions["y_hat"].tolist() == [2.0]
+    filter_clauses: list[str] = split_conditions(spark.read.calls[1][1])
+    assert "reconciliation = 'bottom_up'" in filter_clauses
 
 
 def test_load_monitoring_data_through_reads_latest_finalized_hour() -> None:
@@ -3499,6 +3534,7 @@ def test_run_monitor_forecast_anchors_lookback_to_finalized_actuals(tmp_path: Pa
             "series": "yellow",
             "level": "hour",
             "variant": "reconciled",
+            "reconciliation": "bottom_up",
             "target_start_utc": prediction_times,
             "origin": data_through,
             "y_hat": [100.0] * len(prediction_times),
@@ -3520,7 +3556,13 @@ def test_run_monitor_forecast_anchors_lookback_to_finalized_actuals(tmp_path: Pa
     summary_path: Path = tmp_path / "train_summary.json"
     write_summary_json(
         str(summary_path),
-        {"champion": {"registered_version": "5", "model_uri": "models:/demand/5"}},
+        {
+            "champion": {
+                "registered_version": "5",
+                "model_uri": "models:/demand/5",
+                "reconciliation": "bottom_up",
+            }
+        },
     )
     summary: dict[str, Any] = run_monitor_forecast(
         spark,
@@ -3546,6 +3588,7 @@ def test_run_monitor_forecast_anchors_lookback_to_finalized_actuals(tmp_path: Pa
     ]
     assert len(prediction_filters) == 1
     assert f"TIMESTAMP '{cutoff.strftime('%Y-%m-%d %H:%M:%S')}'" in prediction_filters[0]
+    assert "reconciliation = 'bottom_up'" in split_conditions(prediction_filters[0])
     assert summary["status"] == "ok"
     assert summary["windows"] == 36
     written: pd.DataFrame = spark.writes[0]["rows"]
@@ -4039,8 +4082,24 @@ def test_serving_identity_and_missing_summary(tmp_path: Path) -> None:
     assert load_serving_identity(str(path)) == serving_identity({})
     write_summary_json(
         str(path),
-        {"champion": {"registered_version": 6, "model_uri": "models:/demand/6"}},
+        {
+            "champion": {
+                "registered_version": 6,
+                "model_uri": "models:/demand/6",
+                "reconciliation": "mint_ols",
+            }
+        },
     )
     identity: Any = load_serving_identity(str(path))
     assert identity.registered_version == "6"
     assert identity.model_uri == "models:/demand/6"
+    assert identity.reconciliation == "mint_ols"
+    write_summary_json(
+        str(path),
+        {
+            "reconciliation": "bottom_up",
+            "champion": {"registered_version": 7, "model_uri": "models:/demand/7"},
+        },
+    )
+    legacy: Any = load_serving_identity(str(path))
+    assert legacy.reconciliation == "bottom_up"

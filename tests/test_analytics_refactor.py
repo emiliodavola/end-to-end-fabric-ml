@@ -966,7 +966,7 @@ def test_write_predictions_deletes_existing_origin_and_appends() -> None:
     write_predictions(existing, predictions, origin, "mint_ols", table="gold_predictions")
     expected_delete: str = (
         "DELETE FROM gold_predictions WHERE origin = TIMESTAMP '2026-08-01 12:00:00' "
-        "AND variant = 'reconciled' AND reconciliation = 'mint_ols'"
+        "AND variant = 'reconciled'"
     )
     assert existing.queries == [expected_delete]
     record: dict[str, Any] = existing.writes[0]
@@ -981,6 +981,31 @@ def test_write_predictions_deletes_existing_origin_and_appends() -> None:
     assert fresh_record["mode"] is None
     assert fresh_record["table"] == "gold_predictions"
     assert fresh_record["partition_by"] == ("origin_date_local", "origin_hour_local")
+
+
+def test_write_predictions_reissue_replaces_previous_reconciliation_method() -> None:
+    """Reissuing an origin with a new method removes every reconciled method for it."""
+    existing: FakeSpark = FakeSpark({"gold_predictions": pd.DataFrame({"origin": ["old"]})})
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"],
+            "origin": [pd.Timestamp("2026-08-01 12:00", tz="UTC")],
+            "origin_date_local": ["2026-08-01"],
+            "origin_hour_local": [8],
+            "variant": ["reconciled"],
+            "reconciliation": ["mint_ols"],
+        }
+    )
+    origin: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    write_predictions(existing, predictions, origin, "mint_ols", table="gold_predictions")
+    assert existing.queries == [
+        "DELETE FROM gold_predictions WHERE origin = TIMESTAMP '2026-08-01 12:00:00' "
+        "AND variant = 'reconciled'"
+    ]
+    assert "reconciliation" not in existing.queries[0]
+    record: dict[str, Any] = existing.writes[0]
+    assert record["mode"] == "append"
+    assert record["rows"]["reconciliation"].tolist() == ["mint_ols"]
 
 
 def test_read_replay_clock_reads_mode_and_handles_missing_table() -> None:

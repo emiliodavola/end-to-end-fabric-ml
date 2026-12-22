@@ -579,10 +579,13 @@ class ServingIdentity:
     Attributes:
         registered_version: Registered champion version as a string.
         model_uri: Physical model URI.
+        reconciliation: Active reconciliation method, or an empty string when
+            the training summary does not record one.
     """
 
     registered_version: str
     model_uri: str
+    reconciliation: str = ""
 
 
 @dataclass(frozen=True)
@@ -1939,7 +1942,7 @@ def serving_identity(summary: Mapping[str, Any]) -> ServingIdentity:
         summary: Training summary mapping.
 
     Returns:
-        The registered version and model URI.
+        The registered version, model URI and active reconciliation method.
     """
     champion: Any = summary.get("champion") or {}
     if not isinstance(champion, Mapping):
@@ -1947,6 +1950,7 @@ def serving_identity(summary: Mapping[str, Any]) -> ServingIdentity:
     return ServingIdentity(
         registered_version=str(champion.get("registered_version") or ""),
         model_uri=str(champion.get("model_uri") or ""),
+        reconciliation=str(champion.get("reconciliation") or summary.get("reconciliation") or ""),
     )
 
 
@@ -2003,6 +2007,7 @@ def load_monitoring_predictions(
     table: str,
     lookback_days: int,
     data_through: pd.Timestamp | None,
+    reconciliation: str,
     services: Sequence[str] = SERVICES,
 ) -> LoadedPredictions:
     """Load hourly reconciled predictions with the lookback cutoff in Spark.
@@ -2010,9 +2015,10 @@ def load_monitoring_predictions(
     The cutoff is anchored to the latest finalized actual hour (``data_through``)
     instead of the maximum predicted target, so a full future forecast horizon
     does not shorten the realized lookback window. The Spark filter applies the
-    level/variant predicates, the required series list and the
-    ``target_start_utc >= data_through - lookback_days`` cutoff; only the four
-    prediction columns are collected before latest-origin selection.
+    level/variant predicates, the active reconciliation method, the required
+    series list and the ``target_start_utc >= data_through - lookback_days``
+    cutoff; only the four prediction columns are collected before latest-origin
+    selection.
 
     Args:
         spark: Spark session adapter.
@@ -2020,6 +2026,8 @@ def load_monitoring_predictions(
         lookback_days: Lookback window in days.
         data_through: Latest finalized actual hour in UTC used to anchor the
             cutoff; ``None`` when no finalized actual hour is available.
+        reconciliation: Active reconciliation method; rows written with another
+            method are excluded so monitoring never mixes methods.
         services: Channel series identifiers.
 
     Returns:
@@ -2037,7 +2045,8 @@ def load_monitoring_predictions(
     base: Any = spark.read.table(table).where("level = 'hour' AND variant = 'reconciled'")
     services_sql: str = ", ".join(sql_literal(service) for service in services)
     predicate: str = (
-        f"series IN ({services_sql}) AND target_start_utc >= TIMESTAMP '{sql_timestamp(cutoff)}'"
+        f"series IN ({services_sql}) AND reconciliation = {sql_literal(reconciliation)} "
+        f"AND target_start_utc >= TIMESTAMP '{sql_timestamp(cutoff)}'"
     )
     frame: pd.DataFrame = base.filter(predicate).select(*MONITORING_PREDICTION_COLUMNS).toPandas()
     if frame.empty:
@@ -2689,6 +2698,7 @@ def run_monitor_forecast(
             table=predictions_table,
             lookback_days=lookback_days,
             data_through=data_through,
+            reconciliation=identity.reconciliation,
         )
         predictions: pd.DataFrame = loaded_predictions.predictions
         actuals: pd.DataFrame = load_monitoring_actuals(

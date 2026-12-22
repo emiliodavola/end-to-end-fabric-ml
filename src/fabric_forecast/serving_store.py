@@ -324,11 +324,16 @@ def write_predictions(
 ) -> None:
     """Delete and insert one origin's reconciled rows, partitioned by local date/hour.
 
+    Reissuing an origin replaces every reconciled method for that origin so a
+    method switch cannot leave the previous method's rows behind. Base variant
+    rows are untouched.
+
     Args:
         spark: Spark session adapter.
         predictions: Validated ``gold_predictions`` rows.
         origin: Issuance hour.
-        reconciliation: Reconciliation method selected at training time.
+        reconciliation: Reconciliation method selected at training time; kept for
+            caller compatibility because the delete is method-agnostic.
         table: Predictions table name.
     """
     origin_sql: str = origin.strftime("%Y-%m-%d %H:%M:%S")
@@ -338,8 +343,7 @@ def write_predictions(
         frame.write.format("delta").partitionBy(*partitions).saveAsTable(table)
         return
     spark.sql(
-        f"DELETE FROM {table} WHERE origin = TIMESTAMP '{origin_sql}' "
-        f"AND variant = 'reconciled' AND reconciliation = '{reconciliation}'"
+        f"DELETE FROM {table} WHERE origin = TIMESTAMP '{origin_sql}' AND variant = 'reconciled'"
     )
     frame.write.mode("append").format("delta").partitionBy(*partitions).saveAsTable(table)
 
