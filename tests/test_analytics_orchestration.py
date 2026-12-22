@@ -16,11 +16,18 @@ import pandas as pd
 import pytest
 
 from fabric_forecast.config import ForecastConfig, SplitScheme, load_forecast_config
+from fabric_forecast.horizon import ForecastOrigin
+from fabric_forecast.job import run_hourly_job
 from fabric_forecast.monitoring import AlertPolicy, attach_lag7_baseline
 from fabric_forecast.orchestration import (
     INTERVAL_RESIDUAL_SERVING_COLUMNS,
+    BaselineResult,
+    ChampionFit,
+    HoldoutResult,
     IntervalArtifactsResult,
     IntervalCalibration,
+    RegistrationResult,
+    SelectionResult,
     apply_promotion_guard,
     build_baseline_rows,
     build_failure_summary,
@@ -37,13 +44,17 @@ from fabric_forecast.orchestration import (
     load_interval_residuals,
     load_monitoring_actuals,
     load_monitoring_baseline,
+    load_monitoring_data_through,
     load_monitoring_predictions,
     load_serving_calibration,
     load_serving_identity,
     load_summary_json,
+    monitoring_windows,
     persist_interval_artifacts,
     register_champion,
+    run_monitor_forecast,
     run_selection,
+    run_train_forecast,
     select_serving_configuration,
     serving_identity,
     write_baseline_table,
@@ -51,7 +62,9 @@ from fabric_forecast.orchestration import (
     write_summary_json,
 )
 from fabric_forecast.reconcile import SERVICES, cross_sectional_frame
+from fabric_forecast.select import evaluate_reconciliation_levels
 from fabric_forecast.series import filter_for_metrics
+from fabric_forecast.train import reconcile_validation_predictions, window_frame
 from fabric_forecast.watermark import Watermark
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -901,6 +914,25 @@ def make_champion(family: str) -> Any:
     return SimpleNamespace(models_={f"{family}_model": object()})
 
 
+def configured_metric_config() -> ForecastConfig:
+    """Build a compact config with a non-default selection objective.
+
+    Returns:
+        A configuration whose selection scores WAPE across the day level with
+        MINT OLS reconciliation.
+    """
+    base: ForecastConfig = small_config()
+    return replace(
+        base,
+        selection=replace(
+            base.selection,
+            primary_metric="wape",
+            levels=("day",),
+            reconciliation=("mint_ols",),
+        ),
+    )
+
+
 def test_load_interval_residuals_filters_and_prunes_before_collection() -> None:
     """Serving residuals are filtered by version/method and pruned before ``toPandas``."""
     frame: pd.DataFrame = pd.DataFrame(
@@ -1172,11 +1204,58 @@ def test_run_selection_ranks_the_lower_error_family() -> None:
     assert list(result.report["family"]) == ["good", "bad"]
 
 
-def test_fit_champion_uses_the_weekly_lag_candidate_when_better() -> None:
-    """The weekly-lag candidate is fitted on train+val only when it wins."""
-    config: ForecastConfig = small_config()
+def test_fit_champion_uses_the_weekly_lag_candidate_when_better(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The candidate wins on the configured selection score even when base MASE loses.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    config: ForecastConfig = configured_metric_config()
     raw_series: pd.DataFrame = hourly_channel_frame()
+    val_frame: pd.DataFrame = (
+        filter_for_metrics(window_frame(config.splits["A"], raw_series, "val"))
+        .loc[:, ["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
     calls: list[str] = []
+    recorded: dict[str, Any] = {}
+    real_evaluate: Any = evaluate_reconciliation_levels
+    real_reconcile: Any = reconcile_validation_predictions
+
+    def recording_evaluate(*args: Any, **kwargs: Any) -> dict[str, float]:
+        """Record the configured selection objective and delegate.
+
+        Args:
+            *args: Positional arguments of the scoring call.
+            **kwargs: Keyword arguments of the scoring call.
+
+        Returns:
+            The real selection metrics.
+        """
+        recorded["evaluate_kwargs"] = dict(kwargs)
+        return real_evaluate(*args, **kwargs)
+
+    def recording_reconcile(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Record the reconciliation method and delegate.
+
+        Args:
+            *args: Positional arguments of the reconciliation call.
+            **kwargs: Keyword arguments of the reconciliation call.
+
+        Returns:
+            The real reconciled predictions.
+        """
+        recorded["reconcile_method"] = kwargs.get("method")
+        return real_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.evaluate_reconciliation_levels", recording_evaluate
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.reconcile_validation_predictions", recording_reconcile
+    )
 
     def fit_final_fn(
         train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
@@ -1196,63 +1275,63 @@ def test_fit_champion_uses_the_weekly_lag_candidate_when_better() -> None:
         calls.append("final")
         return make_champion("model")
 
-    def fit_candidate_fn(train: pd.DataFrame, config_arg: ForecastConfig, estimator: Any) -> Any:
-        """Return a weekly-lag candidate and record the fit frame size.
+    def fit_candidate_fn(
+        train: pd.DataFrame,
+        config_arg: ForecastConfig,
+        estimator: Any,
+        *,
+        budget: Any | None = None,
+    ) -> Any:
+        """Return a calibrated weekly-lag candidate and record the fit frame size.
 
         Args:
             train: Candidate training rows.
             config_arg: Forecast configuration.
             estimator: Estimator cloned from the champion.
+            budget: Tuning budget.
 
         Returns:
-            A fake weekly-lag champion.
+            A fake weekly-lag forecast over the validation window.
         """
-        del config_arg, estimator
+        del config_arg, estimator, budget
         calls.append(f"candidate:{len(train)}")
-        return SimpleNamespace(models_={"weekly_lag": object()})
-
-    def evaluate_base_fn(
-        forecast: Any,
-        actuals: pd.DataFrame,
-        train: pd.DataFrame,
-        *,
-        model_name: str,
-    ) -> dict[str, float]:
-        """Return a winning MASE for the candidate.
-
-        Args:
-            forecast: Candidate forecast.
-            actuals: Validation rows.
-            train: Training rows.
-            model_name: Model column name.
-
-        Returns:
-            Candidate metrics.
-        """
-        del forecast, actuals, train, model_name
-        return {"mase_mean": 1.0}
+        return FakeFittedForecast(val_frame, "weekly_lag", 1.0)
 
     result: Any = fit_champion(
         raw_series,
         config,
         config.tuning["smoke"],
-        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "mint_ols",
+            "mase_mean": 0.0,
+            "selection_score": 1.0,
+        },
         best_selected={"mlf_init_params": {"lags": [24]}},
         fit_final_fn=fit_final_fn,
         fit_candidate_fn=fit_candidate_fn,
-        evaluate_base_fn=evaluate_base_fn,
     )
     assert result.candidate_used is True
     assert result.weekly is True
     assert result.champion_name == "weekly_lag"
     assert calls[0] == "final"
     assert len([call for call in calls if call.startswith("candidate:")]) == 2
+    assert recorded["evaluate_kwargs"]["primary_metric"] == "wape"
+    assert recorded["evaluate_kwargs"]["levels"] == ("day",)
+    assert recorded["reconcile_method"] == "mint_ols"
 
 
 def test_fit_champion_keeps_the_selected_champion_when_candidate_is_worse() -> None:
-    """A worse weekly-lag candidate leaves the selected champion untouched."""
-    config: ForecastConfig = small_config()
+    """The candidate loses on the configured selection score even when base MASE wins."""
+    config: ForecastConfig = configured_metric_config()
     raw_series: pd.DataFrame = hourly_channel_frame()
+    val_frame: pd.DataFrame = (
+        filter_for_metrics(window_frame(config.splits["A"], raw_series, "val"))
+        .loc[:, ["unique_id", "ds", "y"]]
+        .reset_index(drop=True)
+    )
+    calls: list[str] = []
 
     def fit_final_fn(
         train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
@@ -1269,56 +1348,51 @@ def test_fit_champion_keeps_the_selected_champion_when_candidate_is_worse() -> N
             A fake champion.
         """
         del train_and_val, config_arg, budget, kwargs
+        calls.append("final")
         return make_champion("model")
 
-    def fit_candidate_fn(train: pd.DataFrame, config_arg: ForecastConfig, estimator: Any) -> Any:
-        """Return a weekly-lag candidate.
+    def fit_candidate_fn(
+        train: pd.DataFrame,
+        config_arg: ForecastConfig,
+        estimator: Any,
+        *,
+        budget: Any | None = None,
+    ) -> Any:
+        """Return a weekly-lag candidate over the validation window.
 
         Args:
             train: Candidate training rows.
             config_arg: Forecast configuration.
             estimator: Estimator cloned from the champion.
+            budget: Tuning budget.
 
         Returns:
-            A fake weekly-lag champion.
+            A fake weekly-lag forecast over the validation window.
         """
-        del train, config_arg, estimator
-        return SimpleNamespace(models_={"weekly_lag": object()})
-
-    def evaluate_base_fn(
-        forecast: Any,
-        actuals: pd.DataFrame,
-        train: pd.DataFrame,
-        *,
-        model_name: str,
-    ) -> dict[str, float]:
-        """Return a losing MASE for the candidate.
-
-        Args:
-            forecast: Candidate forecast.
-            actuals: Validation rows.
-            train: Training rows.
-            model_name: Model column name.
-
-        Returns:
-            Candidate metrics.
-        """
-        del forecast, actuals, train, model_name
-        return {"mase_mean": 5.0}
+        del config_arg, estimator, budget
+        calls.append(f"candidate:{len(train)}")
+        return FakeFittedForecast(val_frame, "weekly_lag", 5.0)
 
     result: Any = fit_champion(
         raw_series,
         config,
         config.tuning["smoke"],
-        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "mint_ols",
+            "mase_mean": 1e9,
+            "selection_score": 0.0,
+        },
         best_selected={"mlf_init_params": {"lags": [24]}},
         fit_final_fn=fit_final_fn,
         fit_candidate_fn=fit_candidate_fn,
-        evaluate_base_fn=evaluate_base_fn,
     )
     assert result.candidate_used is False
     assert result.weekly is False
     assert result.champion_name == "model_model"
+    assert calls[0] == "final"
+    assert len([call for call in calls if call.startswith("candidate:")]) == 1
 
 
 def test_register_champion_logs_and_resolves_the_version(
@@ -1600,6 +1674,412 @@ def test_evaluate_august_holdout_runs_the_walk_forward() -> None:
     assert logger.runs[-1]["metrics"]["august_mase_mean"] == 0.5
 
 
+def test_fit_champion_carries_dst_flags_while_model_inputs_stay_imputed() -> None:
+    """The refit keeps imputed inputs and carries DST flags for later filtering."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    flagged_ds: pd.Timestamp = pd.Timestamp("2026-01-15 12:00", tz="UTC")
+    mask: pd.Series = (raw_series["unique_id"] == "yellow") & (raw_series["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    raw_series.loc[mask, "y"] = 0.0
+    raw_series.loc[mask, "is_dst_missing"] = True
+    raw_series.loc[mask, "is_dst_fold"] = True
+    captured: dict[str, pd.DataFrame] = {}
+
+    def fit_final_fn(
+        train_and_val: pd.DataFrame, config_arg: ForecastConfig, budget: Any, **kwargs: Any
+    ) -> Any:
+        """Capture the model input frame and return a fake champion.
+
+        Args:
+            train_and_val: Refit rows.
+            config_arg: Forecast configuration.
+            budget: Tuning budget.
+            kwargs: Selection keywords.
+
+        Returns:
+            A fake champion.
+        """
+        del config_arg, budget, kwargs
+        captured["fit"] = train_and_val.copy()
+        return make_champion("model")
+
+    result: Any = fit_champion(
+        raw_series,
+        config,
+        config.tuning["smoke"],
+        best={"scheme": "A", "family": "good", "mase_mean": 2.0},
+        best_selected={"mlf_init_params": {"lags": [24, 168]}},
+        fit_final_fn=fit_final_fn,
+    )
+    fit_input: pd.DataFrame = captured["fit"]
+    assert list(fit_input.columns) == ["unique_id", "ds", "y"]
+    fit_row: pd.DataFrame = fit_input.loc[
+        (fit_input["unique_id"] == "yellow") & (fit_input["ds"] == flagged_ds)
+    ]
+    assert float(fit_row["y"].iloc[0]) > 0.0
+    assert {"is_dst_missing", "is_dst_fold"} <= set(result.train_and_val.columns)
+    carried: pd.DataFrame = result.train_and_val.loc[
+        (result.train_and_val["unique_id"] == "yellow") & (result.train_and_val["ds"] == flagged_ds)
+    ]
+    assert bool(carried["is_dst_missing"].iloc[0]) is True
+    assert bool(carried["is_dst_fold"].iloc[0]) is True
+    assert float(carried["y"].iloc[0]) == float(fit_row["y"].iloc[0])
+
+
+def test_evaluate_august_holdout_carries_dst_flags_to_the_walk_forward() -> None:
+    """The August frame carries flags and imputed values while actuals stay observed."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    flagged_ds: pd.Timestamp = pd.Timestamp("2026-03-10 12:00", tz="UTC")
+    mask: pd.Series = (raw_series["unique_id"] == "yellow") & (raw_series["ds"] == flagged_ds)
+    assert int(mask.sum()) == 1
+    raw_series.loc[mask, "y"] = 0.0
+    raw_series.loc[mask, "is_dst_missing"] = True
+    baseline_source: pd.DataFrame = pd.DataFrame({"series": [], "ds": [], "y_lag7": []})
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    flavor: FakeFlavor = FakeFlavor()
+    captured: dict[str, pd.DataFrame] = {}
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Capture the August frame and return fixed metrics.
+
+        Args:
+            model: Champion model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result object.
+        """
+        del model, frame, config_arg, model_name
+        captured["august"] = august.copy()
+        return SimpleNamespace(
+            predictions=pd.DataFrame(
+                {
+                    "unique_id": ["yellow"],
+                    "ds": [pd.Timestamp("2026-03-02", tz="UTC")],
+                    "y": [1.0],
+                    "y_hat": [1.1],
+                }
+            ),
+            metrics={"august_mase_mean": 0.5},
+        )
+
+    def monitoring_windows_fn(
+        predictions: pd.DataFrame,
+        actuals: pd.DataFrame,
+        baseline_source_frame: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Capture the actuals and return one synthetic complete window.
+
+        Args:
+            predictions: Walk-forward predictions.
+            actuals: Realized rows.
+            baseline_source_frame: Lag-7 baseline history.
+
+        Returns:
+            A window frame accepted by ``aggregate_r_k``.
+        """
+        del predictions, baseline_source_frame
+        captured["actuals"] = actuals.copy()
+        return pd.DataFrame(
+            {
+                "series": ["yellow"],
+                "level": ["hour"],
+                "window_start": [pd.Timestamp("2026-03-02", tz="UTC")],
+                "hours": [24],
+                "actual": [100.0],
+                "predicted": [90.0],
+                "baseline": [110.0],
+                "r_k": [0.8],
+                "complete": [True],
+            }
+        )
+
+    holdout: Any = evaluate_august_holdout(
+        raw_series,
+        train_and_val,
+        baseline_source,
+        config,
+        make_champion("model"),
+        champion_name="model_model",
+        scheme_name="A",
+        best_scheme_name="A",
+        best_family="good",
+        candidate_uri="models:/demand/5",
+        serving_block={},
+        version=5,
+        logger=logger,
+        client=client,
+        flavor=flavor,
+        registered_model="demand",
+        walk_forward_fn=walk_forward_fn,
+        monitoring_windows_fn=monitoring_windows_fn,
+    )
+    assert holdout.holdout_available is True
+    august: pd.DataFrame = captured["august"]
+    assert {"is_dst_missing", "is_dst_fold"} <= set(august.columns)
+    august_row: pd.DataFrame = august.loc[
+        (august["unique_id"] == "yellow") & (august["ds"] == flagged_ds)
+    ]
+    assert bool(august_row["is_dst_missing"].iloc[0]) is True
+    assert float(august_row["y"].iloc[0]) > 0.0
+    actuals: pd.DataFrame = captured["actuals"]
+    assert list(actuals.columns) == ["unique_id", "ds", "y"]
+    assert not bool(((actuals["unique_id"] == "yellow") & (actuals["ds"] == flagged_ds)).any())
+
+
+def august_baseline_source(raw_series: pd.DataFrame) -> pd.DataFrame:
+    """Build the lag-7 baseline source used by the August monitoring windows.
+
+    Args:
+        raw_series: Full hourly channel frame with ``unique_id``, ``ds`` and ``y``.
+
+    Returns:
+        Cross-sectional history with ``series``, ``ds`` and ``y_lag7``.
+    """
+    history: pd.DataFrame = filter_for_metrics(raw_series)
+    history = cross_sectional_frame(
+        history.loc[:, ["unique_id", "ds", "y"]], value_cols=("y",)
+    ).rename(columns={"unique_id": "series"})
+    return attach_lag7_baseline(history)
+
+
+def test_evaluate_august_holdout_promotes_with_numeric_dm_pvalue() -> None:
+    """A challenger beating the champion by margin gets a numeric DM p-value and promotes."""
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    serving_uri: str = "models:/demand/4"
+    serving_model: Any = SimpleNamespace(models_={"serving_model": object()})
+    flavor: FakeFlavor = FakeFlavor(loaded_models={serving_uri: serving_model})
+    offsets: dict[str, float] = {"model_model": 1.0, "serving_model": 10.0}
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Return offset predictions on the realized August frame.
+
+        Args:
+            model: Fitted model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result with predictions and metrics.
+        """
+        del model, frame, config_arg
+        predictions: pd.DataFrame = august.loc[:, ["unique_id", "ds", "y"]].copy()
+        predictions["y_hat"] = predictions["y"] + offsets[model_name]
+        return SimpleNamespace(predictions=predictions, metrics={"august_mase_mean": 0.5})
+
+    holdout: Any = evaluate_august_holdout(
+        raw_series,
+        train_and_val,
+        baseline_source,
+        config,
+        make_champion("model"),
+        champion_name="model_model",
+        scheme_name="A",
+        best_scheme_name="A",
+        best_family="good",
+        candidate_uri="models:/demand/5",
+        serving_block={"model_uri": serving_uri, "registered_version": 4},
+        version=5,
+        logger=logger,
+        client=client,
+        flavor=flavor,
+        registered_model="demand",
+        walk_forward_fn=walk_forward_fn,
+    )
+    assert holdout.holdout_available is True
+    assert holdout.challenger_r is not None
+    assert holdout.champion_r is not None
+    assert holdout.challenger_r < 0.8 * holdout.champion_r
+    assert holdout.dm_pvalue is not None
+    assert isinstance(holdout.dm_pvalue, float)
+    assert holdout.dm_pvalue < 0.05
+    assert flavor.loaded_uris == [serving_uri]
+    assert not any(key == "champion_guard_error" for _, key, _ in client.tags)
+    now: datetime = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    outcome: Any = apply_promotion_guard(
+        previous_summary={
+            "champion": {"model_uri": serving_uri, "registered_version": 4},
+            "promotion": {"promoted_at": "2026-01-01T00:00:00+00:00"},
+        },
+        candidate_block={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "bottom_up",
+            "selected_configuration": {},
+            "final_refit_source": "selected_configuration",
+            "model": "model_model",
+            "weekly_lag": True,
+            "candidate_used": False,
+            "model_uri": "models:/demand/5",
+            "registered_version": 5,
+            "run_id": "run-1",
+            "val_r": 0.8,
+        },
+        candidate_uri="models:/demand/5",
+        challenger_r=holdout.challenger_r,
+        champion_r=holdout.champion_r,
+        dm_pvalue=holdout.dm_pvalue,
+        interval_gates={"passed": True},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.decision.reason == "promoted"
+    assert outcome.promotion["dm_pvalue"] is not None
+    assert float(outcome.promotion["dm_pvalue"]) == holdout.dm_pvalue
+    assert client.aliases == [("demand", "champion", 5)]
+
+
+def test_evaluate_august_holdout_surfaces_guard_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A guard computation error is tagged and propagated instead of retaining silently.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    config: ForecastConfig = small_config()
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    train_and_val: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") <= "2026-02"
+    ].copy()
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    logger: FakeLogger = FakeLogger()
+    client: FakeClient = FakeClient()
+    serving_uri: str = "models:/demand/4"
+    serving_model: Any = SimpleNamespace(models_={"serving_model": object()})
+    flavor: FakeFlavor = FakeFlavor(loaded_models={serving_uri: serving_model})
+
+    def walk_forward_fn(
+        model: Any,
+        frame: pd.DataFrame,
+        august: pd.DataFrame,
+        config_arg: ForecastConfig,
+        *,
+        model_name: str,
+    ) -> Any:
+        """Return predictions on the realized August frame.
+
+        Args:
+            model: Fitted model.
+            frame: Train+val rows.
+            august: Realized August rows.
+            config_arg: Forecast configuration.
+            model_name: Model column name.
+
+        Returns:
+            A walk-forward result with predictions and metrics.
+        """
+        del model, frame, config_arg, model_name
+        predictions: pd.DataFrame = august.loc[:, ["unique_id", "ds", "y"]].copy()
+        predictions["y_hat"] = predictions["y"] + 1.0
+        return SimpleNamespace(predictions=predictions, metrics={"august_mase_mean": 0.5})
+
+    def failing_losses(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Raise a synthetic guard computation failure.
+
+        Args:
+            *args: Positional loss arguments.
+            **kwargs: Keyword loss arguments.
+
+        Returns:
+            Never returns; the function always raises.
+
+        Raises:
+            RuntimeError: Always, to prove guard failures propagate.
+        """
+        del args, kwargs
+        raise RuntimeError("loss computation failed")
+
+    monkeypatch.setattr("fabric_forecast.orchestration.window_mean_absolute_error", failing_losses)
+    with pytest.raises(RuntimeError, match="loss computation failed"):
+        evaluate_august_holdout(
+            raw_series,
+            train_and_val,
+            baseline_source,
+            config,
+            make_champion("model"),
+            champion_name="model_model",
+            scheme_name="A",
+            best_scheme_name="A",
+            best_family="good",
+            candidate_uri="models:/demand/5",
+            serving_block={"model_uri": serving_uri, "registered_version": 4},
+            version=5,
+            logger=logger,
+            client=client,
+            flavor=flavor,
+            registered_model="demand",
+            walk_forward_fn=walk_forward_fn,
+        )
+    assert (5, "champion_guard_error", "loss computation failed") in client.tags
+
+
+def test_monitoring_windows_keeps_complete_relative_error_windows() -> None:
+    """The shared monitoring window builder still emits complete R_k windows."""
+    raw_series: pd.DataFrame = hourly_channel_frame()
+    august_actuals: pd.DataFrame = raw_series.loc[
+        raw_series["ds"].dt.strftime("%Y-%m") == "2026-03", ["unique_id", "ds", "y"]
+    ].copy()
+    predictions: pd.DataFrame = august_actuals.loc[:, ["unique_id", "ds"]].assign(
+        y_hat=august_actuals["y"] + 1.0
+    )
+    baseline_source: pd.DataFrame = august_baseline_source(raw_series)
+    windows: pd.DataFrame = monitoring_windows(predictions, august_actuals, baseline_source)
+    assert list(windows.columns) == [
+        "series",
+        "level",
+        "window_start",
+        "hours",
+        "actual",
+        "predicted",
+        "baseline",
+        "r_k",
+        "complete",
+    ]
+    complete: pd.DataFrame = windows.loc[windows["complete"].astype(bool)]
+    assert not complete.empty
+    assert set(complete["series"]) == {"total", *SERVICES}
+    assert bool((complete["hours"] == 24).all())
+    assert bool((complete["r_k"] > 0.0).all())
+
+
 def test_apply_promotion_guard_promotes_and_archives_the_previous_champion() -> None:
     """A winning challenger becomes the champion alias and archives the old version."""
     now: datetime = datetime(2026, 9, 1, 12, tzinfo=UTC)
@@ -1771,7 +2251,60 @@ def test_apply_promotion_guard_bootstrap_retains_without_summary() -> None:
     )
     assert outcome.decision.action == "retain"
     assert outcome.decision.reason == "production-without-summary"
-    assert outcome.champion_block["registered_version"] == 5
+    assert outcome.champion_block == {}
+    selected: Any = select_serving_configuration(
+        {"champion": outcome.champion_block},
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selected.model_uri == "models:/demand/Production"
+    assert selected.reconciliation == "bottom_up"
+    assert selected.serving_version == ""
+    assert selected.interval_method == "legacy"
+
+
+def test_apply_promotion_guard_bootstrap_promotes_and_records_candidate() -> None:
+    """Bootstrap promotion records candidate metadata as the serving champion."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient(production_exists=False)
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {"lags": [24, 168]},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary={},
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.5,
+        champion_r=0.9,
+        dm_pvalue=0.01,
+        interval_gates=None,
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.decision.reason == "bootstrap"
+    assert outcome.alias_supported is True
+    assert client.aliases == [("demand", "champion", 5)]
+    assert outcome.champion_block == {
+        **candidate_block,
+        "model_uri": "models:/demand@champion",
+        "alias_supported": True,
+    }
 
 
 def test_build_interval_calibration_wires_smoke_origins(
@@ -2034,6 +2567,796 @@ def test_build_training_summary_keeps_the_documented_keys() -> None:
     assert summary["finished_at"] == finished.isoformat()
 
 
+SERVING_ORIGIN: ForecastOrigin = ForecastOrigin(issuance_hour=datetime(2026, 8, 1, 12, tzinfo=UTC))
+
+
+class RetainedChampion:
+    """Minimal fitted model used by the retained-candidate serving tests."""
+
+    def __init__(self) -> None:
+        """Declare one fitted model column."""
+        self.models_: dict[str, object] = {"champion": object()}
+
+    def predict(self, h: int, level: list[int] | None = None) -> pd.DataFrame:
+        """Predict ``h`` hourly rows per channel from ``SERVING_ORIGIN``.
+
+        Args:
+            h: Number of raw steps to predict.
+            level: Interval levels, ignored by the fake.
+
+        Returns:
+            Rows with ``unique_id``, ``ds`` and ``champion``.
+        """
+        del level
+        start: pd.Timestamp = pd.Timestamp(SERVING_ORIGIN.last_finalized) + pd.Timedelta(hours=1)
+        rows: list[dict[str, Any]] = []
+        for index, service in enumerate(SERVICES):
+            for step in range(h):
+                rows.append(
+                    {
+                        "unique_id": service,
+                        "ds": start + pd.Timedelta(hours=step),
+                        "champion": float((index + 1) * (step + 10)),
+                    }
+                )
+        return pd.DataFrame(rows)
+
+
+def serving_calibration_frame(hours: int = 48) -> pd.DataFrame:
+    """Build a synthetic legacy calibration frame for the serving tests.
+
+    Args:
+        hours: Number of hourly rows per channel.
+
+    Returns:
+        Rows with ``unique_id``, UTC ``ds``, ``y`` and ``y_hat``.
+    """
+    end: pd.Timestamp = pd.Timestamp(SERVING_ORIGIN.last_finalized)
+    times: pd.DatetimeIndex = pd.date_range(end=end, periods=hours, freq="h", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for index, service in enumerate(SERVICES):
+        for step, timestamp in enumerate(times):
+            actual: float = float((index + 1) * (step + 5))
+            rows.append(
+                {
+                    "unique_id": service,
+                    "ds": timestamp,
+                    "y": actual,
+                    "y_hat": actual * 0.9 + 1.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def bootstrap_residual_table(
+    model_version: str,
+    interval_method: str = "origin_bootstrap_v1",
+    *,
+    run_id: str = "run-champion",
+    hours: int = 168,
+) -> pd.DataFrame:
+    """Build a partition-shaped interval residual table for serving tests.
+
+    Args:
+        model_version: Registered model version to store in the partition.
+        interval_method: Interval method label.
+        run_id: Training run identifier stored with each row.
+        hours: Number of residual horizons per channel.
+
+    Returns:
+        Long residual rows with the partition columns and bootstrap inputs.
+    """
+    base: pd.Timestamp = pd.Timestamp("2026-01-01", tz="UTC")
+    rows: list[dict[str, Any]] = []
+    for service_index, service in enumerate(SERVICES):
+        for h in range(1, hours + 1):
+            rows.append(
+                {
+                    "model_version": model_version,
+                    "interval_method": interval_method,
+                    "origin": base,
+                    "series": service,
+                    "h": h,
+                    "residual": float((service_index + 1) * (1.0 if h % 2 == 0 else -1.0)),
+                    "run_id": run_id,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_select_serving_configuration_prefers_champion_interval_method() -> None:
+    """The champion block's interval method wins over the top-level summary."""
+    summary: dict[str, Any] = {
+        "interval_method": "legacy",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "interval_method": "origin_bootstrap_v1",
+        },
+    }
+    selected: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selected.serving_version == "4"
+    assert selected.interval_method == "origin_bootstrap_v1"
+    lost: Any = select_serving_configuration(
+        {"interval_method": "origin_bootstrap_v1", "champion": {}},
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert lost.interval_method == "legacy"
+
+
+def test_apply_promotion_guard_retains_previous_champion_interval_method() -> None:
+    """A retained candidate cannot override or replace the champion's method."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "legacy",
+    }
+    backfilled: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "origin_bootstrap_v1",
+            "champion": {"model_uri": "models:/demand/4", "registered_version": 4},
+        },
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert backfilled.decision.action == "retain"
+    assert backfilled.champion_block["registered_version"] == 4
+    assert backfilled.champion_block["interval_method"] == "origin_bootstrap_v1"
+    preserved: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "legacy",
+            "champion": {
+                "model_uri": "models:/demand/4",
+                "registered_version": 4,
+                "interval_method": "origin_bootstrap_v1",
+            },
+        },
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert preserved.decision.action == "retain"
+    assert preserved.champion_block["interval_method"] == "origin_bootstrap_v1"
+
+
+def test_apply_promotion_guard_promote_stores_champion_interval_method() -> None:
+    """Promotion records the candidate's interval method in the champion block."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    outcome: Any = apply_promotion_guard(
+        previous_summary={
+            "interval_method": "legacy",
+            "champion": {"model_uri": "models:/demand/4", "registered_version": 4},
+        },
+        candidate_block={
+            "scheme": "A",
+            "family": "good",
+            "reconciliation": "bottom_up",
+            "selected_configuration": {},
+            "final_refit_source": "selected_configuration",
+            "model": "model_model",
+            "weekly_lag": True,
+            "candidate_used": False,
+            "model_uri": "models:/demand/5",
+            "registered_version": 5,
+            "run_id": "run-1",
+            "val_r": 0.8,
+        },
+        candidate_uri="models:/demand/5",
+        challenger_r=0.5,
+        champion_r=0.9,
+        dm_pvalue=0.01,
+        interval_gates={"passed": True},
+        interval_method="origin_bootstrap_v1",
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "promote"
+    assert outcome.champion_block["interval_method"] == "origin_bootstrap_v1"
+
+
+def test_retained_bootstrap_candidate_keeps_the_champion_interval_method() -> None:
+    """A retained bootstrap candidate keeps serving on the existing legacy champion."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    previous_summary: dict[str, Any] = {
+        "interval_method": "legacy",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "reconciliation": "bottom_up",
+        },
+    }
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "origin_bootstrap_v1",
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary=previous_summary,
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "retain"
+    interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame({"series": ["yellow"], "h": [1], "residual": [1.0]}),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    artifacts: IntervalArtifactsResult = IntervalArtifactsResult(
+        calibration_written=False,
+        interval_residuals_written=True,
+        interval_residual_rows=1,
+        interval_report_rows=1,
+        interval_calibration_version="5",
+        interval_gates_passed=False,
+    )
+    summary: dict[str, Any] = build_training_summary(
+        config=small_config(),
+        smoke=False,
+        best={"selection_score": 1.0, "family": "good"},
+        selected_configuration={},
+        best_reconciliation="bottom_up",
+        report=pd.DataFrame({"scheme": ["A"], "selection_score": [1.0]}),
+        champion_block=outcome.champion_block,
+        candidate_block=candidate_block,
+        champion_prev=outcome.champion_prev,
+        promotion=outcome.promotion,
+        august_metrics={"status": "pending"},
+        load_check_rows=1,
+        missing_counts={"yellow": 0},
+        calibration_rows=1,
+        calibration_written=False,
+        baseline_rows=1,
+        interval=interval,
+        artifacts=artifacts,
+        finished_at=now,
+    )
+    assert summary["interval_method"] == "origin_bootstrap_v1"
+    selection: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selection.serving_version == "4"
+    assert selection.interval_method == "legacy"
+    spark: FakeSpark = FakeSpark(
+        {
+            "forecast_interval_residuals": bootstrap_residual_table("5"),
+            "forecast_calibration": serving_calibration_frame(),
+        }
+    )
+    state: Any = load_serving_calibration(
+        spark,
+        interval_method=selection.interval_method,
+        serving_version=selection.serving_version,
+        residuals_table="forecast_interval_residuals",
+        calibration_table="forecast_calibration",
+    )
+    result: Any = run_hourly_job(
+        RetainedChampion(),
+        serving_calibration_frame(),
+        state.calibration,
+        SERVING_ORIGIN,
+        small_config(),
+        model_name="champion",
+        reconciliation=selection.reconciliation,
+        num_samples=50,
+        interval_method=selection.interval_method,
+        interval_residuals=state.interval_residuals,
+        issued_at=now,
+    )
+    assert len(result.predictions) == 5 * (168 + 7 + 1)
+
+
+def test_retained_bootstrap_candidate_loads_champion_residuals() -> None:
+    """A retained bootstrap candidate keeps loading the champion's bootstrap residuals."""
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    client: FakeClient = FakeClient()
+    previous_summary: dict[str, Any] = {
+        "interval_method": "origin_bootstrap_v1",
+        "champion": {
+            "model_uri": "models:/demand/4",
+            "registered_version": 4,
+            "reconciliation": "bottom_up",
+            "interval_method": "origin_bootstrap_v1",
+        },
+    }
+    candidate_block: dict[str, Any] = {
+        "scheme": "A",
+        "family": "good",
+        "reconciliation": "bottom_up",
+        "selected_configuration": {},
+        "final_refit_source": "selected_configuration",
+        "model": "model_model",
+        "weekly_lag": True,
+        "candidate_used": False,
+        "model_uri": "models:/demand/5",
+        "registered_version": 5,
+        "run_id": "run-1",
+        "val_r": 0.8,
+        "interval_method": "origin_bootstrap_v1",
+    }
+    outcome: Any = apply_promotion_guard(
+        previous_summary=previous_summary,
+        candidate_block=candidate_block,
+        candidate_uri="models:/demand/5",
+        challenger_r=0.7,
+        champion_r=0.5,
+        dm_pvalue=0.2,
+        interval_gates={"passed": False},
+        interval_method="origin_bootstrap_v1",
+        version=5,
+        smoke=False,
+        holdout_available=True,
+        now=now,
+        client=client,
+        registered_model="demand",
+    )
+    assert outcome.decision.action == "retain"
+    assert outcome.champion_block["interval_method"] == "origin_bootstrap_v1"
+    interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame({"series": ["yellow"], "h": [1], "residual": [1.0]}),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    artifacts: IntervalArtifactsResult = IntervalArtifactsResult(
+        calibration_written=False,
+        interval_residuals_written=True,
+        interval_residual_rows=1,
+        interval_report_rows=1,
+        interval_calibration_version="5",
+        interval_gates_passed=False,
+    )
+    summary: dict[str, Any] = build_training_summary(
+        config=small_config(),
+        smoke=False,
+        best={"selection_score": 1.0, "family": "good"},
+        selected_configuration={},
+        best_reconciliation="bottom_up",
+        report=pd.DataFrame({"scheme": ["A"], "selection_score": [1.0]}),
+        champion_block=outcome.champion_block,
+        candidate_block=candidate_block,
+        champion_prev=outcome.champion_prev,
+        promotion=outcome.promotion,
+        august_metrics={"status": "pending"},
+        load_check_rows=1,
+        missing_counts={"yellow": 0},
+        calibration_rows=1,
+        calibration_written=False,
+        baseline_rows=1,
+        interval=interval,
+        artifacts=artifacts,
+        finished_at=now,
+    )
+    selection: Any = select_serving_configuration(
+        summary,
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert selection.serving_version == "4"
+    assert selection.interval_method == "origin_bootstrap_v1"
+    champion_residuals: pd.DataFrame = bootstrap_residual_table("4", run_id="run-champion")
+    candidate_residuals: pd.DataFrame = bootstrap_residual_table("5", run_id="run-candidate")
+    spark: FakeSpark = FakeSpark(
+        {
+            "forecast_interval_residuals": pd.concat(
+                [candidate_residuals, champion_residuals], ignore_index=True
+            )
+        }
+    )
+    state: Any = load_serving_calibration(
+        spark,
+        interval_method=selection.interval_method,
+        serving_version=selection.serving_version,
+        residuals_table="forecast_interval_residuals",
+        calibration_table="forecast_calibration",
+    )
+    assert state.calibration_run_id == "run-champion"
+    assert state.interval_residuals is not None
+    result: Any = run_hourly_job(
+        RetainedChampion(),
+        serving_calibration_frame(),
+        state.calibration,
+        SERVING_ORIGIN,
+        small_config(),
+        model_name="champion",
+        reconciliation=selection.reconciliation,
+        num_samples=50,
+        interval_method=selection.interval_method,
+        interval_residuals=state.interval_residuals,
+        interval_samples=50,
+        min_origins=1,
+        issued_at=now,
+    )
+    assert len(result.predictions) == 5 * (168 + 7 + 1)
+
+
+def test_persist_interval_artifacts_keys_residuals_by_effective_version(
+    tmp_path: Path,
+) -> None:
+    """Persistence writes serving residuals under the effective version and method.
+
+    Args:
+        tmp_path: Temporary directory for the interval report.
+    """
+    spark: FakeSpark = FakeSpark()
+    candidate_interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [0.1],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        ),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": False},
+    )
+    serving_interval: IntervalCalibration = IntervalCalibration(
+        method="origin_bootstrap_v1",
+        residuals=pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [0.2],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        ),
+        report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+        gates={"passed": True},
+    )
+    result: IntervalArtifactsResult = persist_interval_artifacts(
+        spark,
+        calibration=pd.DataFrame({"unique_id": ["yellow"]}),
+        calibration_table="forecast_calibration",
+        promoted=False,
+        interval=candidate_interval,
+        serving_interval=serving_interval,
+        model_version="4",
+        result_dir=str(tmp_path),
+        residuals_table="forecast_interval_residuals",
+    )
+    assert result.calibration_written is False
+    assert result.interval_residuals_written is True
+    assert result.interval_residual_rows == 1
+    assert result.interval_report_rows == 1
+    assert result.interval_calibration_version == "4"
+    assert result.interval_gates_passed is False
+    residual_write: dict[str, Any] = spark.writes[0]
+    assert residual_write["table"] == "forecast_interval_residuals"
+    assert residual_write["rows"]["model_version"].tolist() == ["4"]
+    assert residual_write["rows"]["interval_method"].tolist() == ["origin_bootstrap_v1"]
+    assert residual_write["rows"]["residual"].tolist() == [0.2]
+    payload: dict[str, Any] = json.loads(
+        (tmp_path / "interval_report.json").read_text(encoding="utf-8")
+    )
+    assert payload == {"gates": {"passed": False}, "rows": [{"series": "yellow", "n": 1}]}
+
+
+def test_run_train_forecast_persists_residuals_for_retained_champion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained run writes residuals under the serving champion's version and method.
+
+    Args:
+        tmp_path: Temporary directory for the training summary.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    now: datetime = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    result_dir: Path = tmp_path / "train"
+    result_dir.mkdir()
+    write_summary_json(
+        str(result_dir / "summary.json"),
+        {
+            "interval_method": "origin_bootstrap_v1",
+            "champion": {
+                "model_uri": "models:/demand/4",
+                "registered_version": 4,
+                "reconciliation": "bottom_up",
+                "interval_method": "origin_bootstrap_v1",
+            },
+            "promotion": {"promoted_at": "2026-11-01T12:00:00+00:00"},
+        },
+    )
+    times: pd.DatetimeIndex = pd.date_range("2026-07-01", periods=24, freq="h")
+    gold_rows: list[dict[str, Any]] = [
+        {
+            "service": service,
+            "pickup_hour": timestamp,
+            "trips": float(index + step + 1),
+        }
+        for index, service in enumerate(SERVICES)
+        for step, timestamp in enumerate(times)
+    ]
+    spark: FakeSpark = FakeSpark({"gold_hourly": pd.DataFrame(gold_rows)})
+    report: pd.DataFrame = pd.DataFrame(
+        [
+            {
+                "scheme": "A",
+                "family": "good",
+                "reconciliation": "bottom_up",
+                "selection_score": 2.0,
+                "mase_mean": 1.0,
+            }
+        ]
+    )
+    selection: SelectionResult = SelectionResult(
+        report=report,
+        best=report.iloc[0].to_dict(),
+        best_scheme_name="A",
+        best_family="good",
+        best_reconciliation="bottom_up",
+        best_selected={"mlf_init_params": {"lags": [24]}},
+        val_predictions={("A", "good"): pd.DataFrame()},
+        selected_configs={("A", "good"): {"mlf_init_params": {"lags": [24]}}},
+    )
+    calibrations: list[dict[str, Any]] = []
+
+    def fake_run_selection(*args: Any, **kwargs: Any) -> SelectionResult:
+        """Return the prepared selection result.
+
+        Args:
+            *args: Positional selection inputs.
+            **kwargs: Selection keywords.
+
+        Returns:
+            The prepared selection result.
+        """
+        del args, kwargs
+        return selection
+
+    def fake_fit_champion(*args: Any, **kwargs: Any) -> ChampionFit:
+        """Return a prepared champion fit.
+
+        Args:
+            *args: Positional refit inputs.
+            **kwargs: Refit keywords.
+
+        Returns:
+            The prepared champion fit.
+        """
+        del args, kwargs
+        empty: pd.DataFrame = pd.DataFrame()
+        return ChampionFit(
+            champion=make_champion("model"),
+            champion_name="model_model",
+            weekly=True,
+            candidate_used=False,
+            train_and_val=empty,
+            train=empty,
+            val=empty,
+            train_fit=empty,
+            val_fit=empty,
+        )
+
+    def fake_register_champion(*args: Any, **kwargs: Any) -> RegistrationResult:
+        """Return a prepared registration outcome.
+
+        Args:
+            *args: Positional registration inputs.
+            **kwargs: Registration keywords.
+
+        Returns:
+            The prepared registration outcome.
+        """
+        del args, kwargs
+        return RegistrationResult(
+            version=5,
+            candidate_uri="models:/demand/5",
+            calibration=pd.DataFrame({"unique_id": ["yellow"]}),
+            load_check_rows=1,
+            run_id="run-1",
+        )
+
+    def fake_build_baseline_rows(*args: Any, **kwargs: Any) -> BaselineResult:
+        """Return prepared validation baseline rows.
+
+        Args:
+            *args: Positional baseline inputs.
+            **kwargs: Baseline keywords.
+
+        Returns:
+            The prepared baseline result.
+        """
+        del args, kwargs
+        return BaselineResult(
+            candidate_r=0.5,
+            baseline_rows=pd.DataFrame({"series": ["yellow"], "r0": [0.5]}),
+        )
+
+    def fake_write_baseline_table(spark_arg: Any, rows: pd.DataFrame, *, table: str) -> None:
+        """Ignore the baseline table write.
+
+        Args:
+            spark_arg: Spark session adapter.
+            rows: Baseline rows.
+            table: Target baseline table.
+        """
+        del spark_arg, rows, table
+
+    def fake_evaluate_august_holdout(*args: Any, **kwargs: Any) -> HoldoutResult:
+        """Return a losing holdout outcome.
+
+        Args:
+            *args: Positional holdout inputs.
+            **kwargs: Holdout keywords.
+
+        Returns:
+            The losing holdout result.
+        """
+        del args, kwargs
+        return HoldoutResult(
+            holdout_available=True,
+            august_metrics={"status": "ok"},
+            challenger_r=0.1,
+            champion_r=0.9,
+            dm_pvalue=0.9,
+        )
+
+    def fake_build_interval_calibration(
+        champion_arg: Any,
+        frame: pd.DataFrame,
+        config_arg: ForecastConfig,
+        **kwargs: Any,
+    ) -> IntervalCalibration:
+        """Record calibration inputs and return versioned residuals.
+
+        Args:
+            champion_arg: Model passed to the backtest.
+            frame: Calibration history.
+            config_arg: Forecast configuration.
+            kwargs: Calibration keywords.
+
+        Returns:
+            Synthetic interval calibration artifacts.
+        """
+        del champion_arg, frame, config_arg
+        calibrations.append(dict(kwargs))
+        residual_value: float = 0.2 if kwargs.get("model_version") == "4" else 0.1
+        residuals: pd.DataFrame = pd.DataFrame(
+            {
+                "origin": ["o"],
+                "series": ["yellow"],
+                "h": [1],
+                "residual": [residual_value],
+                "model_version": ["5"],
+                "interval_method": ["origin_bootstrap_v1"],
+            }
+        )
+        return IntervalCalibration(
+            method="origin_bootstrap_v1",
+            residuals=residuals,
+            report=pd.DataFrame({"series": ["yellow"], "n": [1]}),
+            gates={"passed": False},
+        )
+
+    serving_model: Any = SimpleNamespace(models_={"champion": object()})
+    flavor: FakeFlavor = FakeFlavor(default_model=serving_model)
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.load_forecast_config",
+        lambda _path: small_config(),
+    )
+    monkeypatch.setattr("fabric_forecast.orchestration.run_selection", fake_run_selection)
+    monkeypatch.setattr("fabric_forecast.orchestration.fit_champion", fake_fit_champion)
+    monkeypatch.setattr("fabric_forecast.orchestration.register_champion", fake_register_champion)
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.build_baseline_rows", fake_build_baseline_rows
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.write_baseline_table", fake_write_baseline_table
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.evaluate_august_holdout", fake_evaluate_august_holdout
+    )
+    monkeypatch.setattr(
+        "fabric_forecast.orchestration.build_interval_calibration",
+        fake_build_interval_calibration,
+    )
+    summary: dict[str, Any] = run_train_forecast(
+        spark=spark,
+        config_path="unused.json",
+        result_dir=str(result_dir),
+        hourly_table="gold_hourly",
+        experiment="demand",
+        registered_model="demand",
+        champion_alias="champion",
+        baseline_table="forecast_monitoring_baseline",
+        calibration_table="forecast_calibration",
+        interval_residuals_table="forecast_interval_residuals",
+        smoke=True,
+        logger=FakeLogger(),
+        client=FakeClient(),
+        flavor=flavor,
+        now=now,
+        finished_at=now,
+    )
+    assert summary["status"] == "ok"
+    assert summary["promotion"]["action"] == "retain"
+    assert summary["champion"]["registered_version"] == 4
+    assert summary["champion"]["interval_method"] == "origin_bootstrap_v1"
+    assert summary["interval_calibration_version"] == "4"
+    assert [call.get("model_version") for call in calibrations] == ["5", "4"]
+    assert calibrations[1].get("method") == "origin_bootstrap_v1"
+    assert flavor.loaded_uris == ["models:/demand/4"]
+    residual_writes: list[dict[str, Any]] = [
+        record for record in spark.writes if record["table"] == "forecast_interval_residuals"
+    ]
+    assert len(residual_writes) == 1
+    assert residual_writes[0]["rows"]["model_version"].tolist() == ["4"]
+    assert residual_writes[0]["rows"]["interval_method"].tolist() == ["origin_bootstrap_v1"]
+    assert residual_writes[0]["rows"]["residual"].tolist() == [0.2]
+    assert not any(record["table"] == "forecast_calibration" for record in spark.writes)
+
+
 def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
     """Monitoring predictions apply the series/cutoff filters in Spark before collection."""
     max_time: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
@@ -2051,6 +3374,7 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
                 "reconciled",
                 "reconciled",
             ],
+            "reconciliation": ["bottom_up"] * 6,
             "target_start_utc": [
                 old_time,
                 cutoff + timedelta(hours=1),
@@ -2075,6 +3399,8 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
         spark,
         table="gold_predictions",
         lookback_days=35,
+        data_through=max_time,
+        reconciliation="bottom_up",
     )
     assert loaded.cutoff == cutoff
     predictions: pd.DataFrame = loaded.predictions
@@ -2086,15 +3412,187 @@ def test_load_monitoring_predictions_pushes_series_and_cutoff_filters() -> None:
     assert calls[0][0] == "filter"
     assert "level = 'hour'" in calls[0][1]
     assert "variant = 'reconciled'" in calls[0][1]
-    assert calls[1][0] == "agg"
-    assert calls[2][0] == "collect"
-    filter_clauses: list[str] = split_conditions(calls[3][1])
+    filter_clauses: list[str] = split_conditions(calls[1][1])
     assert any("series IN" in clause for clause in filter_clauses)
+    assert "reconciliation = 'bottom_up'" in filter_clauses
     assert any(
         "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
     )
-    assert calls[4] == ("select", ("series", "target_start_utc", "origin", "y_hat"))
-    assert calls[5][0] == "toPandas"
+    assert calls[2] == ("select", ("series", "target_start_utc", "origin", "y_hat"))
+    assert calls[3][0] == "toPandas"
+
+
+def test_load_monitoring_predictions_anchors_cutoff_to_data_through() -> None:
+    """The cutoff anchors to the finalized actual hour, not the future forecast horizon."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    horizon_end: pd.Timestamp = data_through + timedelta(hours=672)
+    kept_time: pd.Timestamp = data_through - timedelta(days=20)
+    old_time: pd.Timestamp = data_through - timedelta(days=36)
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow", "yellow"],
+            "level": ["hour", "hour", "hour"],
+            "variant": ["reconciled", "reconciled", "reconciled"],
+            "reconciliation": ["bottom_up", "bottom_up", "bottom_up"],
+            "target_start_utc": [old_time, kept_time, horizon_end],
+            "origin": [data_through, data_through, data_through],
+            "y_hat": [1.0, 2.0, 3.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_predictions": frame})
+    loaded: Any = load_monitoring_predictions(
+        spark,
+        table="gold_predictions",
+        lookback_days=35,
+        data_through=data_through,
+        reconciliation="bottom_up",
+    )
+    assert loaded.cutoff == data_through - timedelta(days=35)
+    predictions: pd.DataFrame = loaded.predictions
+    assert predictions["ds"].tolist() == [kept_time, horizon_end]
+    assert predictions["y_hat"].tolist() == [2.0, 3.0]
+    filter_clauses: list[str] = split_conditions(spark.read.calls[1][1])
+    assert "reconciliation = 'bottom_up'" in filter_clauses
+    assert any(
+        "target_start_utc >= TIMESTAMP '2026-06-27 12:00:00'" in clause for clause in filter_clauses
+    )
+
+
+def test_load_monitoring_predictions_reads_only_active_reconciliation_method() -> None:
+    """Monitoring keeps only rows written with the active reconciliation method."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    kept_time: pd.Timestamp = data_through - timedelta(days=1)
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow", "yellow"],
+            "level": ["hour", "hour"],
+            "variant": ["reconciled", "reconciled"],
+            "reconciliation": ["bottom_up", "mint_ols"],
+            "target_start_utc": [kept_time, kept_time],
+            "origin": [data_through, data_through],
+            "y_hat": [2.0, 3.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_predictions": frame})
+    loaded: Any = load_monitoring_predictions(
+        spark,
+        table="gold_predictions",
+        lookback_days=35,
+        data_through=data_through,
+        reconciliation="bottom_up",
+    )
+    predictions: pd.DataFrame = loaded.predictions
+    assert predictions["y_hat"].tolist() == [2.0]
+    filter_clauses: list[str] = split_conditions(spark.read.calls[1][1])
+    assert "reconciliation = 'bottom_up'" in filter_clauses
+
+
+def test_load_monitoring_data_through_reads_latest_finalized_hour() -> None:
+    """The anchor is the maximum finalized local pickup_hour converted to UTC."""
+    rows: pd.DataFrame = pd.DataFrame(
+        {
+            "service": ["yellow", "yellow", "green", "total"],
+            "pickup_hour": [
+                pd.Timestamp("2026-08-01 10:00"),
+                pd.Timestamp("2026-08-01 11:00"),
+                pd.Timestamp("2026-08-01 09:00"),
+                pd.Timestamp("2026-08-01 12:00"),
+            ],
+            "trips": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    spark: FakeSpark = FakeSpark({"gold_demand_hourly": rows})
+    data_through: Any = load_monitoring_data_through(spark, table="gold_demand_hourly")
+    assert data_through == pd.Timestamp("2026-08-01 15:00", tz="UTC")
+    assert spark.read.calls[0][0] == "filter"
+    assert "service IN" in spark.read.calls[0][1]
+    assert spark.read.calls[1] == ("agg", {"pickup_hour": "max"})
+
+
+def test_run_monitor_forecast_anchors_lookback_to_finalized_actuals(tmp_path: Path) -> None:
+    """The monitoring run anchors its Spark cutoff to the latest finalized actual hour.
+
+    Args:
+        tmp_path: Temporary directory for the summary files.
+    """
+    local_times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=42 * 24, freq="h")
+    gold: pd.DataFrame = pd.DataFrame(
+        {
+            "service": "yellow",
+            "pickup_hour": local_times,
+            "trips": [100.0 + float(step) * 0.01 for step in range(len(local_times))],
+        }
+    )
+    actual_utc: pd.DatetimeIndex = local_times.tz_localize("America/New_York").tz_convert("UTC")
+    data_through: pd.Timestamp = pd.Timestamp(actual_utc[-1])
+    horizon: pd.DatetimeIndex = pd.date_range(
+        data_through + timedelta(hours=1), periods=672, freq="h", tz="UTC"
+    )
+    prediction_times: pd.DatetimeIndex = actual_utc.append(horizon)
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "level": "hour",
+            "variant": "reconciled",
+            "reconciliation": "bottom_up",
+            "target_start_utc": prediction_times,
+            "origin": data_through,
+            "y_hat": [100.0] * len(prediction_times),
+        }
+    )
+    baseline: pd.DataFrame = pd.DataFrame(
+        {"registered_version": ["5"], "series": ["yellow"], "r0": [1.0]}
+    )
+    hourly_table: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+    spark: FakeSpark = FakeSpark(
+        {
+            hourly_table: gold,
+            "gold_predictions": predictions,
+            "forecast_monitoring_baseline": baseline,
+        }
+    )
+    result_dir: Path = tmp_path / "monitor"
+    result_dir.mkdir()
+    summary_path: Path = tmp_path / "train_summary.json"
+    write_summary_json(
+        str(summary_path),
+        {
+            "champion": {
+                "registered_version": "5",
+                "model_uri": "models:/demand/5",
+                "reconciliation": "bottom_up",
+            }
+        },
+    )
+    summary: dict[str, Any] = run_monitor_forecast(
+        spark,
+        monitoring_schema=None,
+        lookback_days=35,
+        delta=0.2,
+        consecutive=3,
+        hourly_table=hourly_table,
+        predictions_table="gold_predictions",
+        monitoring_table="gold_monitoring",
+        baseline_table="forecast_monitoring_baseline",
+        train_summary_path=str(summary_path),
+        result_dir=str(result_dir),
+        now=datetime(2026, 9, 13, tzinfo=UTC),
+        run_id="run-1",
+        finished_at=datetime(2026, 9, 13, tzinfo=UTC),
+    )
+    cutoff: pd.Timestamp = data_through - timedelta(days=35)
+    prediction_filters: list[str] = [
+        call[1]
+        for call in spark.read.calls
+        if call[0] == "filter" and "target_start_utc >= TIMESTAMP" in call[1]
+    ]
+    assert len(prediction_filters) == 1
+    assert f"TIMESTAMP '{cutoff.strftime('%Y-%m-%d %H:%M:%S')}'" in prediction_filters[0]
+    assert "reconciliation = 'bottom_up'" in split_conditions(prediction_filters[0])
+    assert summary["status"] == "ok"
+    assert summary["windows"] == 36
+    written: pd.DataFrame = spark.writes[0]["rows"]
+    assert int(written["complete"].sum()) == 34
 
 
 def test_load_monitoring_actuals_pushes_cutoff_and_service_filters() -> None:
@@ -2207,6 +3705,74 @@ def test_evaluate_monitoring_run_scores_latest_windows_and_retrain() -> None:
     assert evaluation.predictions["ds"].min() == times[168]
 
 
+def test_evaluate_monitoring_run_anchors_lookback_to_finalized_actuals() -> None:
+    """Future predictions beyond the finalized hour do not shorten the realized lookback."""
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=42 * 24, freq="h", tz="UTC")
+    actual: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": times,
+            "y": [100.0 + float(step) * 0.01 for step in range(len(times))],
+        }
+    )
+    baseline_source: pd.DataFrame = attach_lag7_baseline(actual)
+    horizon: pd.DatetimeIndex = pd.date_range(
+        times[-1] + timedelta(hours=1), periods=672, freq="h", tz="UTC"
+    )
+    prediction_times: pd.DatetimeIndex = times.append(horizon)
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": prediction_times,
+            "y_hat": [100.0] * len(prediction_times),
+        }
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=datetime(2026, 9, 13, tzinfo=UTC),
+    )
+    expected_cutoff: pd.Timestamp = pd.Timestamp(times[-1]) - timedelta(days=35)
+    assert evaluation.predictions["ds"].min() == expected_cutoff
+    assert evaluation.predictions["ds"].max() == pd.Timestamp(horizon[-1])
+    assert int(evaluation.evaluated["complete"].sum()) == 35
+
+
+def test_evaluate_monitoring_run_keeps_configured_lookback_without_future_horizon() -> None:
+    """When predictions end at the finalized hour, the configured lookback still applies."""
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=40 * 24, freq="h", tz="UTC")
+    actual: pd.DataFrame = pd.DataFrame(
+        {
+            "series": "yellow",
+            "ds": times,
+            "y": [100.0 + float(step) * 0.01 for step in range(len(times))],
+        }
+    )
+    baseline_source: pd.DataFrame = attach_lag7_baseline(actual)
+    predictions: pd.DataFrame = actual.loc[:, ["series", "ds", "y"]].assign(
+        y_hat=lambda frame: frame["y"] + 1.0
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions.loc[:, ["series", "ds", "y_hat"]],
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=datetime(2026, 9, 10, tzinfo=UTC),
+    )
+    expected_cutoff: pd.Timestamp = pd.Timestamp(times[-1]) - timedelta(days=35)
+    assert evaluation.predictions["ds"].min() == expected_cutoff
+
+
 def test_monitoring_summary_builders_preserve_statuses() -> None:
     """Monitoring summaries cover no-predictions, no-windows and ok paths."""
     now: datetime = datetime(2026, 8, 10, tzinfo=UTC)
@@ -2286,6 +3852,125 @@ def test_monitoring_summary_builders_preserve_statuses() -> None:
     assert summary["finished_at"] == now.isoformat()
 
 
+def monitoring_frames(
+    days: Sequence[tuple[int, bool]],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build predictions, actuals and lag-7 baseline for consecutive UTC-day windows.
+
+    Args:
+        days: Observed hours and breach flag for each UTC day, oldest first.
+
+    Returns:
+        Predictions, actuals and the lag-7 baseline source for one series.
+    """
+    frames: list[pd.DataFrame] = []
+    origin: pd.Timestamp = pd.Timestamp("2026-08-01", tz="UTC")
+    for day, (hours, breached) in enumerate(days):
+        times: pd.DatetimeIndex = pd.date_range(
+            origin + timedelta(days=day), periods=hours, freq="h"
+        )
+        predicted: float = 110.0 if breached else 101.0
+        lag: float = 99.0 if breached else 102.0
+        frames.append(
+            pd.DataFrame(
+                {
+                    "series": "yellow",
+                    "ds": times,
+                    "y": 100.0,
+                    "y_hat": predicted,
+                    "y_lag7": lag,
+                }
+            )
+        )
+    frame: pd.DataFrame = pd.concat(frames, ignore_index=True)
+    predictions: pd.DataFrame = frame.loc[:, ["series", "ds", "y_hat"]]
+    actuals: pd.DataFrame = frame.loc[:, ["series", "ds", "y"]]
+    baseline_source: pd.DataFrame = frame.loc[:, ["series", "ds", "y_lag7"]]
+    return predictions, actuals, baseline_source
+
+
+def test_monitoring_summary_preserves_trigger_with_partial_trailing_window() -> None:
+    """The summary derives alerts and the trigger from the latest completed window."""
+    frames: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] = monitoring_frames(
+        [(24, True), (24, True), (24, True), (12, False)]
+    )
+    predictions: pd.DataFrame = frames[0]
+    actuals: pd.DataFrame = frames[1]
+    baseline_source: pd.DataFrame = frames[2]
+    baseline: pd.DataFrame = pd.DataFrame({"series": ["yellow"], "r0": [1.0]})
+    now: datetime = datetime(2026, 8, 5, tzinfo=UTC)
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actuals,
+        baseline_source,
+        baseline,
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=now,
+    )
+    trailing: pd.Series = evaluation.evaluated.loc[~evaluation.evaluated["complete"]].iloc[0]
+    assert bool(trailing["dq_alert"]) is True
+    assert trailing["dq_reason"] == "incomplete-window"
+    assert int(trailing["consecutive_breaches"]) == 3
+    assert bool(trailing["alert"]) is True
+    assert evaluation.decision["requested"] is True
+    summary: dict[str, Any] = build_monitoring_summary(
+        version="5",
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        evaluation=evaluation,
+        baseline=baseline,
+        monitoring_table=True,
+        finished_at=now,
+    )
+    assert summary["status"] == "ok"
+    assert summary["windows"] == 4
+    assert summary["alerts"] == 1
+    assert summary["dq_alerts"] == 1
+    assert summary["retrain_requested"] is True
+    assert summary["retrain_context"]["series"] == ["yellow"]
+    assert summary["latest_window"] == pd.Timestamp("2026-08-04", tz="UTC").isoformat()
+
+
+def test_monitoring_summary_clears_trigger_when_latest_completed_window_is_clean() -> None:
+    """A clean latest completed window clears alerts even with a partial tail."""
+    frames: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] = monitoring_frames(
+        [(24, True), (24, True), (24, True), (24, False), (12, False)]
+    )
+    predictions: pd.DataFrame = frames[0]
+    actuals: pd.DataFrame = frames[1]
+    baseline_source: pd.DataFrame = frames[2]
+    baseline: pd.DataFrame = pd.DataFrame({"series": ["yellow"], "r0": [1.0]})
+    now: datetime = datetime(2026, 8, 6, tzinfo=UTC)
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actuals,
+        baseline_source,
+        baseline,
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        created_at=now,
+    )
+    assert evaluation.decision["requested"] is False
+    summary: dict[str, Any] = build_monitoring_summary(
+        version="5",
+        model_uri="models:/demand/5",
+        run_id="run-1",
+        evaluation=evaluation,
+        baseline=baseline,
+        monitoring_table=True,
+        finished_at=now,
+    )
+    assert summary["alerts"] == 0
+    assert summary["dq_alerts"] == 1
+    assert summary["retrain_requested"] is False
+    assert summary["retrain_context"] == {"requested": False, "series": [], "windows": []}
+
+
 def test_write_monitoring_table_merges_without_rewriting_history() -> None:
     """The monitoring write inserts only new windows and creates an absent table."""
     spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
@@ -2313,6 +3998,80 @@ def test_write_monitoring_table_merges_without_rewriting_history() -> None:
     assert fresh.writes[0]["schema"] == "SCHEMA"
 
 
+def monitoring_table_for_window(hours: int, *, run_id: str) -> pd.DataFrame:
+    """Build a monitoring table row for a partial or complete UTC-day window.
+
+    Args:
+        hours: Observed hours in the window; 24 makes the window complete.
+        run_id: Monitoring run identifier persisted on the row.
+
+    Returns:
+        The monitoring table produced by :func:`evaluate_monitoring_run`.
+    """
+    times: pd.DatetimeIndex = pd.date_range("2026-08-01", periods=hours, freq="h", tz="UTC")
+    values: list[float] = [100.0 + float(step) for step in range(hours)]
+    actual: pd.DataFrame = pd.DataFrame({"series": "yellow", "ds": times, "y": values})
+    predictions: pd.DataFrame = pd.DataFrame(
+        {"series": "yellow", "ds": times, "y_hat": [value + 0.5 for value in values]}
+    )
+    baseline_source: pd.DataFrame = pd.DataFrame(
+        {"series": "yellow", "ds": times, "y_lag7": [value + 1.0 for value in values]}
+    )
+    evaluation: Any = evaluate_monitoring_run(
+        predictions,
+        actual,
+        baseline_source,
+        pd.DataFrame({"series": ["yellow"], "r0": [1.0]}),
+        lookback_days=35,
+        policy=AlertPolicy(delta=0.2, consecutive=3),
+        model_uri="models:/demand/3",
+        run_id=run_id,
+        created_at=datetime(2026, 8, 2, tzinfo=UTC),
+    )
+    return evaluation.table
+
+
+def test_write_monitoring_table_updates_incomplete_window_until_complete() -> None:
+    """A first-seen partial window is updated in place once the UTC day completes."""
+    partial: pd.DataFrame = monitoring_table_for_window(12, run_id="run-partial")
+    complete: pd.DataFrame = monitoring_table_for_window(24, run_id="run-complete")
+    assert not bool(partial["complete"].iloc[0])
+    assert pd.isna(partial["r_k"].iloc[0])
+    assert bool(complete["complete"].iloc[0])
+    spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
+    write_monitoring_table(spark, partial, schema=None, table_name="gold_monitoring")
+    write_monitoring_table(spark, complete, schema=None, table_name="gold_monitoring")
+    assert len(spark.queries) == 2
+    for query in spark.queries:
+        assert "WHEN MATCHED AND target.complete = false THEN UPDATE SET *" in query
+        assert "WHEN NOT MATCHED THEN INSERT *" in query
+        assert "WHEN MATCHED THEN UPDATE SET *" not in query
+    partial_view: pd.DataFrame = spark.temp_views[0][1]
+    complete_view: pd.DataFrame = spark.temp_views[1][1]
+    assert bool(partial_view["complete"].iloc[0]) is False
+    assert pd.isna(partial_view["r_k"].iloc[0])
+    assert bool(complete_view["complete"].iloc[0]) is True
+    assert int(complete_view["hours"].iloc[0]) == 24
+    assert float(complete_view["r_k"].iloc[0]) == pytest.approx(0.5)
+
+
+def test_write_monitoring_table_freezes_completed_rows_on_rerun() -> None:
+    """A rerun of a finalized window cannot rewrite its completed row."""
+    complete: pd.DataFrame = monitoring_table_for_window(24, run_id="run-first")
+    rerun: pd.DataFrame = monitoring_table_for_window(24, run_id="run-rerun")
+    spark: FakeSpark = FakeSpark({"gold_monitoring": pd.DataFrame()}, existing=["gold_monitoring"])
+    write_monitoring_table(spark, complete, schema=None, table_name="gold_monitoring")
+    write_monitoring_table(spark, rerun, schema=None, table_name="gold_monitoring")
+    assert spark.temp_views[1][1]["run_id"].iloc[0] == "run-rerun"
+    for query in spark.queries:
+        assert "target.series = source.series" in query
+        assert "target.level = source.level" in query
+        assert "target.window_start = source.window_start" in query
+        assert "WHEN MATCHED AND target.complete = false THEN UPDATE SET *" in query
+        assert "WHEN NOT MATCHED THEN INSERT *" in query
+        assert "WHEN MATCHED THEN UPDATE SET *" not in query
+
+
 def test_serving_identity_and_missing_summary(tmp_path: Path) -> None:
     """Monitoring identity reads champion fields and tolerates a missing summary.
 
@@ -2323,8 +4082,266 @@ def test_serving_identity_and_missing_summary(tmp_path: Path) -> None:
     assert load_serving_identity(str(path)) == serving_identity({})
     write_summary_json(
         str(path),
-        {"champion": {"registered_version": 6, "model_uri": "models:/demand/6"}},
+        {
+            "champion": {
+                "registered_version": 6,
+                "model_uri": "models:/demand/6",
+                "reconciliation": "mint_ols",
+            }
+        },
     )
     identity: Any = load_serving_identity(str(path))
     assert identity.registered_version == "6"
     assert identity.model_uri == "models:/demand/6"
+    assert identity.reconciliation == "mint_ols"
+    write_summary_json(
+        str(path),
+        {
+            "reconciliation": "bottom_up",
+            "champion": {"registered_version": 7, "model_uri": "models:/demand/7"},
+        },
+    )
+    legacy: Any = load_serving_identity(str(path))
+    assert legacy.reconciliation == "bottom_up"
+
+
+def test_select_serving_configuration_rejects_crafted_summary_values() -> None:
+    """Serving selection rejects crafted reconciliation, interval and model URI values."""
+    valid: Any = select_serving_configuration(
+        {
+            "champion": {
+                "model_uri": "models:/demand@champion",
+                "reconciliation": "mint_ols",
+                "interval_method": "origin_bootstrap_v1",
+            }
+        },
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert valid.model_uri == "models:/demand@champion"
+    assert valid.reconciliation == "mint_ols"
+    assert valid.interval_method == "origin_bootstrap_v1"
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {"champion": {"reconciliation": "bottom_up' OR '1'='1"}},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {"reconciliation": "bottom_up'; DROP TABLE gold_predictions;--"},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="not_a_method",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        select_serving_configuration(
+            {
+                "champion": {
+                    "model_uri": "models:/demand/5",
+                    "interval_method": "legacy'; DROP TABLE gold_predictions;--",
+                }
+            },
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        select_serving_configuration(
+            {
+                "interval_method": "not_a_method",
+                "champion": {"model_uri": "models:/demand/5"},
+            },
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    malformed_uris: tuple[str, ...] = (
+        "file:///tmp/model",
+        "runs:/abc/model",
+        "models:/demand/5; DROP TABLE gold_predictions",
+        "models:/other/5",
+        "models:/demand",
+        "models:/demand/../production",
+    )
+    for bad_uri in malformed_uris:
+        with pytest.raises(ValueError, match="invalid model uri"):
+            select_serving_configuration(
+                {"champion": {"model_uri": bad_uri}},
+                default_model_uri="models:/demand/Production",
+                default_reconciliation="bottom_up",
+            )
+    with pytest.raises(ValueError, match="invalid model uri"):
+        select_serving_configuration(
+            {},
+            default_model_uri="file:///tmp/model",
+            default_reconciliation="bottom_up",
+        )
+
+
+def test_serving_calibration_and_residual_loaders_validate_inputs() -> None:
+    """Residual and calibration adapters validate methods and table names before reads."""
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    with pytest.raises(ValueError, match="invalid interval method"):
+        load_interval_residuals(
+            spark,
+            table="forecast_interval_residuals",
+            model_version="5",
+            interval_method="origin_bootstrap_v1'; DROP TABLE x;--",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_interval_residuals(
+            spark,
+            table="forecast_interval_residuals; DROP TABLE x",
+            model_version="5",
+            interval_method="origin_bootstrap_v1",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        load_serving_calibration(
+            spark,
+            interval_method="not_a_method",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals",
+            calibration_table="forecast_calibration",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_serving_calibration(
+            spark,
+            interval_method="legacy",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals; DROP TABLE x",
+            calibration_table="forecast_calibration",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_serving_calibration(
+            spark,
+            interval_method="legacy",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals",
+            calibration_table="forecast_calibration; DROP TABLE x",
+        )
+    assert spark.read.calls == []
+    qualified: Any = load_interval_residuals(
+        spark,
+        table="ws.lh.dbo.forecast_interval_residuals",
+        model_version="5",
+        interval_method="origin_bootstrap_v1",
+    )
+    assert qualified.residuals is None
+
+
+def test_monitoring_loaders_validate_reconciliation_and_tables() -> None:
+    """Monitoring adapters reject crafted reconciliation methods and table names."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        load_monitoring_predictions(
+            spark,
+            table="gold_predictions",
+            lookback_days=35,
+            data_through=data_through,
+            reconciliation="bottom_up' OR '1'='1",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_predictions(
+            spark,
+            table="gold_predictions; DROP TABLE x",
+            lookback_days=35,
+            data_through=data_through,
+            reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_data_through(spark, table="gold_demand_hourly; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_actuals(spark, table="gold_demand_hourly; DROP TABLE x", cutoff=None)
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_baseline(
+            spark,
+            table="forecast_monitoring_baseline; DROP TABLE x",
+            version="5",
+        )
+    assert spark.read.calls == []
+
+
+def test_monitoring_and_baseline_writers_validate_table_names() -> None:
+    """Table-writing adapters validate table names before any write or SQL."""
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    rows: pd.DataFrame = pd.DataFrame({"series": ["yellow"]})
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_monitoring_table(
+            spark,
+            rows,
+            schema=None,
+            table_name="gold_monitoring; DROP TABLE x",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_baseline_table(
+            spark,
+            rows,
+            table="forecast_monitoring_baseline; DROP TABLE x",
+        )
+    legacy_interval: IntervalCalibration = IntervalCalibration(
+        method="legacy",
+        residuals=None,
+        report=None,
+        gates=None,
+    )
+    with pytest.raises(ValueError, match="invalid table name"):
+        persist_interval_artifacts(
+            spark,
+            calibration=pd.DataFrame(),
+            calibration_table="forecast_calibration; DROP TABLE x",
+            promoted=False,
+            interval=legacy_interval,
+            model_version="5",
+            result_dir="unused",
+            residuals_table="forecast_interval_residuals",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        persist_interval_artifacts(
+            spark,
+            calibration=pd.DataFrame(),
+            calibration_table="forecast_calibration",
+            promoted=False,
+            interval=legacy_interval,
+            model_version="5",
+            result_dir="unused",
+            residuals_table="forecast_interval_residuals; DROP TABLE x",
+        )
+    assert spark.writes == []
+    assert spark.queries == []
+
+
+def test_serving_identity_validates_crafted_summary_values(tmp_path: Path) -> None:
+    """Monitoring identity rejects crafted summary model URIs and reconciliation methods.
+
+    Args:
+        tmp_path: Temporary directory for the training summary file.
+    """
+    with pytest.raises(ValueError, match="invalid model uri"):
+        serving_identity({"champion": {"model_uri": "file:///tmp/model"}})
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        serving_identity({"champion": {"reconciliation": "bottom_up' OR '1'='1"}})
+    path: Path = tmp_path / "summary.json"
+    write_summary_json(
+        str(path),
+        {"champion": {"model_uri": "runs:/abc/model", "reconciliation": "bottom_up"}},
+    )
+    with pytest.raises(ValueError, match="invalid model uri"):
+        load_serving_identity(str(path))
+    write_summary_json(
+        str(path),
+        {
+            "champion": {
+                "registered_version": 6,
+                "model_uri": "models:/demand/6",
+                "reconciliation": "mint_ols",
+            }
+        },
+    )
+    valid: Any = load_serving_identity(str(path))
+    assert valid.model_uri == "models:/demand/6"
+    assert valid.reconciliation == "mint_ols"

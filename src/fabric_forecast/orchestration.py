@@ -16,7 +16,6 @@ here, so the full orchestration can be tested offline with fake adapters.
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -26,6 +25,7 @@ from typing import Any, Protocol
 
 import pandas as pd
 
+from fabric_forecast.atomic_io import atomic_write_json, load_json_object
 from fabric_forecast.config import ForecastConfig, SplitScheme, TuningBudget, load_forecast_config
 from fabric_forecast.monitoring import (
     AlertPolicy,
@@ -48,6 +48,7 @@ from fabric_forecast.reconcile import SERVICES, cross_sectional_frame
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
 from fabric_forecast.select import evaluate_reconciliation_levels, selection_ranking
 from fabric_forecast.series import (
+    OBSERVATION_FLAG_COLUMNS,
     assert_missing_hours,
     build_model_series,
     filter_for_metrics,
@@ -71,9 +72,30 @@ from fabric_forecast.train import (
     window_frame,
 )
 from fabric_forecast.tune import selected_configuration
+from fabric_forecast.validation import (
+    validate_interval_method,
+    validate_model_uri,
+    validate_reconciliation,
+    validate_table_name,
+)
 from fabric_forecast.watermark import Watermark
 
 TRAIN_MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
+
+
+def _training_observation_columns(frame: pd.DataFrame) -> list[str]:
+    """Return model columns plus the DST/missing flags present in ``frame``.
+
+    Args:
+        frame: Source frame that may carry the series flags.
+
+    Returns:
+        The model columns followed by the available flag columns.
+    """
+    flags: list[str] = [flag for flag in OBSERVATION_FLAG_COLUMNS if flag in frame.columns]
+    return [*TRAIN_MODEL_COLUMNS, *flags]
+
+
 INTERVAL_RESIDUAL_SERVING_COLUMNS: tuple[str, ...] = (
     "origin",
     "series",
@@ -382,7 +404,8 @@ class ChampionFit:
         champion_name: Fitted model column name.
         weekly: Whether the champion includes the weekly lag.
         candidate_used: Whether the weekly-lag candidate replaced the final fit.
-        train_and_val: Train plus validation rows used by the final refit.
+        train_and_val: Imputed train plus validation rows used by the final
+            refit, carrying the DST/missing flags when present.
         train: Filtered train rows for metrics.
         val: Filtered validation rows for metrics.
         train_fit: Imputed train rows for fitting.
@@ -562,10 +585,13 @@ class ServingIdentity:
     Attributes:
         registered_version: Registered champion version as a string.
         model_uri: Physical model URI.
+        reconciliation: Active reconciliation method, or an empty string when
+            the training summary does not record one.
     """
 
     registered_version: str
     model_uri: str
+    reconciliation: str = ""
 
 
 @dataclass(frozen=True)
@@ -589,7 +615,8 @@ class MonitoringEvaluation:
         predictions: Predictions after the lookback cutoff.
         merged: Predictions merged with actuals and the lag-7 baseline.
         windows: Per-window relative errors.
-        evaluated: Windows with alert and data-quality flags.
+        evaluated: Windows with alert and data-quality flags; incomplete rows
+            carry the latest completed streak and alert state.
         table: ``gold_monitoring`` rows ready for persistence.
         decision: Retraining decision mapping.
         latest_evaluated: Latest evaluated window per series.
@@ -631,30 +658,54 @@ def sql_timestamp(value: pd.Timestamp) -> str:
 
 
 def load_summary_json(path: str) -> dict[str, Any]:
-    """Read a JSON summary file, returning an empty mapping when absent.
+    """Read a validated JSON summary file, returning an empty mapping when absent.
 
     Args:
         path: Summary file path.
 
     Returns:
         The parsed mapping, or an empty mapping when the file is absent.
+
+    Raises:
+        JsonArtifactError: If the file is corrupt, truncated or not a JSON object.
     """
-    if not os.path.exists(path):
+    try:
+        return load_json_object(path, source=path)
+    except FileNotFoundError:
         return {}
-    with open(path, encoding="utf-8") as handle:
-        payload: dict[str, Any] = json.load(handle)
-    return payload
 
 
 def write_summary_json(path: str, payload: Mapping[str, Any]) -> None:
-    """Write a summary mapping as formatted JSON.
+    """Atomically write a summary mapping as formatted UTF-8 JSON.
 
     Args:
         path: Destination path.
         payload: Summary mapping.
     """
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(dict(payload), handle, indent=2, default=str)
+    atomic_write_json(path, dict(payload), indent=2)
+
+
+def _monitoring_rows(
+    predictions: pd.DataFrame,
+    actuals: pd.DataFrame,
+) -> pd.DataFrame:
+    """Merge predictions and realized actuals into cross-sectional hourly rows.
+
+    Args:
+        predictions: Rows with ``unique_id``, ``ds`` and ``y_hat``.
+        actuals: Rows with ``unique_id``, ``ds`` and ``y``.
+
+    Returns:
+        Cross-sectional rows with ``series``, ``level``, ``ds``, ``y`` and ``y_hat``.
+    """
+    columns: list[str] = ["unique_id", "ds", "y_hat"]
+    merged: pd.DataFrame = predictions.loc[:, columns].merge(
+        actuals.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+    )
+    merged = cross_sectional_frame(merged, value_cols=("y", "y_hat"))
+    merged = merged.rename(columns={"unique_id": "series"})
+    merged["level"] = "hour"
+    return merged
 
 
 def monitoring_windows(
@@ -672,13 +723,7 @@ def monitoring_windows(
     Returns:
         Per-series windows from :func:`window_relative_error`.
     """
-    columns: list[str] = ["unique_id", "ds", "y_hat"]
-    merged: pd.DataFrame = predictions.loc[:, columns].merge(
-        actuals.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
-    )
-    merged = cross_sectional_frame(merged, value_cols=("y", "y_hat"))
-    merged = merged.rename(columns={"unique_id": "series"})
-    merged["level"] = "hour"
+    merged: pd.DataFrame = _monitoring_rows(predictions, actuals)
     merged = merged.merge(
         baseline_source.loc[:, ["series", "ds", "y_lag7"]],
         on=["series", "ds"],
@@ -809,9 +854,13 @@ def fit_champion(
     models: Mapping[str, Any] | None = None,
     fit_final_fn: Callable[..., Any] = fit_final,
     fit_candidate_fn: Callable[..., Any] = fit_weekly_lag_candidate,
-    evaluate_base_fn: Callable[..., dict[str, float]] = evaluate_base,
 ) -> ChampionFit:
     """Refit the selected configuration and apply the weekly-lag candidate.
+
+    The candidate is scored with the configured selection objective: its
+    validation predictions are reconciled with the winning method and scored by
+    :func:`fabric_forecast.select.evaluate_reconciliation_levels` on the
+    configured ``primary_metric`` and levels, not base hourly MASE alone.
 
     Args:
         raw_series: Complete channel model series.
@@ -822,7 +871,6 @@ def fit_champion(
         models: Optional family mapping passed to the final refit.
         fit_final_fn: Final refit override for tests.
         fit_candidate_fn: Weekly-lag candidate override for tests.
-        evaluate_base_fn: Candidate evaluation override for tests.
 
     Returns:
         The fitted champion and its split frames.
@@ -834,11 +882,20 @@ def fit_champion(
     val_raw: pd.DataFrame = window_frame(best_scheme, raw_series, "val")
     train: pd.DataFrame = filter_for_metrics(train_raw)[TRAIN_MODEL_COLUMNS]
     val: pd.DataFrame = filter_for_metrics(val_raw)[TRAIN_MODEL_COLUMNS]
-    train_fit: pd.DataFrame = impute_missing_hours(train_raw)[TRAIN_MODEL_COLUMNS]
-    val_fit: pd.DataFrame = impute_missing_hours(val_raw)[TRAIN_MODEL_COLUMNS]
-    train_and_val: pd.DataFrame = pd.concat([train_fit, val_fit], ignore_index=True)
+    train_fit_full: pd.DataFrame = impute_missing_hours(train_raw)
+    val_fit_full: pd.DataFrame = impute_missing_hours(val_raw)
+    train_fit: pd.DataFrame = train_fit_full[TRAIN_MODEL_COLUMNS]
+    val_fit: pd.DataFrame = val_fit_full[TRAIN_MODEL_COLUMNS]
+    observation_columns: list[str] = _training_observation_columns(train_raw)
+    train_and_val: pd.DataFrame = pd.concat(
+        [
+            train_fit_full[observation_columns],
+            val_fit_full[observation_columns],
+        ],
+        ignore_index=True,
+    )
     final: Any = fit_final_fn(
-        train_and_val,
+        train_and_val[TRAIN_MODEL_COLUMNS],
         config,
         budget,
         family=best_family,
@@ -851,12 +908,30 @@ def fit_champion(
     weekly: bool = weekly_lag_present(final_selected)
     candidate_used: bool = False
     if not weekly:
-        candidate_train: Any = fit_candidate_fn(train_fit, config, champion.models_[champion_name])
-        candidate_metrics: dict[str, float] = evaluate_base_fn(
-            candidate_train, val, train, model_name="weekly_lag"
+        best_reconciliation: str = str(best["reconciliation"])
+        candidate_train: Any = fit_candidate_fn(
+            train_fit, config, champion.models_[champion_name], budget=budget
         )
-        if candidate_metrics["mase_mean"] <= float(best["mase_mean"]):
-            champion = fit_candidate_fn(train_and_val, config, champion.models_[champion_name])
+        candidate_predictions: pd.DataFrame = predict_window(
+            candidate_train, val, model_name="weekly_lag"
+        )
+        candidate_reconciled: pd.DataFrame = reconcile_validation_predictions(
+            candidate_predictions, method=best_reconciliation
+        )
+        candidate_metrics: dict[str, float] = evaluate_reconciliation_levels(
+            val[["unique_id", "ds", "y"]],
+            candidate_reconciled,
+            train,
+            levels=config.selection.levels,
+            primary_metric=config.selection.primary_metric,
+        )
+        if float(candidate_metrics["selection_score"]) <= float(best["selection_score"]):
+            champion = fit_candidate_fn(
+                train_and_val[TRAIN_MODEL_COLUMNS],
+                config,
+                champion.models_[champion_name],
+                budget=budget,
+            )
             champion_name = "weekly_lag"
             weekly = True
             candidate_used = True
@@ -1105,15 +1180,19 @@ def write_baseline_table(spark: SparkLike, rows: pd.DataFrame, *, table: str) ->
         spark: Spark session adapter.
         rows: Baseline rows to write.
         table: Target baseline table.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    table_name: str = validate_table_name(table)
     frame: Any = spark.createDataFrame(rows)
-    if not spark.catalog.tableExists(table):
-        frame.write.format("delta").saveAsTable(table)
+    if not spark.catalog.tableExists(table_name):
+        frame.write.format("delta").saveAsTable(table_name)
         return
     view: str = f"_forecast_baseline_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
     spark.sql(
-        f"MERGE INTO {table} AS target USING {view} AS source "
+        f"MERGE INTO {table_name} AS target USING {view} AS source "
         "ON target.registered_version = source.registered_version "
         "AND target.series = source.series "
         "AND target.level = source.level "
@@ -1145,6 +1224,10 @@ def evaluate_august_holdout(
 ) -> HoldoutResult:
     """Evaluate the challenger on August with the D22 comparison guards.
 
+    The August frame carries the DST/missing flags and imputed gap-free values
+    into the walk-forward; the August metrics and monitoring actuals exclude
+    flagged observations.
+
     Args:
         raw_series: Complete channel model series.
         train_and_val: Train plus validation rows.
@@ -1170,7 +1253,7 @@ def evaluate_august_holdout(
     """
     scheme: SplitScheme = config.splits[scheme_name]
     august_full: pd.DataFrame = impute_missing_hours(window_frame(scheme, raw_series, "test"))
-    august: pd.DataFrame = august_full[TRAIN_MODEL_COLUMNS]
+    august: pd.DataFrame = august_full[_training_observation_columns(august_full)]
     august_actuals: pd.DataFrame = filter_for_metrics(august_full)[TRAIN_MODEL_COLUMNS]
     holdout_available: bool = has_full_product_window(train_and_val, august, config)
     challenger_r: float | None = None
@@ -1210,10 +1293,14 @@ def evaluate_august_holdout(
                 )
                 champion_r = aggregate_r_k(champion_rows)
                 challenger_losses: pd.Series = window_loss_series(
-                    window_mean_absolute_error(challenger_rows)
+                    window_mean_absolute_error(
+                        _monitoring_rows(challenger_walk.predictions, august_actuals)
+                    )
                 )
                 champion_losses: pd.Series = window_loss_series(
-                    window_mean_absolute_error(champion_rows)
+                    window_mean_absolute_error(
+                        _monitoring_rows(serving_walk.predictions, august_actuals)
+                    )
                 )
                 common: pd.Index = challenger_losses.index.intersection(champion_losses.index)
                 if len(common) >= 2:
@@ -1225,6 +1312,7 @@ def evaluate_august_holdout(
                 tag_version(
                     client, registered_model, version, "champion_guard_error", str(guard_error)
                 )
+                raise
         august_metrics = {"status": "ok", **challenger_walk.metrics}
         with logger.start_run(run_name=f"august-{best_scheme_name}-{best_family}"):
             logger.log_metrics(challenger_walk.metrics)
@@ -1248,6 +1336,7 @@ def apply_promotion_guard(
     champion_r: float | None,
     dm_pvalue: float | None,
     interval_gates: Mapping[str, Any] | None,
+    interval_method: str | None = None,
     version: int | str,
     smoke: bool,
     holdout_available: bool,
@@ -1266,6 +1355,8 @@ def apply_promotion_guard(
         champion_r: Serving champion August ``R_k``.
         dm_pvalue: Diebold-Mariano p-value.
         interval_gates: Interval calibration gates, if any.
+        interval_method: Interval method of the candidate, recorded in the
+            champion block when the candidate is promoted.
         version: Registered candidate version.
         smoke: Whether this is a smoke run.
         holdout_available: Whether a full August holdout is available.
@@ -1340,12 +1431,16 @@ def apply_promotion_guard(
     else:
         set_stage(client, registered_model, version, "Staging")
     champion_block: dict[str, Any] = dict(serving_block)
-    if decision.action == "promote" or not serving_block:
+    if decision.action == "promote":
         champion_block = {
             **dict(candidate_block),
             "model_uri": serving_uri,
             "alias_supported": alias_supported,
         }
+        if interval_method is not None:
+            champion_block["interval_method"] = interval_method
+    elif champion_block and not champion_block.get("interval_method"):
+        champion_block["interval_method"] = str(previous_summary.get("interval_method") or "legacy")
     return PromotionOutcome(
         decision=decision,
         promotion=promotion,
@@ -1365,6 +1460,7 @@ def build_interval_calibration(
     model_version: str,
     run_id: str,
     smoke: bool,
+    method: str | None = None,
 ) -> IntervalCalibration:
     """Run the origin-bootstrap interval backtest and gates when configured.
 
@@ -1376,13 +1472,14 @@ def build_interval_calibration(
         model_version: Registered model version.
         run_id: Training run id.
         smoke: Whether this is a smoke run.
+        method: Interval method override; defaults to the configured method.
 
     Returns:
         The interval calibration artifacts (empty for the legacy method).
     """
-    method: str = config.interval_calibration.method
-    if method == "legacy":
-        return IntervalCalibration(method=method, residuals=None, report=None, gates=None)
+    active_method: str = method or config.interval_calibration.method
+    if active_method == "legacy":
+        return IntervalCalibration(method=active_method, residuals=None, report=None, gates=None)
     calibration_settings: Any = config.interval_calibration
     backtest_origins: int = 8 if smoke else calibration_settings.origins
     residuals: pd.DataFrame = build_interval_residuals(
@@ -1391,14 +1488,16 @@ def build_interval_calibration(
         config,
         model_name=model_name,
         model_version=model_version,
-        interval_method=method,
+        interval_method=active_method,
         origins=backtest_origins,
         refit_weeks=calibration_settings.refit_weeks,
         run_id=run_id,
     )
     report: pd.DataFrame = build_interval_report(residuals, config)
     gates: dict[str, Any] = evaluate_interval_gates(report)
-    return IntervalCalibration(method=method, residuals=residuals, report=report, gates=gates)
+    return IntervalCalibration(
+        method=active_method, residuals=residuals, report=report, gates=gates
+    )
 
 
 def persist_interval_artifacts(
@@ -1411,58 +1510,78 @@ def persist_interval_artifacts(
     model_version: str,
     result_dir: str,
     residuals_table: str,
+    serving_interval: IntervalCalibration | None = None,
 ) -> IntervalArtifactsResult:
     """Persist calibration and interval artifacts for one training run.
+
+    ``interval`` supplies the candidate report and promotion gates. When
+    ``serving_interval`` is given, its residuals are persisted instead, keyed
+    by ``model_version`` (the effective serving version) and its method, so a
+    retained candidate never replaces the serving model's residual partition.
 
     Args:
         spark: Spark session adapter.
         calibration: Calibration frame to overwrite when promoted.
         calibration_table: Calibration table name.
         promoted: Whether the candidate was promoted.
-        interval: Interval calibration artifacts.
-        model_version: Registered model version.
+        interval: Candidate interval calibration artifacts (report and gates).
+        model_version: Effective serving model version for persisted residuals.
         result_dir: Directory for ``interval_report.json``.
         residuals_table: Residual table name.
+        serving_interval: Optional interval artifacts of the serving model whose
+            residuals are persisted instead of the candidate's.
 
     Returns:
         The persistence flags and row counts.
 
     Raises:
-        ValueError: If a non-legacy method is missing its computed artifacts.
+        ValueError: If a non-legacy method is missing its computed artifacts or
+            a table name is invalid.
     """
+    calibration_name: str = validate_table_name(calibration_table)
+    residuals_name: str = validate_table_name(residuals_table)
     calibration_written: bool = False
     if promoted:
         spark.createDataFrame(calibration).write.mode("overwrite").option(
             "overwriteSchema", "true"
-        ).format("delta").saveAsTable(calibration_table)
+        ).format("delta").saveAsTable(calibration_name)
         calibration_written = True
+    residuals_interval: IntervalCalibration = serving_interval or interval
     interval_residuals_written: bool = False
     interval_residual_rows: int = 0
     interval_report_rows: int = 0
     interval_calibration_version: str | None = None
     interval_gates_passed: bool = True
     if interval.method != "legacy":
-        if interval.residuals is None or interval.report is None:
+        if interval.report is None:
             raise ValueError("the interval calibration report was not computed")
-        interval_residual_rows = len(interval.residuals)
         interval_report_rows = len(interval.report)
-        interval_calibration_version = str(model_version)
         interval_gates_passed = bool(
             interval.gates is not None and interval.gates.get("passed", False)
         )
-        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        spark.createDataFrame(interval.residuals).write.mode("overwrite").partitionBy(
-            "model_version", "interval_method"
-        ).format("delta").saveAsTable(residuals_table)
-        interval_residuals_written = True
         report_payload: dict[str, Any] = {
             "gates": interval.gates,
             "rows": interval.report.to_dict(orient="records"),
         }
-        with open(
-            os.path.join(result_dir, "interval_report.json"), "w", encoding="utf-8"
-        ) as handle:
-            json.dump(report_payload, handle, indent=2, default=str)
+        atomic_write_json(
+            f"{result_dir}/interval_report.json",
+            report_payload,
+            indent=2,
+        )
+    if residuals_interval.method != "legacy":
+        if residuals_interval.residuals is None:
+            raise ValueError("the interval residuals were not computed")
+        residuals_frame: pd.DataFrame = residuals_interval.residuals.assign(
+            model_version=str(model_version),
+            interval_method=str(residuals_interval.method),
+        )
+        interval_residual_rows = len(residuals_frame)
+        interval_calibration_version = str(model_version)
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        spark.createDataFrame(residuals_frame).write.mode("overwrite").partitionBy(
+            "model_version", "interval_method"
+        ).format("delta").saveAsTable(residuals_name)
+        interval_residuals_written = True
     return IntervalArtifactsResult(
         calibration_written=calibration_written,
         interval_residuals_written=interval_residuals_written,
@@ -1567,6 +1686,12 @@ def select_serving_configuration(
 ) -> ServingSelection:
     """Resolve serving model, reconciliation, version and interval method.
 
+    The champion block is authoritative for the model URI, reconciliation,
+    registered version and interval method. The top-level summary reconciliation
+    and interval method are legacy fallbacks for summaries written before the
+    champion block carried them; an empty champion block falls back to the
+    legacy defaults so a retained candidate cannot change the served model.
+
     Args:
         train_summary: Training summary mapping.
         default_model_uri: Fallback model URI.
@@ -1574,19 +1699,34 @@ def select_serving_configuration(
 
     Returns:
         The resolved serving selection.
+
+    Raises:
+        ValueError: If the model URI, reconciliation method or interval method
+            is malformed or outside the configured allowlist.
     """
+    default_uri: str = validate_model_uri(default_model_uri)
+    default_method: str = validate_reconciliation(default_reconciliation)
+    registered_model: str = default_uri[len("models:/") :].replace("@", "/", 1).split("/", 1)[0]
     champion: Any = train_summary.get("champion") or {}
     if not isinstance(champion, Mapping):
         champion = {}
-    model_uri: str = str(champion.get("model_uri") or default_model_uri)
-    reconciliation: str = str(
-        champion.get("reconciliation")
-        or train_summary.get("reconciliation")
-        or default_reconciliation
+    model_uri: str = validate_model_uri(
+        str(champion.get("model_uri") or default_uri),
+        registered_model=registered_model,
+    )
+    reconciliation: str = validate_reconciliation(
+        str(champion.get("reconciliation") or train_summary.get("reconciliation") or default_method)
     )
     serving_version: str = str(champion.get("registered_version") or "")
-    summary_method: str = str(train_summary.get("interval_method") or "")
-    interval_method: str = summary_method or "legacy"
+    champion_method: str = str(champion.get("interval_method") or "")
+    if champion_method:
+        interval_method: str = validate_interval_method(champion_method)
+    elif champion:
+        interval_method = validate_interval_method(
+            str(train_summary.get("interval_method") or "") or "legacy"
+        )
+    else:
+        interval_method = "legacy"
     return ServingSelection(
         model_uri=model_uri,
         reconciliation=reconciliation,
@@ -1616,15 +1756,19 @@ def load_interval_residuals(
 
     Returns:
         The filtered residuals and their calibration run id.
+
+    Raises:
+        ValueError: If the interval method or table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    method: str = validate_interval_method(interval_method)
+    if not spark.catalog.tableExists(table_name):
         return IntervalResiduals(residuals=None, calibration_run_id=None)
     predicate: str = (
-        f"model_version = {sql_literal(model_version)} "
-        f"AND interval_method = {sql_literal(interval_method)}"
+        f"model_version = {sql_literal(model_version)} AND interval_method = {sql_literal(method)}"
     )
     frame: pd.DataFrame = (
-        spark.read.table(table)
+        spark.read.table(table_name)
         .filter(predicate)
         .select(*INTERVAL_RESIDUAL_SERVING_COLUMNS)
         .toPandas()
@@ -1654,21 +1798,27 @@ def load_serving_calibration(
 
     Returns:
         The calibration frame and optional bootstrap residuals/run id.
+
+    Raises:
+        ValueError: If the interval method or a table name is invalid.
     """
-    if interval_method == "origin_bootstrap_v1":
+    method: str = validate_interval_method(interval_method)
+    residuals_name: str = validate_table_name(residuals_table)
+    calibration_name: str = validate_table_name(calibration_table)
+    if method == "origin_bootstrap_v1":
         calibration: pd.DataFrame = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])
         loaded: IntervalResiduals = load_interval_residuals(
             spark,
-            table=residuals_table,
+            table=residuals_name,
             model_version=serving_version,
-            interval_method=interval_method,
+            interval_method=method,
         )
         return ServingCalibration(
             calibration=calibration,
             interval_residuals=loaded.residuals,
             calibration_run_id=loaded.calibration_run_id,
         )
-    legacy: pd.DataFrame = spark.read.table(calibration_table).toPandas()
+    legacy: pd.DataFrame = spark.read.table(calibration_name).toPandas()
     legacy["ds"] = pd.to_datetime(legacy["ds"], utc=True)
     return ServingCalibration(calibration=legacy, interval_residuals=None, calibration_run_id=None)
 
@@ -1825,14 +1975,21 @@ def serving_identity(summary: Mapping[str, Any]) -> ServingIdentity:
         summary: Training summary mapping.
 
     Returns:
-        The registered version and model URI.
+        The registered version, model URI and active reconciliation method.
+
+    Raises:
+        ValueError: If the summary model URI or reconciliation method is
+            malformed or outside the allowlist.
     """
     champion: Any = summary.get("champion") or {}
     if not isinstance(champion, Mapping):
         champion = {}
+    model_uri: str = str(champion.get("model_uri") or "")
+    reconciliation: str = str(champion.get("reconciliation") or summary.get("reconciliation") or "")
     return ServingIdentity(
         registered_version=str(champion.get("registered_version") or ""),
-        model_uri=str(champion.get("model_uri") or ""),
+        model_uri=validate_model_uri(model_uri) if model_uri else "",
+        reconciliation=validate_reconciliation(reconciliation) if reconciliation else "",
     )
 
 
@@ -1848,42 +2005,97 @@ def load_serving_identity(path: str) -> ServingIdentity:
     return serving_identity(load_summary_json(path))
 
 
+def load_monitoring_data_through(
+    spark: SparkLike,
+    *,
+    table: str,
+    services: Sequence[str] = SERVICES,
+) -> pd.Timestamp | None:
+    """Read the latest finalized actual hour from the gold hourly table.
+
+    The timestamp is the maximum ``pickup_hour`` (naive New York local wall
+    time) across the monitored services converted to UTC. It anchors the
+    monitoring lookback so a future forecast horizon cannot shorten the window
+    of realized hours.
+
+    Args:
+        spark: Spark session adapter.
+        table: Gold hourly demand table.
+        services: Channel series identifiers.
+
+    Returns:
+        The latest finalized UTC hour, or ``None`` when the table is absent or
+        has no finalized rows.
+
+    Raises:
+        ValueError: If the table name is invalid.
+    """
+    table_name: str = validate_table_name(table)
+    if not spark.catalog.tableExists(table_name):
+        return None
+    services_sql: str = ", ".join(sql_literal(service) for service in services)
+    base: Any = spark.read.table(table_name).filter(f"service IN ({services_sql})")
+    rows: list[Any] = base.agg({"pickup_hour": "max"}).collect()
+    if not rows or rows[0][0] is None or bool(pd.isna(rows[0][0])):
+        return None
+    local: pd.Timestamp = pd.Timestamp(rows[0][0])
+    if local.tzinfo is None:
+        local = local.tz_localize(NEW_YORK_TIMEZONE, ambiguous=True, nonexistent="shift_forward")
+    return local.tz_convert("UTC")
+
+
 def load_monitoring_predictions(
     spark: SparkLike,
     *,
     table: str,
     lookback_days: int,
+    data_through: pd.Timestamp | None,
+    reconciliation: str,
     services: Sequence[str] = SERVICES,
 ) -> LoadedPredictions:
     """Load hourly reconciled predictions with the lookback cutoff in Spark.
 
-    The Spark filter applies the level/variant predicates, the required series
-    list and the ``target_start_utc >= max - lookback_days`` cutoff; only the
-    four prediction columns are collected before latest-origin selection.
+    The cutoff is anchored to the latest finalized actual hour (``data_through``)
+    instead of the maximum predicted target, so a full future forecast horizon
+    does not shorten the realized lookback window. The Spark filter applies the
+    level/variant predicates, the active reconciliation method, the required
+    series list and the ``target_start_utc >= data_through - lookback_days``
+    cutoff; only the four prediction columns are collected before latest-origin
+    selection. An empty reconciliation (a legacy summary without an active
+    method) yields no predictions.
 
     Args:
         spark: Spark session adapter.
         table: Predictions table.
         lookback_days: Lookback window in days.
+        data_through: Latest finalized actual hour in UTC used to anchor the
+            cutoff; ``None`` when no finalized actual hour is available.
+        reconciliation: Active reconciliation method; rows written with another
+            method are excluded so monitoring never mixes methods.
         services: Channel series identifiers.
 
     Returns:
         The latest-origin predictions and the UTC cutoff applied.
+
+    Raises:
+        ValueError: If the reconciliation method or table name is invalid.
     """
+    table_name: str = validate_table_name(table)
+    method: str = validate_reconciliation(reconciliation) if reconciliation else ""
     empty: pd.DataFrame = pd.DataFrame(columns=["series", "ds", "y_hat"])
-    if not spark.catalog.tableExists(table):
+    if data_through is None:
         return LoadedPredictions(predictions=empty, cutoff=None)
-    base: Any = spark.read.table(table).where("level = 'hour' AND variant = 'reconciled'")
-    rows: list[Any] = base.agg({"target_start_utc": "max"}).collect()
-    if not rows or rows[0][0] is None or bool(pd.isna(rows[0][0])):
-        return LoadedPredictions(predictions=empty, cutoff=None)
-    max_ts: pd.Timestamp = pd.Timestamp(rows[0][0])
-    if max_ts.tzinfo is None:
-        max_ts = max_ts.tz_localize("UTC")
-    cutoff: pd.Timestamp = max_ts - timedelta(days=lookback_days)
+    anchor: pd.Timestamp = pd.Timestamp(data_through)
+    if anchor.tzinfo is None:
+        anchor = anchor.tz_localize("UTC")
+    cutoff: pd.Timestamp = anchor - timedelta(days=lookback_days)
+    if not method or not spark.catalog.tableExists(table_name):
+        return LoadedPredictions(predictions=empty, cutoff=cutoff)
+    base: Any = spark.read.table(table_name).where("level = 'hour' AND variant = 'reconciled'")
     services_sql: str = ", ".join(sql_literal(service) for service in services)
     predicate: str = (
-        f"series IN ({services_sql}) AND target_start_utc >= TIMESTAMP '{sql_timestamp(cutoff)}'"
+        f"series IN ({services_sql}) AND reconciliation = {sql_literal(method)} "
+        f"AND target_start_utc >= TIMESTAMP {sql_literal(sql_timestamp(cutoff))}"
     )
     frame: pd.DataFrame = base.filter(predicate).select(*MONITORING_PREDICTION_COLUMNS).toPandas()
     if frame.empty:
@@ -1921,8 +2133,12 @@ def load_monitoring_actuals(
 
     Returns:
         Rows with ``series``, UTC ``ds`` and ``y``.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    source: Any = spark.read.table(table)
+    table_name: str = validate_table_name(table)
+    source: Any = spark.read.table(table_name)
     gold: pd.DataFrame
     if cutoff is not None:
         threshold: pd.Timestamp = pd.Timestamp(cutoff)
@@ -1933,7 +2149,7 @@ def load_monitoring_actuals(
         services_sql: str = ", ".join(sql_literal(service) for service in services)
         predicate: str = (
             f"service IN ({services_sql}) "
-            f"AND pickup_hour >= TIMESTAMP '{sql_timestamp(local_threshold)}'"
+            f"AND pickup_hour >= TIMESTAMP {sql_literal(sql_timestamp(local_threshold))}"
         )
         filtered_gold: pd.DataFrame = (
             source.filter(predicate).select("service", "pickup_hour", "trips").toPandas()
@@ -1958,12 +2174,16 @@ def load_monitoring_baseline(spark: SparkLike, *, table: str, version: str) -> p
 
     Returns:
         Rows with ``series`` and ``r0``; empty when no baseline is available.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    table_name: str = validate_table_name(table)
     columns: list[str] = ["series", "r0"]
-    if not version or not spark.catalog.tableExists(table):
+    if not version or not spark.catalog.tableExists(table_name):
         return pd.DataFrame(columns=columns)
     frame: pd.DataFrame = (
-        spark.read.table(table)
+        spark.read.table(table_name)
         .filter(f"registered_version = {sql_literal(version)}")
         .select("series", "r0")
         .toPandas()
@@ -1985,6 +2205,10 @@ def evaluate_monitoring_run(
 ) -> MonitoringEvaluation:
     """Build the monitored windows, alert evaluation and monitoring table.
 
+    The lookback cutoff is anchored to the latest finalized actual hour
+    (``actuals["ds"].max()``) instead of the maximum predicted target, so a
+    future forecast horizon does not shorten the realized lookback window.
+
     Args:
         predictions: Predictions after the Spark cutoff.
         actuals: Finalized actual rows.
@@ -1999,8 +2223,12 @@ def evaluate_monitoring_run(
     Returns:
         The filtered predictions, windows, evaluated rows, table and decision.
     """
-    cutoff: pd.Timestamp = pd.Timestamp(predictions["ds"].max() - timedelta(days=lookback_days))
-    filtered_predictions: pd.DataFrame = predictions.loc[predictions["ds"] >= cutoff].copy()
+    if actuals.empty:
+        filtered_predictions: pd.DataFrame = predictions.iloc[0:0].copy()
+    else:
+        anchor: pd.Timestamp = pd.Timestamp(actuals["ds"].max())
+        cutoff: pd.Timestamp = anchor - timedelta(days=lookback_days)
+        filtered_predictions = predictions.loc[predictions["ds"] >= cutoff].copy()
     merged: pd.DataFrame = filtered_predictions.merge(actuals, on=["series", "ds"], how="inner")
     merged["level"] = "hour"
     merged = merged.merge(
@@ -2113,6 +2341,9 @@ def build_monitoring_summary(
 ) -> dict[str, Any]:
     """Build the monitoring summary for a run that evaluated windows.
 
+    ``alerts`` and ``retrain_requested`` reflect each series' latest completed
+    window, while ``dq_alerts`` still reports a trailing incomplete window.
+
     Args:
         version: Serving registered version.
         model_uri: Serving model URI.
@@ -2127,6 +2358,18 @@ def build_monitoring_summary(
     """
     finished: datetime = finished_at or datetime.now(UTC)
     latest_evaluated: pd.DataFrame = evaluation.latest_evaluated
+    alerts: int
+    completed_columns: set[str] = {"series", "window_start", "alert", "complete"}
+    if not evaluation.evaluated.empty and completed_columns.issubset(evaluation.evaluated.columns):
+        ordered: pd.DataFrame = evaluation.evaluated.assign(
+            _order=pd.to_datetime(evaluation.evaluated["window_start"], errors="coerce")
+        ).sort_values(["series", "_order"], kind="mergesort")
+        latest_completed: pd.DataFrame = (
+            ordered.loc[ordered["complete"].astype(bool)].groupby("series", sort=False).tail(1)
+        )
+        alerts = int(latest_completed["alert"].astype(bool).sum())
+    else:
+        alerts = int(latest_evaluated["alert"].sum()) if not latest_evaluated.empty else 0
     return {
         "status": "ok" if not baseline.empty else "baseline-missing",
         "serving_version": version,
@@ -2135,7 +2378,7 @@ def build_monitoring_summary(
         "windows": len(evaluation.evaluated),
         "windows_written": len(evaluation.table),
         "monitoring_table": monitoring_table,
-        "alerts": (int(latest_evaluated["alert"].sum()) if not latest_evaluated.empty else 0),
+        "alerts": alerts,
         "dq_alerts": (int(latest_evaluated["dq_alert"].sum()) if not latest_evaluated.empty else 0),
         "retrain_requested": bool(evaluation.decision["requested"]),
         "retrain_context": evaluation.decision,
@@ -2155,29 +2398,39 @@ def write_monitoring_table(
     schema: Any,
     table_name: str,
 ) -> None:
-    """Append newly evaluated monitoring windows without rewriting history.
+    """Merge evaluated monitoring windows, maturing incomplete rows until finalized.
+
+    New windows are inserted. A matching row whose stored ``complete`` flag is
+    false is updated while the window is still incomplete, so a first-seen
+    partial UTC-day row matures once the full 24 hours are observed. A row
+    stored with ``complete = true`` is frozen and later runs do not rewrite it.
 
     Args:
         spark: Spark session adapter.
         table: Rows from :func:`build_monitoring_table`.
         schema: Schema for the empty first run.
         table_name: Target monitoring table.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    name: str = validate_table_name(table_name)
     if table.empty:
-        if not spark.catalog.tableExists(table_name):
-            spark.createDataFrame([], schema=schema).write.format("delta").saveAsTable(table_name)
+        if not spark.catalog.tableExists(name):
+            spark.createDataFrame([], schema=schema).write.format("delta").saveAsTable(name)
         return
     frame: Any = spark.createDataFrame(table)
-    if not spark.catalog.tableExists(table_name):
-        frame.write.format("delta").saveAsTable(table_name)
+    if not spark.catalog.tableExists(name):
+        frame.write.format("delta").saveAsTable(name)
         return
     view: str = f"_gold_monitoring_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
     spark.sql(
-        f"MERGE INTO {table_name} AS target USING {view} AS source "
+        f"MERGE INTO {name} AS target USING {view} AS source "
         "ON target.series = source.series "
         "AND target.level = source.level "
         "AND target.window_start = source.window_start "
+        "WHEN MATCHED AND target.complete = false THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
 
@@ -2231,10 +2484,14 @@ def run_train_forecast(
     """
     summary_path: str = f"{result_dir}/summary.json"
     try:
+        hourly_name: str = validate_table_name(hourly_table)
+        baseline_name: str = validate_table_name(baseline_table)
+        calibration_name: str = validate_table_name(calibration_table)
+        residuals_name: str = validate_table_name(interval_residuals_table)
         config: ForecastConfig = load_forecast_config(config_path)
         budget: TuningBudget = config.tuning["smoke" if smoke else "full"]
         gold: pd.DataFrame = (
-            spark.read.table(hourly_table).select("service", "pickup_hour", "trips").toPandas()
+            spark.read.table(hourly_name).select("service", "pickup_hour", "trips").toPandas()
         )
         raw_series: pd.DataFrame = build_model_series(gold)
         missing_counts: dict[str, int] = assert_missing_hours(
@@ -2308,7 +2565,7 @@ def run_train_forecast(
             run_id=run_id,
         )
         baseline_rows: pd.DataFrame = baseline.baseline_rows
-        write_baseline_table(spark, baseline_rows, table=baseline_table)
+        write_baseline_table(spark, baseline_rows, table=baseline_name)
         previous_summary: dict[str, Any] = load_summary_json(summary_path)
         serving_block: dict[str, Any] = dict(previous_summary.get("champion") or {})
         holdout: HoldoutResult = evaluate_august_holdout(
@@ -2363,6 +2620,7 @@ def run_train_forecast(
             champion_r=holdout.champion_r,
             dm_pvalue=holdout.dm_pvalue,
             interval_gates=interval.gates,
+            interval_method=interval.method,
             version=version,
             smoke=smoke,
             holdout_available=holdout.holdout_available,
@@ -2371,15 +2629,50 @@ def run_train_forecast(
             registered_model=registered_model,
             alias_name=champion_alias,
         )
+        champion_block: Mapping[str, Any] = promotion.champion_block
+        champion_version: str = str(champion_block.get("registered_version") or "")
+        champion_method: str = str(
+            champion_block.get("interval_method") or interval.method or "legacy"
+        )
+        effective_version: str = str(version)
+        serving_interval: IntervalCalibration = interval
+        if promotion.decision.action != "promote":
+            if not champion_version or champion_method == "legacy":
+                serving_interval = IntervalCalibration(
+                    method="legacy", residuals=None, report=None, gates=None
+                )
+                if champion_version:
+                    effective_version = champion_version
+            elif champion_version == str(version) and champion_method == interval.method:
+                effective_version = champion_version
+            else:
+                effective_version = champion_version
+                serving_uri: str = str(
+                    champion_block.get("model_uri")
+                    or f"models:/{registered_model}/{champion_version}"
+                )
+                serving_model: Any = flavor.load_model(model_uri=serving_uri)
+                serving_name: str = str(next(iter(serving_model.models_)))
+                serving_interval = build_interval_calibration(
+                    serving_model,
+                    train_and_val,
+                    config,
+                    model_name=serving_name,
+                    model_version=champion_version,
+                    run_id=run_id,
+                    smoke=smoke,
+                    method=champion_method,
+                )
         artifacts: IntervalArtifactsResult = persist_interval_artifacts(
             spark,
             calibration=calibration,
-            calibration_table=calibration_table,
+            calibration_table=calibration_name,
             promoted=promotion.decision.action == "promote",
             interval=interval,
-            model_version=str(version),
+            serving_interval=serving_interval,
+            model_version=effective_version,
             result_dir=result_dir,
-            residuals_table=interval_residuals_table,
+            residuals_table=residuals_name,
         )
         completed_at: datetime = finished_at if finished_at is not None else datetime.now(UTC)
         summary: dict[str, Any] = build_training_summary(
@@ -2457,17 +2750,28 @@ def run_monitor_forecast(
     """
     summary_path: str = f"{result_dir}/summary.json"
     try:
+        hourly_name: str = validate_table_name(hourly_table)
+        predictions_name: str = validate_table_name(predictions_table)
+        monitoring_name: str = validate_table_name(monitoring_table)
+        baseline_name: str = validate_table_name(baseline_table)
         current: datetime = now if now is not None else datetime.now(UTC)
         monitor_run_id: str = run_id if run_id is not None else str(uuid.uuid4())
         identity: ServingIdentity = load_serving_identity(train_summary_path)
         version: str = identity.registered_version
         model_uri: str = identity.model_uri
+        data_through: pd.Timestamp | None = None
+        if spark.catalog.tableExists(predictions_name):
+            data_through = load_monitoring_data_through(spark, table=hourly_name)
         loaded_predictions: LoadedPredictions = load_monitoring_predictions(
-            spark, table=predictions_table, lookback_days=lookback_days
+            spark,
+            table=predictions_name,
+            lookback_days=lookback_days,
+            data_through=data_through,
+            reconciliation=identity.reconciliation,
         )
         predictions: pd.DataFrame = loaded_predictions.predictions
         actuals: pd.DataFrame = load_monitoring_actuals(
-            spark, table=hourly_table, cutoff=loaded_predictions.cutoff
+            spark, table=hourly_name, cutoff=loaded_predictions.cutoff
         )
         if actuals.empty:
             raise ValueError("gold_demand_hourly has no finalized rows")
@@ -2483,7 +2787,7 @@ def run_monitor_forecast(
             print(json.dumps(no_predictions, indent=2, default=str))
             return no_predictions
         baseline: pd.DataFrame = load_monitoring_baseline(
-            spark, table=baseline_table, version=version
+            spark, table=baseline_name, version=version
         )
         evaluation: MonitoringEvaluation = evaluate_monitoring_run(
             predictions,
@@ -2500,9 +2804,9 @@ def run_monitor_forecast(
             spark,
             evaluation.table,
             schema=monitoring_schema,
-            table_name=monitoring_table,
+            table_name=monitoring_name,
         )
-        table_exists: bool = bool(spark.catalog.tableExists(monitoring_table))
+        table_exists: bool = bool(spark.catalog.tableExists(monitoring_name))
         if evaluation.table.empty:
             empty: dict[str, Any] = build_monitoring_no_windows_summary(
                 version=version,
@@ -2568,6 +2872,7 @@ __all__: list[str] = [
     "load_interval_residuals",
     "load_monitoring_actuals",
     "load_monitoring_baseline",
+    "load_monitoring_data_through",
     "load_monitoring_predictions",
     "load_serving_calibration",
     "load_serving_identity",

@@ -45,7 +45,11 @@ __all__: list[str] = [
     "merge_ledger",
     "next_actionable",
     "quarantine",
+    "quarantined_keys",
+    "renew_lease",
+    "requeue",
     "service_list",
+    "stuck_window",
     "summarize",
     "window_complete",
 ]
@@ -458,6 +462,62 @@ def quarantine(row: LedgerRow) -> LedgerRow:
     return replace(row, status=ReplayStatus.QUARANTINED)
 
 
+def renew_lease(row: LedgerRow, *, run_id: str, now: datetime) -> LedgerRow:
+    """Return a running row with its lease timestamp extended by its owner.
+
+    Renewal refreshes ``started_at`` so ``next_actionable`` and the ledger claim
+    guard treat the lease as live for another lease window. Only the run that
+    owns a running row can renew it, so a reclaimed row is never extended by its
+    previous owner.
+
+    Args:
+        row: Current ledger row.
+        run_id: Run that must own the row.
+        now: Renewal timestamp.
+
+    Returns:
+        The row with ``started_at`` set to ``now``.
+
+    Raises:
+        ValueError: If ``now`` is naive, the row is not running, or another run
+            owns it.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    if row.status is not ReplayStatus.RUNNING:
+        raise ValueError(f"only running rows can renew a lease; got {row.status.value}")
+    if row.run_id != run_id:
+        raise ValueError(f"row is owned by {row.run_id!r}, not {run_id!r}")
+    return replace(row, started_at=now)
+
+
+def requeue(row: LedgerRow) -> LedgerRow:
+    """Return a quarantined row reset to pending for a new attempt budget.
+
+    Only quarantined rows can be reset; pending, running, failed, missing and
+    done rows are rejected so an operator recovery never rewinds active work.
+
+    Args:
+        row: Current ledger row.
+
+    Returns:
+        A pending copy with zero attempts and cleared timestamps and run id.
+
+    Raises:
+        ValueError: If the row is not quarantined.
+    """
+    if row.status is not ReplayStatus.QUARANTINED:
+        raise ValueError(f"only quarantined rows can be requeued; got {row.status.value}")
+    return replace(
+        row,
+        status=ReplayStatus.PENDING,
+        attempts=0,
+        started_at=None,
+        ended_at=None,
+        run_id=None,
+    )
+
+
 def apply_row(rows: Iterable[LedgerRow], updated: LedgerRow) -> list[LedgerRow]:
     """Return the ledger with the row of the same key replaced.
 
@@ -484,6 +544,41 @@ def summarize(rows: Iterable[LedgerRow]) -> dict[str, int]:
     for row in rows:
         counts[row.status.value] += 1
     return counts
+
+
+def quarantined_keys(rows: Iterable[LedgerRow]) -> list[dict[str, str]]:
+    """Return the ledger keys of quarantined rows, in ledger order.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        Each quarantined key as ``{"slice_id": ISO-8601 UTC, "service": name}``.
+    """
+    return [
+        {"slice_id": as_utc(row.slice_id).isoformat(), "service": row.service}
+        for row in rows
+        if row.status is ReplayStatus.QUARANTINED
+    ]
+
+
+def stuck_window(rows: Iterable[LedgerRow]) -> dict[str, Any]:
+    """Describe quarantined rows that keep the replay window incomplete.
+
+    Args:
+        rows: Ledger rows.
+
+    Returns:
+        A mapping with ``stuck``, ``quarantined``, ``quarantined_keys`` and
+        ``services`` in ledger order.
+    """
+    quarantined: list[LedgerRow] = [row for row in rows if row.status is ReplayStatus.QUARANTINED]
+    return {
+        "stuck": bool(quarantined),
+        "quarantined": len(quarantined),
+        "quarantined_keys": quarantined_keys(quarantined),
+        "services": list(dict.fromkeys(row.service for row in quarantined)),
+    }
 
 
 def window_complete(rows: Iterable[LedgerRow]) -> bool:

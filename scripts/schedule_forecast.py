@@ -44,15 +44,66 @@ DEFAULT_INTERVALS: dict[str, int] = {
     "replay": REPLAY_DEFAULT_INTERVAL,
 }
 DEFAULT_TIMEZONE: str = "Eastern Standard Time"
-SCHEDULE_PROFILES: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles()
-ITEM_PATHS: dict[str, str] = {
-    item: str(path)
-    for settings in SCHEDULE_PROFILES.values()
-    for item, path in settings["items"].items()
-}
-PROFILE_ITEMS: dict[str, frozenset[str]] = {
-    profile: frozenset(settings["items"]) for profile, settings in SCHEDULE_PROFILES.items()
-}
+
+
+def scheduling_profiles() -> dict[str, dict[str, Any]]:
+    """Load every configured profile's ``[scheduling]`` settings.
+
+    Profiles are read from ``CONFIG_DIR`` when called, never at import time,
+    so a malformed profile file cannot break importing the CLI or ``--help``.
+
+    Returns:
+        Mapping from profile name to its validated scheduling settings.
+
+    Raises:
+        ValueError: If a profile's ``[scheduling]`` block is malformed.
+        OSError: If a profile file cannot be read.
+    """
+    return fabric_config.available_scheduling_profiles(CONFIG_DIR)
+
+
+def profile_item_paths() -> dict[str, dict[str, str]]:
+    """Return configured schedule item paths keyed by profile then item.
+
+    Item keys are scoped to their profile, so two profiles may reuse an item
+    key with different notebook paths without overwriting each other.
+
+    Returns:
+        Mapping from profile name to its ``{item_key: notebook_path}`` map.
+
+    Raises:
+        ValueError: If a profile's ``[scheduling]`` block is malformed.
+        OSError: If a profile file cannot be read.
+    """
+    profiles: dict[str, dict[str, Any]] = scheduling_profiles()
+    return {
+        str(profile): {str(item): str(path) for item, path in settings["items"].items()}
+        for profile, settings in profiles.items()
+    }
+
+
+def item_path(profile: str, item: str) -> str:
+    """Return the configured notebook path for a profile's scheduled item.
+
+    Args:
+        profile: Workspace profile name.
+        item: Schedule item key configured under ``[scheduling.items]``.
+
+    Returns:
+        The relative Fabric item path of the scheduled notebook.
+
+    Raises:
+        ValueError: If the profile is invalid or the item key is not
+            configured for that profile.
+    """
+    settings: dict[str, Any] = fabric_config.scheduling_settings(profile, CONFIG_DIR)
+    items: dict[str, str] = settings["items"]
+    if item not in items:
+        raise ValueError(
+            f"item {item!r} is not supported for profile {profile!r}; "
+            f"expected one of {sorted(items)}"
+        )
+    return str(items[item])
 
 
 def default_item_path(profile: str = DEFAULT_PROFILE) -> str:
@@ -105,8 +156,9 @@ def validate_args(
     Raises:
         ValueError: If the profile/item combination is unsupported, the
             interval is not positive, the dates are malformed or reversed.
+        OSError: If a profile file cannot be read.
     """
-    profiles: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles(CONFIG_DIR)
+    profiles: dict[str, dict[str, Any]] = scheduling_profiles()
     if profile not in profiles:
         raise ValueError(f"unsupported profile {profile!r}; expected one of {sorted(profiles)}")
     profile_items: list[str] = sorted(profiles[profile]["items"])
@@ -146,6 +198,24 @@ def load_config(profile: str = DEFAULT_PROFILE) -> dict[str, Any]:
         OSError: If the profile TOML cannot be read.
     """
     return fabric_config.load_config(profile, CONFIG_DIR)
+
+
+def required_workspace(config: dict[str, Any]) -> str:
+    """Return the configured workspace name or raise a clear error.
+
+    Args:
+        config: Profile TOML mapping.
+
+    Returns:
+        The non-empty target workspace display name.
+
+    Raises:
+        ValueError: If the profile has no ``workspace`` key or it is blank.
+    """
+    workspace: str = str(config.get("workspace", "")).strip()
+    if not workspace:
+        raise ValueError("the profile TOML has no `workspace`")
+    return workspace
 
 
 def schedule_payload(start: str, end: str, interval: int, timezone_id: str) -> dict[str, Any]:
@@ -332,22 +402,39 @@ def existing_schedule_id(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line arguments.
 
+    Profiles are read while parsing arguments, not at import time. When a
+    profile file is malformed, ``--help`` still renders the option reference
+    from the built-in default item keys instead of failing before argparse.
+
     Args:
         argv: Argument list; defaults to ``sys.argv[1:]``.
 
     Returns:
         The parsed arguments.
+
+    Raises:
+        ValueError: If a profile file is malformed and ``--help`` was not
+            requested.
+        OSError: If a profile file cannot be read and ``--help`` was not
+            requested.
     """
+    effective_argv: list[str] = list(sys.argv[1:] if argv is None else argv)
+    help_requested: bool = any(token in ("-h", "--help") for token in effective_argv)
+    try:
+        profiles: dict[str, dict[str, Any]] = scheduling_profiles()
+    except (OSError, ValueError):
+        if not help_requested:
+            raise
+        item_names: list[str] = sorted(DEFAULT_INTERVALS)
+        default_item: str = "serve"
+    else:
+        item_names = sorted({item for settings in profiles.values() for item in settings["items"]})
+        default_settings: dict[str, Any] = profiles.get(DEFAULT_PROFILE, {})
+        default_item = str(
+            default_settings.get("default_item", item_names[0] if item_names else "serve")
+        )
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         description="Create or update the hourly Serve_Forecast or Monitor_Forecast schedule."
-    )
-    profiles: dict[str, dict[str, Any]] = fabric_config.available_scheduling_profiles(CONFIG_DIR)
-    item_names: list[str] = sorted(
-        {item for settings in profiles.values() for item in settings["items"]}
-    )
-    default_settings: dict[str, Any] = profiles.get(DEFAULT_PROFILE, {})
-    default_item: str = str(
-        default_settings.get("default_item", item_names[0] if item_names else "serve")
     )
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
     parser.add_argument("--item", choices=item_names, default=default_item)
@@ -365,7 +452,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--timezone", default=DEFAULT_TIMEZONE)
     parser.add_argument("--dry-run", action="store_true", help="Print the command only")
-    return parser.parse_args(argv)
+    return parser.parse_args(effective_argv)
 
 
 def main(
@@ -380,17 +467,27 @@ def main(
         runner: Optional subprocess runner for tests.
 
     Returns:
-        ``0`` when the schedule command succeeds, ``1`` on validation or CLI
-        failure.
+        ``0`` when the schedule command succeeds, ``1`` on validation, config,
+        OS or CLI failure (never raises ``SystemExit`` for config errors).
     """
-    args: argparse.Namespace = parse_args(argv)
+    try:
+        args: argparse.Namespace = parse_args(argv)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"cannot load scheduling profiles: {exc}\n")
+        return 1
     profile: str = str(args.profile)
     item: str = str(args.item)
     start: str = str(args.start) if args.start else default_start()
-    interval: int = int(args.interval) if args.interval is not None else DEFAULT_INTERVALS[item]
+    if args.interval is not None:
+        interval: int = int(args.interval)
+    elif item in DEFAULT_INTERVALS:
+        interval = DEFAULT_INTERVALS[item]
+    else:
+        sys.stderr.write(f"no default --interval configured for item {item!r}\n")
+        return 1
     try:
         validate_args(profile, item, start, str(args.end), interval)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     try:
@@ -398,26 +495,30 @@ def main(
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"cannot read profile config for {profile!r}: {exc}\n")
         return 1
-    workspace: str = str(config.get("workspace", "")).strip()
-    if not workspace:
-        raise SystemExit("the profile TOML has no `workspace`")
-    payload: dict[str, Any] = schedule_payload(start, str(args.end), interval, str(args.timezone))
     try:
-        item_path: str = str(fabric_config.scheduling_settings(profile, CONFIG_DIR)["items"][item])
+        workspace: str = required_workspace(config)
+        payload: dict[str, Any] = schedule_payload(
+            start, str(args.end), interval, str(args.timezone)
+        )
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
+    try:
+        resolved_item_path: str = item_path(profile, item)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     if args.dry_run:
-        print(" ".join(command(workspace, payload, item_path)))
+        print(" ".join(command(workspace, payload, resolved_item_path)))
         return 0
     try:
-        schedule_id: str | None = existing_schedule_id(workspace, item_path, runner=runner)
+        schedule_id: str | None = existing_schedule_id(workspace, resolved_item_path, runner=runner)
         if schedule_id is None:
-            fab_args: list[str] = _create_args(workspace, payload, item_path)
+            fab_args: list[str] = _create_args(workspace, payload, resolved_item_path)
         else:
-            fab_args = update_command(workspace, schedule_id, payload, item_path)[1:-1]
+            fab_args = update_command(workspace, schedule_id, payload, resolved_item_path)[1:-1]
         envelope: dict[str, Any] = fabric_cli.run_fab(fab_args, runner=runner)
-    except fabric_cli.FabricError as exc:
+    except (fabric_cli.FabricError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(json.dumps(envelope) + "\n")

@@ -230,8 +230,12 @@ def _analytics_engine(tmp_path: Path) -> Engine:
                 {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
                 {"service": "yellow", "pickup_hour": "2026-08-01 00:30:00", "trips": 5},
                 {"service": "green", "pickup_hour": "2026-08-01 00:00:00", "trips": 3},
+                {"service": "fhv", "pickup_hour": "2026-08-01 00:00:00", "trips": 4},
+                {"service": "fhvhv", "pickup_hour": "2026-08-01 00:00:00", "trips": 1},
                 {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 7},
                 {"service": "green", "pickup_hour": "2026-08-01 01:00:00", "trips": 2},
+                {"service": "fhv", "pickup_hour": "2026-08-01 01:00:00", "trips": 1},
+                {"service": "fhvhv", "pickup_hour": "2026-08-01 01:00:00", "trips": 1},
             ],
         )
         connection.execute(
@@ -333,9 +337,9 @@ def test_load_actuals_aligns_windows_and_sums_channels(tmp_path: Path) -> None:
     }
     assert values[("yellow", 0)] == 15.0
     assert values[("green", 0)] == 3.0
-    assert values[("total", 0)] == 18.0
+    assert values[("total", 0)] == 23.0
     assert values[("yellow", 1)] == 7.0
-    assert values[("total", 1)] == 9.0
+    assert values[("total", 1)] == 11.0
     yellow: pd.DataFrame = dashboard.load_actuals(
         engine, origin=ORIGIN, series="yellow", level="hour", schema=""
     )
@@ -615,6 +619,59 @@ def test_load_actuals_rejects_an_interior_hour_gap(tmp_path: Path) -> None:
     assert float(complete["y"].iloc[0]) == 6.0
 
 
+def test_load_actuals_excludes_hours_missing_an_expected_channel(tmp_path: Path) -> None:
+    """A total hour missing one expected channel is excluded from total actuals.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    engine: Engine = create_engine(f"sqlite:///{tmp_path / 'missing_channel.db'}")
+    with engine.begin() as connection:
+        connection.execute(text(PREDICTIONS_DDL))
+        connection.execute(text(DEMAND_DDL))
+        for series in ("total", "yellow"):
+            _insert_prediction(
+                connection,
+                series=series,
+                level="hour",
+                h=0,
+                start="2026-08-01 00:00:00",
+                end="2026-08-01 01:00:00",
+                start_utc="2026-08-01 04:00:00",
+                end_utc="2026-08-01 05:00:00",
+            )
+            _insert_prediction(
+                connection,
+                series=series,
+                level="hour",
+                h=1,
+                start="2026-08-01 01:00:00",
+                end="2026-08-01 02:00:00",
+                start_utc="2026-08-01 05:00:00",
+                end_utc="2026-08-01 06:00:00",
+            )
+        connection.execute(
+            text("INSERT INTO gold_demand_hourly VALUES (:service, :pickup_hour, :trips)"),
+            [
+                {"service": "yellow", "pickup_hour": "2026-08-01 00:00:00", "trips": 10},
+                {"service": "green", "pickup_hour": "2026-08-01 00:00:00", "trips": 5},
+                {"service": "fhv", "pickup_hour": "2026-08-01 00:00:00", "trips": 3},
+                {"service": "fhvhv", "pickup_hour": "2026-08-01 00:00:00", "trips": 2},
+                {"service": "yellow", "pickup_hour": "2026-08-01 01:00:00", "trips": 7},
+                {"service": "green", "pickup_hour": "2026-08-01 01:00:00", "trips": 4},
+                {"service": "fhv", "pickup_hour": "2026-08-01 01:00:00", "trips": 3},
+            ],
+        )
+    actuals: pd.DataFrame = dashboard.load_actuals(engine, origin=ORIGIN, schema="")
+    values: dict[tuple[str, int], float] = {
+        (str(row.series), int(row.h)): float(row.y) for row in actuals.itertuples()
+    }
+    assert values[("total", 0)] == 20.0
+    assert ("total", 1) not in values
+    assert values[("yellow", 0)] == 10.0
+    assert values[("yellow", 1)] == 7.0
+
+
 def test_load_watermark_tolerates_legacy_columns(tmp_path: Path) -> None:
     """Legacy watermark tables without wall-clock columns load with nulls.
 
@@ -639,6 +696,8 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
         },
         now=now,
     )
+    assert fresh["available"] is True
+    assert fresh["state"] == "fresh"
     assert fresh["stale"] is False
     assert fresh["age_minutes"] == pytest.approx(5.0)
     assert fresh["clock_source"] == "wall"
@@ -650,15 +709,30 @@ def test_watermark_freshness_handles_fresh_stale_replay_and_legacy() -> None:
         },
         now=now,
     )
+    assert stale["available"] is True
+    assert stale["state"] == "stale"
     assert stale["stale"] is True
     assert stale["age_minutes"] == pytest.approx(240.0)
     assert stale["clock_source"] == "replay"
     legacy: Any = dashboard.watermark_freshness({"issued_at": "2026-12-17 11:50:00"}, now=now)
+    assert legacy["available"] is True
+    assert legacy["state"] == "fresh"
     assert legacy["legacy"] is True
     assert legacy["stale"] is False
+
+
+def test_watermark_freshness_marks_missing_watermark_unavailable_not_stale() -> None:
+    """A missing or empty watermark is unavailable rather than stale."""
+    now: pd.Timestamp = pd.Timestamp("2026-12-17 12:00:00", tz="UTC")
     missing: Any = dashboard.watermark_freshness(None, now=now)
+    assert missing["available"] is False
+    assert missing["state"] == "unavailable"
     assert missing["clock_source"] == "unknown"
-    assert missing["stale"] is True
+    assert missing["stale"] is False
+    empty: Any = dashboard.watermark_freshness({}, now=now)
+    assert empty["available"] is False
+    assert empty["state"] == "unavailable"
+    assert empty["stale"] is False
 
 
 def test_dashboard_local_conversion_handles_dst_boundaries() -> None:

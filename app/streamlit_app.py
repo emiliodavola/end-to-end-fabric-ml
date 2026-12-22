@@ -498,13 +498,62 @@ def format_local_timestamp(value: Any) -> str:
     return parsed.tz_convert(LOCAL_TIMEZONE_LABEL).strftime("%Y-%m-%d %H:%M %Z")
 
 
+def _coerce_utc_timestamps(values: pd.Series) -> pd.Series:
+    """Coerce timestamp-like values to UTC, mapping malformed values to ``NaT``.
+
+    Mixed formats and timezone offsets are accepted so one bad row or driver
+    type value cannot raise during rendering.
+
+    Args:
+        values: Timestamp-like values as strings, datetimes or a mix.
+
+    Returns:
+        A timezone-aware UTC datetime series; unparseable values become ``NaT``.
+    """
+    return pd.to_datetime(values, utc=True, errors="coerce", format="mixed")
+
+
+def _coerce_naive_timestamps(values: pd.Series) -> pd.Series:
+    """Coerce timestamp values to timezone-naive wall times, tolerating bad input.
+
+    Existing naive values keep their displayed wall-clock time, timezone-aware
+    values are normalized to UTC before the offset is dropped, and malformed
+    values become ``NaT``.
+
+    Args:
+        values: Timestamp-like values as strings, datetimes or a mix.
+
+    Returns:
+        A timezone-naive datetime series with ``NaT`` for unparseable values.
+    """
+    return _coerce_utc_timestamps(values).dt.tz_localize(None)
+
+
+def _coerce_monitoring_timestamps(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a monitoring frame copy with timestamp columns coerced to UTC.
+
+    Args:
+        frame: Monitoring rows with optional ``window_start``, ``window_end``
+            and ``created_at`` columns.
+
+    Returns:
+        A copy whose present timestamp columns are timezone-aware UTC datetimes
+        with malformed values mapped to ``NaT``.
+    """
+    normalized: pd.DataFrame = frame.copy()
+    for column in ("window_start", "window_end", "created_at"):
+        if column in normalized.columns:
+            normalized[column] = _coerce_utc_timestamps(normalized[column])
+    return normalized
+
+
 @dataclass(frozen=True)
 class DashboardError:
     """A sanitized user-facing error with a server-log correlation reference.
 
     Attributes:
         category: Failure category (``configuration``, ``missing_table``,
-            ``authentication``, ``endpoint`` or ``unknown``).
+            ``authentication``, ``endpoint``, ``unavailable`` or ``unknown``).
         message: Sanitized guidance safe to render publicly.
         reference: Correlation identifier also logged server-side.
     """
@@ -637,11 +686,18 @@ def classify_exception(exc: BaseException) -> str:
 
 
 def safe_error(exc: BaseException, *, context: str) -> DashboardError:
-    """Log an exception server-side and return sanitized user guidance.
+    """Log a sanitized failure category and reference, then return user guidance.
+
+    Raw exception text and tracebacks are never logged because they can contain
+    SQL hosts, tenant or client identifiers, or credential detail. Only the
+    correlation reference, the failure category and a static operation context
+    are recorded so an operator can correlate the public reference with the
+    server log.
 
     Args:
-        exc: Caught exception.
-        context: Short internal description of the failed operation.
+        exc: Caught exception (inspected only for classification).
+        context: Static short description of the failed operation; never raw
+            exception text.
 
     Returns:
         The sanitized :class:`DashboardError` with a correlation reference.
@@ -653,10 +709,29 @@ def safe_error(exc: BaseException, *, context: str) -> DashboardError:
         reference,
         category,
         context,
-        exc_info=(type(exc), exc, exc.__traceback__),
     )
     message: str = f"{_CATEGORY_MESSAGES[category]} Reference: {reference}."
     return DashboardError(category=category, message=message, reference=reference)
+
+
+def _unavailable_watermark_error() -> DashboardError:
+    """Build sanitized guidance and a reference for an empty watermark table.
+
+    Returns:
+        A :class:`DashboardError` marked ``unavailable`` with guidance and a
+        server-log correlation reference.
+    """
+    reference: str = uuid.uuid4().hex[:12]
+    LOGGER.warning(
+        "dashboard watermark unavailable reference=%s category=unavailable context=load watermark",
+        reference,
+    )
+    message: str = (
+        "Forecast freshness cannot be verified because `forecast_watermark` is empty. "
+        "Verify the SQL database and schema expose the table, then try Refresh data. "
+        f"Reference: {reference}."
+    )
+    return DashboardError(category="unavailable", message=message, reference=reference)
 
 
 def readiness_probe(
@@ -808,7 +883,7 @@ def _display_frame(rows: pd.DataFrame) -> pd.DataFrame:
         The copy with timestamp parsed and formatted label columns.
     """
     display: pd.DataFrame = rows.copy()
-    display["target_start_local"] = pd.to_datetime(display["target_start_local"])
+    display["target_start_local"] = _coerce_naive_timestamps(display["target_start_local"])
     for column in ("y_hat", "lo_85", "hi_85", "lo_90", "hi_90"):
         if column in display.columns:
             display[f"{column}_label"] = display[column].map(format_number)
@@ -1022,10 +1097,13 @@ def build_forecast_chart(
     for layer in layers[1:]:
         chart = chart + layer
     if day_rules:
-        times: pd.Series = pd.to_datetime(display["target_start_local"])
-        boundaries: pd.DatetimeIndex = pd.date_range(
-            times.min().normalize(), times.max().normalize(), freq="D"
-        )[1:]
+        times: pd.Series = _coerce_naive_timestamps(display["target_start_local"])
+        valid_times: pd.Series = times.dropna()
+        boundaries: pd.DatetimeIndex = pd.DatetimeIndex([])
+        if not valid_times.empty:
+            boundaries = pd.date_range(
+                valid_times.min().normalize(), valid_times.max().normalize(), freq="D"
+            )[1:]
         if len(boundaries) > 0:
             guides: pd.DataFrame = pd.DataFrame(
                 {
@@ -1102,7 +1180,7 @@ def render_forecast_table(
     series: str,
     level: str,
 ) -> None:
-    """Render the collapsible slice table with CSV download.
+    """Render the collapsible slice table with timezone-labeled headers and CSV download.
 
     Args:
         rows: Selected slice with optional actuals and comparison columns.
@@ -1112,7 +1190,7 @@ def render_forecast_table(
     with st.expander("Data table", expanded=False):
         numeric: list[str] = [column for column in NUMERIC_COLUMNS if column in rows.columns]
         display: pd.DataFrame = rows.copy()
-        display["target_start_local"] = pd.to_datetime(display["target_start_local"])
+        display["target_start_local"] = _coerce_naive_timestamps(display["target_start_local"])
         table_columns: list[str] = [
             column
             for column in (
@@ -1123,7 +1201,12 @@ def render_forecast_table(
             )
             if column in display.columns
         ]
-        table: pd.DataFrame = display.loc[:, table_columns]
+        table: pd.DataFrame = display.loc[:, table_columns].rename(
+            columns={
+                "target_start_local": f"target_start_local ({LOCAL_TIMEZONE_LABEL})",
+                "target_end_local": f"target_end_local ({LOCAL_TIMEZONE_LABEL})",
+            }
+        )
         styled: Any = table.style.format(
             {column: format_number for column in numeric},
             na_rep="",
@@ -1334,17 +1417,31 @@ def render_forecast_view(
         st.caption(_no_overlap_message(selected_origin))
 
     if show_all_series:
-        has_compare_all: bool = secondary_frame is not None
-        render_legend(has_actual=actuals_frame is not None, has_compare=has_compare_all)
-        columns: list[Any] = list(st.columns(2, gap="medium"))
-        for index, series_name in enumerate(series_available):
-            series_rows: pd.DataFrame = series_rows_for_display(
-                level_frame,
-                series_name=series_name,
-                level=selected_level,
-                actuals_frame=actuals_frame,
-                secondary_frame=secondary_frame,
+        series_frames: list[tuple[str, pd.DataFrame]] = [
+            (
+                series_name,
+                series_rows_for_display(
+                    level_frame,
+                    series_name=series_name,
+                    level=selected_level,
+                    actuals_frame=actuals_frame,
+                    secondary_frame=secondary_frame,
+                ),
             )
+            for series_name in series_available
+        ]
+        has_actual_all: bool = any(
+            "y" in series_rows.columns and bool(series_rows["y"].notna().any())
+            for _, series_rows in series_frames
+        )
+        has_compare_all: bool = any(
+            "y_hat_compare" in series_rows.columns
+            and bool(series_rows["y_hat_compare"].notna().any())
+            for _, series_rows in series_frames
+        )
+        render_legend(has_actual=has_actual_all, has_compare=has_compare_all)
+        columns: list[Any] = list(st.columns(2, gap="medium"))
+        for index, (series_name, series_rows) in enumerate(series_frames):
             series_domain: tuple[float, float] = series_y_domain(series_rows)
             with columns[index % 2]:
                 chart: Any = build_forecast_chart(
@@ -1561,7 +1658,8 @@ def monitoring_latest_display(monitoring: pd.DataFrame) -> pd.DataFrame:
         One display row per series with the current R_k, breach, alert and
         data-quality status, excluding internal model/run identifiers.
     """
-    latest: pd.DataFrame = dashboard.latest_monitoring(monitoring)
+    normalized: pd.DataFrame = _coerce_monitoring_timestamps(monitoring)
+    latest: pd.DataFrame = dashboard.latest_monitoring(normalized)
     columns: list[str] = [
         column
         for column in (
@@ -1580,8 +1678,9 @@ def monitoring_latest_display(monitoring: pd.DataFrame) -> pd.DataFrame:
     display: pd.DataFrame = latest.loc[:, columns].copy()
     for column in ("window_start", "window_end"):
         if column in display.columns:
-            display[column] = pd.to_datetime(display[column]).dt.tz_localize("UTC")
-            display[column] = display[column].dt.strftime("%Y-%m-%d %H:%M UTC")
+            display[column] = _coerce_utc_timestamps(display[column]).dt.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
     renames: dict[str, str] = {
         "window_start": "window_start (UTC)",
         "window_end": "window_end (UTC)",
@@ -1600,9 +1699,11 @@ def render_monitoring_view() -> None:
     else:
         watermark_error = None
     if watermark.empty:
+        unavailable: DashboardError = (
+            watermark_error if watermark_error is not None else _unavailable_watermark_error()
+        )
         st.info("`forecast_watermark` is unavailable or empty on this connection.")
-        if watermark_error is not None:
-            st.caption(watermark_error.message)
+        st.caption(unavailable.message)
     else:
         latest: Any = watermark.iloc[0]
         latest_mapping: Mapping[str, Any] = {str(key): value for key, value in latest.items()}
@@ -1613,6 +1714,7 @@ def render_monitoring_view() -> None:
         lag_alert: bool = bool(pd.notna(lag) and lag > dashboard.LAG_ALERT_MINUTES)
         age: float | None = freshness["age_minutes"]
         values: list[tuple[str, str]] = [
+            ("Watermark state", str(freshness["state"])),
             ("Origin (UTC)", format_timestamp(latest["origin"])),
             ("Data through (UTC)", format_timestamp(latest["data_through"])),
             ("Status", str(latest["status"])),
@@ -1653,6 +1755,7 @@ def render_monitoring_view() -> None:
         if monitoring_error is not None:
             st.caption(monitoring_error.message)
         return
+    monitoring = _coerce_monitoring_timestamps(monitoring)
     summary: dict[str, Any] = dashboard.summarize_monitoring(monitoring)
     values = [
         ("Windows", format_decimal(summary["windows"], 0)),
@@ -1678,7 +1781,7 @@ def render_monitoring_view() -> None:
     ).copy()
     for column in ("window_start", "window_end", "created_at"):
         if column in display.columns:
-            display[column] = pd.to_datetime(display[column], utc=True).dt.strftime(
+            display[column] = _coerce_utc_timestamps(display[column]).dt.strftime(
                 "%Y-%m-%d %H:%M UTC"
             )
     display = display.rename(
@@ -1692,9 +1795,56 @@ def render_monitoring_view() -> None:
 
 
 def main() -> None:
-    """Render the dashboard."""
+    """Render the dashboard behind a sanitized top-level error guard.
+
+    Uncaught rendering errors become generic sanitized guidance with a
+    server-log correlation reference instead of a traceback or raw exception
+    text.
+    """
     st.set_page_config(page_title="Fabric demand forecast", layout="wide")
+    try:
+        _render_dashboard()
+    except Exception as exc:
+        st.error(safe_error(exc, context="render dashboard").message)
+
+
+def _render_view_selector(default_view: str) -> str:
+    """Render the dashboard title and view selector.
+
+    Args:
+        default_view: View selected when the widget has no session state.
+
+    Returns:
+        The selected view name.
+    """
+    header_left: Any
+    header_right: Any
+    header_left, header_right = st.columns([4, 2], vertical_alignment="bottom")
+    with header_left:
+        st.title("Demand forecast")
+    with header_right:
+        view_choice: str | None = st.segmented_control(
+            "View",
+            options=list(VIEWS),
+            default=default_view,
+            label_visibility="collapsed",
+            key="view_nav",
+        )
+    return view_choice if view_choice is not None else default_view
+
+
+def _render_dashboard() -> None:
+    """Render the authenticated dashboard and the selected view."""
     require_authentication()
+    initial_state: dict[str, Any] = dashboard.parse_query_state(
+        st.query_params, origins=[], series=dashboard.SERIES_ORDER
+    )
+    selected_view: str = _render_view_selector(str(initial_state["view"]))
+    if selected_view == "Monitoring":
+        if st.query_params.get("view") != selected_view:
+            st.query_params["view"] = selected_view
+        render_monitoring_view()
+        return
     try:
         origins: list[object] = load_origins()
     except Exception as exc:
@@ -1708,20 +1858,6 @@ def main() -> None:
     state: dict[str, Any] = dashboard.parse_query_state(
         st.query_params, origins=origins, series=dashboard.SERIES_ORDER
     )
-    header_left: Any
-    header_right: Any
-    header_left, header_right = st.columns([4, 2], vertical_alignment="bottom")
-    with header_left:
-        st.title("Demand forecast")
-    with header_right:
-        view_choice: str | None = st.segmented_control(
-            "View",
-            options=list(VIEWS),
-            default=str(state["view"]),
-            label_visibility="collapsed",
-            key="view_nav",
-        )
-    selected_view: str = view_choice if view_choice is not None else str(state["view"])
 
     origin_column: Any
     level_column: Any
@@ -1793,11 +1929,15 @@ def main() -> None:
         return
     updated_at: Any = pd.to_datetime(frame["created_at"], errors="coerce", utc=True).max()
     latest_watermark: Mapping[str, Any] | None = None
+    watermark_rows: pd.DataFrame
+    watermark_error: DashboardError | None = None
     try:
-        watermark_rows: pd.DataFrame = load_watermark()
+        watermark_rows = load_watermark()
     except Exception as exc:
-        safe_error(exc, context="load watermark")
+        watermark_error = safe_error(exc, context="load watermark")
         watermark_rows = pd.DataFrame(columns=list(dashboard.WATERMARK_COLUMNS))
+    if watermark_rows.empty and watermark_error is None:
+        watermark_error = _unavailable_watermark_error()
     if not watermark_rows.empty:
         latest_watermark = {str(key): value for key, value in watermark_rows.iloc[0].items()}
     freshness: dict[str, Any] = dashboard.watermark_freshness(latest_watermark)
@@ -1807,11 +1947,23 @@ def main() -> None:
     chip_items: list[tuple[str, str]] = [
         ("Origin (UTC)", format_timestamp(selected_origin)),
         ("Updated (UTC)", format_timestamp(updated_value)),
+        ("Watermark", str(freshness["state"])),
     ]
     if latest_watermark is not None:
         chip_items.append(("Clock", str(freshness["clock_source"])))
     render_chips(chip_items)
-    if freshness["stale"]:
+    if not freshness["available"]:
+        guidance: str = (
+            watermark_error.message
+            if watermark_error is not None
+            else _CATEGORY_MESSAGES["unknown"]
+        )
+        st.info(
+            "`forecast_watermark` is unavailable on this connection; "
+            "forecast freshness cannot be verified."
+        )
+        st.caption(guidance)
+    elif freshness["stale"]:
         age: float | None = freshness["age_minutes"]
         st.warning(
             "The latest forecast is stale by wall clock"

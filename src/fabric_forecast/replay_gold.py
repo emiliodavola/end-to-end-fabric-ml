@@ -24,6 +24,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fabric_forecast.timegrid import DEFAULT_D_MAX_HOURS
+from fabric_forecast.validation import validate_identifier, validate_table_name
 
 DEFAULT_TIMEZONE: str = "America/New_York"
 GOLD_HOURLY_TABLE: str = "gold_demand_hourly"
@@ -279,9 +280,14 @@ def hourly_merge_sql(
 
     Returns:
         The SQL text.
+
+    Raises:
+        ValueError: If the table name or view identifier is invalid.
     """
+    table_name: str = validate_table_name(table)
+    view_name: str = validate_identifier(view, kind="view")
     return (
-        f"MERGE INTO {table} AS target USING {view} AS source "
+        f"MERGE INTO {table_name} AS target USING {view_name} AS source "
         "ON target.service = source.service "
         "AND target.pickup_hour = source.pickup_hour "
         "WHEN MATCHED THEN UPDATE SET * "

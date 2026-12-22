@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 import schedule_forecast
+
+ROOT: Path = Path(__file__).resolve().parents[1]
 
 
 def _proc(payload: dict[str, object], *, code: int = 0) -> subprocess.CompletedProcess[str]:
@@ -192,6 +196,94 @@ def test_load_config_and_main_reject_profile_traversal() -> None:
     assert result == 1
 
 
+def test_main_missing_workspace_returns_one_without_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A profile without ``workspace`` returns exit code 1 before any Fabric call.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        '[scheduling]\ndefault_item = "serve"\n'
+        '[scheduling.items]\nserve = "ml.Folder/Serve_Forecast.Notebook"\n',
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Record an unexpected Fabric call and fail the test.
+
+        Args:
+            cmd: Command arguments.
+
+        Returns:
+            Never returns; raises ``AssertionError``.
+        """
+        calls.append(cmd)
+        raise AssertionError(f"unexpected fab call: {cmd}")
+
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "analytics",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ],
+        runner=runner,
+    )
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert calls == []
+    assert "workspace" in captured.err
+    assert captured.out == ""
+
+
+def test_main_missing_profile_file_returns_one(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unreadable profile file returns exit code 1 with stderr output.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+
+    def fail_load(_profile: str = schedule_forecast.DEFAULT_PROFILE) -> dict[str, Any]:
+        """Raise the simulated missing-profile error.
+
+        Args:
+            _profile: Workspace profile name.
+
+        Returns:
+            Never returns; raises ``FileNotFoundError``.
+        """
+        raise FileNotFoundError("analytics.toml")
+
+    monkeypatch.setattr(schedule_forecast, "load_config", fail_load)
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "analytics",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ]
+    )
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert "analytics.toml" in captured.err
+
+
 def test_schedule_payload_uses_new_york_timezone() -> None:
     """The schedule asks Fabric for Eastern Standard Time, not a fixed offset."""
     payload: Any = schedule_forecast.schedule_payload(
@@ -221,7 +313,7 @@ def test_schedule_command_can_target_the_monitor_notebook() -> None:
         "2026-12-07T00:00:00", schedule_forecast.DEFAULT_END, 60, "Eastern Standard Time"
     )
     command: Any = schedule_forecast.command(
-        "ws_analytics_dev", payload, schedule_forecast.ITEM_PATHS["monitor"]
+        "ws_analytics_dev", payload, schedule_forecast.item_path("analytics", "monitor")
     )
     assert command[3] == "ws_analytics_dev.Workspace/ml.Folder/Monitor_Forecast.Notebook"
 
@@ -232,7 +324,7 @@ def test_schedule_command_can_target_the_replay_notebook() -> None:
         "2026-12-09T00:00:00", "2026-12-13T00:00:00", 30, "Eastern Standard Time"
     )
     command: Any = schedule_forecast.command(
-        "ws_dataplatform_dev", payload, schedule_forecast.ITEM_PATHS["replay"]
+        "ws_dataplatform_dev", payload, schedule_forecast.item_path("dataplatform", "replay")
     )
     assert command[3] == "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook"
     assert '"interval": 30' in command[5]
@@ -295,3 +387,138 @@ def test_default_interval_matches_each_schedule_kind(
     serve_out: str = capsys.readouterr().out
     assert serve_code == 0
     assert '"interval": 60' in serve_out
+
+
+def test_help_works_with_malformed_profile_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--help`` renders the CLI reference even when a profile file is malformed.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text("[scheduling\n", encoding="utf-8")
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        schedule_forecast.main(["--help"])
+    captured: Any = capsys.readouterr()
+    assert excinfo.value.code == 0
+    assert "usage:" in captured.out
+    assert captured.err == ""
+
+
+def test_malformed_profile_returns_one_without_system_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A malformed profile file reports a clear error with exit code 1.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text("[scheduling\n", encoding="utf-8")
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    result: int = schedule_forecast.main(
+        [
+            "--profile",
+            "analytics",
+            "--start",
+            "2026-12-07T00:00:00",
+            "--end",
+            "2026-12-08T00:00:00",
+        ]
+    )
+    captured: Any = capsys.readouterr()
+    assert result == 1
+    assert captured.out == ""
+    assert "cannot load scheduling profiles" in captured.err
+
+
+def test_dead_module_globals_are_removed() -> None:
+    """Import-time derived scheduling globals are gone."""
+    for name in ("SCHEDULE_PROFILES", "ITEM_PATHS", "PROFILE_ITEMS"):
+        assert not hasattr(schedule_forecast, name), name
+
+
+def test_import_does_not_read_profile_files() -> None:
+    """Importing the module works even when a configured profile is malformed."""
+    scripts_dir: str = str(ROOT / "scripts")
+    program: str = (
+        "import pathlib, sys, tempfile\n"
+        f"sys.path.insert(0, {scripts_dir!r})\n"
+        "import fabric_config\n"
+        "with tempfile.TemporaryDirectory() as raw:\n"
+        "    tmp = pathlib.Path(raw)\n"
+        "    (tmp / 'broken.toml').write_text('[scheduling', encoding='utf-8')\n"
+        "    fabric_config.CONFIG_DIR = tmp\n"
+        "    import schedule_forecast\n"
+        "    print(schedule_forecast.DEFAULT_PROFILE)\n"
+    )
+    result: subprocess.CompletedProcess[str] = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "analytics"
+
+
+def test_duplicate_item_keys_resolve_per_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Profiles may reuse an item key without overwriting each other's path.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    (tmp_path / "analytics.toml").write_text(
+        'workspace = "ws_analytics_custom"\n'
+        '[scheduling]\ndefault_item = "serve"\n'
+        '[scheduling.items]\nserve = "ml.Folder/Analytics_Serve.Notebook"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "dataplatform.toml").write_text(
+        'workspace = "ws_platform_custom"\n'
+        '[scheduling]\ndefault_item = "serve"\n'
+        '[scheduling.items]\nserve = "ops.Folder/Platform_Serve.Notebook"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(schedule_forecast, "CONFIG_DIR", tmp_path)
+    assert schedule_forecast.profile_item_paths() == {
+        "analytics": {"serve": "ml.Folder/Analytics_Serve.Notebook"},
+        "dataplatform": {"serve": "ops.Folder/Platform_Serve.Notebook"},
+    }
+    assert schedule_forecast.item_path("analytics", "serve") == "ml.Folder/Analytics_Serve.Notebook"
+    assert (
+        schedule_forecast.item_path("dataplatform", "serve") == "ops.Folder/Platform_Serve.Notebook"
+    )
+    with pytest.raises(ValueError, match="not supported for profile"):
+        schedule_forecast.item_path("analytics", "monitor")
+    common: list[str] = [
+        "--start",
+        "2026-12-07T00:00:00",
+        "--end",
+        "2026-12-08T00:00:00",
+        "--interval",
+        "60",
+        "--dry-run",
+    ]
+    assert schedule_forecast.main(["--profile", "analytics", "--item", "serve", *common]) == 0
+    analytics_out: str = capsys.readouterr().out
+    assert "ws_analytics_custom.Workspace/ml.Folder/Analytics_Serve.Notebook" in analytics_out
+    assert schedule_forecast.main(["--profile", "dataplatform", "--item", "serve", *common]) == 0
+    platform_out: str = capsys.readouterr().out
+    assert "ws_platform_custom.Workspace/ops.Folder/Platform_Serve.Notebook" in platform_out

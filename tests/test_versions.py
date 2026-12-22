@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,49 @@ import pytest
 import versions
 
 ROOT: Path = Path(__file__).resolve().parents[1]
+
+
+def _manifest(timestamp: str = "2026-12-20T10:00:00+00:00") -> dict[str, Any]:
+    """Build a minimal manifest with provenance for drift-check tests.
+
+    Args:
+        timestamp: ``generated_at`` value to stamp on the manifest.
+
+    Returns:
+        The manifest carrying a matching ``content_hash``.
+    """
+    manifest: dict[str, Any] = {
+        "generated_at": timestamp,
+        "fabric": {
+            "capacity": {
+                "display_name": "Trial",
+                "sku": "FTL64",
+                "region": "South Central US",
+                "state": "Active",
+            },
+            "workspaces": {
+                "ws_analytics_dev": {
+                    "default_pool": "Starter Pool",
+                    "max_executors": "9",
+                    "max_node_count": "10",
+                    "profile": "analytics",
+                    "runtime_version": "2.0",
+                }
+            },
+            "environments": {
+                "Forecast_Environment": {
+                    "profile": "analytics",
+                    "runtime_version": "2.0",
+                }
+            },
+            "runtime_components": dict(versions.RUNTIME_COMPONENTS["2.0"]),
+            "mlflow": "Fabric-managed (not exposed by the runtime settings)",
+            "rest_api": "v1",
+        },
+        "sources": ["https://example.com"],
+    }
+    manifest["content_hash"] = versions.content_hash(manifest)
+    return manifest
 
 
 def test_parse_runtime_version(tmp_path: Path) -> None:
@@ -247,3 +291,137 @@ def test_comparable_ignores_volatile_fields() -> None:
     """Drift checks ignore the timestamp."""
     manifest: dict[Any, Any] = {"generated_at": "a", "fabric": {"x": 1}}
     assert versions.comparable(manifest) == {"fabric": {"x": 1}}
+
+
+def test_drift_errors_accepts_a_consistent_snapshot() -> None:
+    """A consistent snapshot and generated Markdown report no drift."""
+    manifest: dict[str, Any] = _manifest()
+    live: dict[str, Any] = _manifest(timestamp="2026-12-21T11:00:00+00:00")
+    assert versions.drift_errors(manifest, live, versions.render_markdown(manifest)) == []
+
+
+def test_drift_errors_rejects_changed_content_without_regeneration() -> None:
+    """Hand-edited snapshot content that no longer matches its hash is stale."""
+    manifest: dict[str, Any] = _manifest()
+    manifest["fabric"]["environments"]["Dataplatform_Environment"] = {
+        "profile": "dataplatform",
+        "runtime_version": "2.0",
+    }
+    errors: list[str] = versions.drift_errors(
+        manifest, manifest, versions.render_markdown(manifest)
+    )
+    assert errors == ["snapshot content_hash does not match its contents; run scripts/versions.py"]
+
+
+def test_parse_generated_at_requires_utc_iso_timestamp() -> None:
+    """Generated timestamps must be ISO-8601 in UTC."""
+    assert versions.parse_generated_at(_manifest()) == datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    with pytest.raises(ValueError, match="UTC"):
+        versions.parse_generated_at({"generated_at": "2026-12-20T10:00:00"})
+    with pytest.raises(ValueError, match="ISO-8601"):
+        versions.parse_generated_at({"generated_at": "not-a-timestamp"})
+    with pytest.raises(ValueError, match="missing"):
+        versions.parse_generated_at({})
+
+
+def test_drift_errors_rejects_invalid_timestamp_provenance() -> None:
+    """A missing or naive generated_at is invalid provenance."""
+    manifest: dict[str, Any] = _manifest()
+    markdown: str = versions.render_markdown(manifest)
+    manifest.pop("generated_at")
+    manifest["content_hash"] = versions.content_hash(manifest)
+    errors: list[str] = versions.drift_errors(manifest, manifest, markdown)
+    assert any("generated_at" in error for error in errors)
+    naive: dict[str, Any] = _manifest(timestamp="2026-12-20T10:00:00")
+    naive_errors: list[str] = versions.drift_errors(naive, naive, versions.render_markdown(naive))
+    assert any("UTC" in error for error in naive_errors)
+
+
+def test_drift_errors_rejects_docs_timestamp_mismatch() -> None:
+    """Docs with a different Generated at value are stale provenance."""
+    manifest: dict[str, Any] = _manifest()
+    markdown: str = versions.render_markdown(manifest).replace(
+        "2026-12-20T10:00:00+00:00", "2026-12-06T22:54:52.936120+00:00"
+    )
+    errors: list[str] = versions.drift_errors(manifest, manifest, markdown)
+    assert any("generated_at" in error for error in errors)
+
+
+def test_drift_errors_rejects_stale_markdown_content() -> None:
+    """Docs that omit an Environment no longer match the snapshot."""
+    manifest: dict[str, Any] = _manifest()
+    markdown: str = versions.render_markdown(manifest).replace(
+        "| `Forecast_Environment` | `analytics` | `2.0` |\n", ""
+    )
+    errors: list[str] = versions.drift_errors(manifest, manifest, markdown)
+    assert errors == [
+        "docs/fabric-versions.md is out of date with conf/fabric-versions.json; "
+        "run scripts/versions.py"
+    ]
+
+
+def test_drift_errors_reports_live_content_change() -> None:
+    """A changed live platform is reported as content drift."""
+    current: dict[str, Any] = _manifest()
+    live: dict[str, Any] = _manifest(timestamp="2026-12-21T11:00:00+00:00")
+    live["fabric"]["environments"]["Dataplatform_Environment"] = {
+        "profile": "dataplatform",
+        "runtime_version": "2.0",
+    }
+    live["content_hash"] = versions.content_hash(live)
+    errors: list[str] = versions.drift_errors(current, live, versions.render_markdown(current))
+    assert errors == [
+        "Fabric platform versions changed; rerun scripts/versions.py and review the diff."
+    ]
+
+
+def test_main_check_rejects_provenance_drift(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """``--check`` exits nonzero when the snapshot provenance is stale.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+        tmp_path: Temporary directory fixture.
+    """
+    manifest: dict[str, Any] = _manifest()
+    json_path: Path = tmp_path / "fabric-versions.json"
+    markdown_path: Path = tmp_path / "fabric-versions.md"
+    json_path.write_text(json.dumps(manifest), encoding="utf-8")
+    markdown_path.write_text(versions.render_markdown(manifest), encoding="utf-8")
+    monkeypatch.setattr(
+        versions,
+        "build_manifest",
+        lambda: _manifest(timestamp="2026-12-21T11:00:00+00:00"),
+    )
+    monkeypatch.setattr(versions, "JSON_PATH", json_path)
+    monkeypatch.setattr(versions, "MARKDOWN_PATH", markdown_path)
+    assert versions.main(["--check"]) == 0
+    assert "Fabric platform versions are up to date." in capsys.readouterr().out
+    markdown_path.write_text(
+        versions.render_markdown(_manifest(timestamp="2026-12-06T22:54:52.936120+00:00")),
+        encoding="utf-8",
+    )
+    assert versions.main(["--check"]) == 1
+    assert "docs/fabric-versions.md" in capsys.readouterr().out
+    markdown_path.unlink()
+    assert versions.main(["--check"]) == 1
+    assert "missing" in capsys.readouterr().out
+    json_path.write_text("{broken", encoding="utf-8")
+    assert versions.main(["--check"]) == 1
+    assert "invalid JSON" in capsys.readouterr().out
+
+
+def test_committed_snapshot_has_consistent_provenance() -> None:
+    """The committed JSON timestamp and hash match the generated Markdown."""
+    manifest: Any = json.loads((ROOT / "conf" / "fabric-versions.json").read_text(encoding="utf-8"))
+    markdown: str = (ROOT / "docs" / "fabric-versions.md").read_text(encoding="utf-8")
+    timestamp: datetime = versions.parse_generated_at(manifest)
+    assert timestamp.utcoffset() == timedelta(0)
+    assert versions.markdown_timestamp(markdown) == manifest["generated_at"]
+    assert manifest["content_hash"] == versions.content_hash(manifest)
+    assert markdown == versions.render_markdown(manifest)
+    assert versions.drift_errors(manifest, manifest, markdown) == []

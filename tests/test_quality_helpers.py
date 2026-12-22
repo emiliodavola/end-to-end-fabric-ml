@@ -9,7 +9,81 @@ from typing import Any
 import pytest
 import quality_helpers
 
+from fabric_forecast import quality, silver, silver_spark
+
 ROOT: Path = Path(__file__).resolve().parents[1]
+
+
+class _FakeDuplicateFrame:
+    """Minimal DataFrame double for canonical duplicate counting."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        """Store the frame rows.
+
+        Args:
+            rows: Row mappings.
+        """
+        self._rows: list[dict[str, object]] = rows
+
+    def count(self) -> int:
+        """Return the row count.
+
+        Returns:
+            The number of rows.
+        """
+        return len(self._rows)
+
+    def select(self, *columns: str) -> _FakeDuplicateFrame:
+        """Project rows to the requested columns.
+
+        Args:
+            *columns: Column names to keep.
+
+        Returns:
+            A frame containing only the selected columns.
+        """
+        return _FakeDuplicateFrame(
+            [{column: row[column] for column in columns} for row in self._rows]
+        )
+
+    def distinct(self) -> _FakeDuplicateFrame:
+        """Remove duplicate row mappings.
+
+        Returns:
+            A frame with unique rows in first-seen order.
+        """
+        unique: list[dict[str, object]] = []
+        for row in self._rows:
+            if row not in unique:
+                unique.append(row)
+        return _FakeDuplicateFrame(unique)
+
+
+def _canonical_row(**overrides: object) -> dict[str, object]:
+    """Build a canonical silver row with deterministic defaults.
+
+    Args:
+        **overrides: Column values replacing the defaults.
+
+    Returns:
+        A row mapping covering every canonical column.
+    """
+    row: dict[str, object] = {column: None for column in silver.CANONICAL_COLUMNS}
+    row.update(
+        {
+            "service": "green",
+            "year_month": "2026-07",
+            "pickup_ts": "2026-07-01 00:00:00",
+            "fare_amount": 10.0,
+            "valid_for_count": True,
+            "_batch_id": "green-2026-07-aaaaaaaa",
+            "_ingested_at": "2026-12-01T00:00:00+00:00",
+            "_source_url": "https://example.test/green",
+            "_etag": "etag-a",
+        }
+    )
+    row.update(overrides)
+    return row
 
 
 def test_committed_silver_config_drives_sample_and_thresholds() -> None:
@@ -137,3 +211,34 @@ def test_notebooks_wire_the_configured_gates() -> None:
     assert "duplicate_service" in shared_silver_spark
     for check_name in ("validity_ok", "zone_quality_ok", "duplicates_ok"):
         assert check_name in shared_silver
+    assert "missing_target_columns" in shared_ingest_spark
+    assert "duplicate_counts" in shared_silver_spark
+    assert "replay_reconciliation" in shared_silver_spark
+
+
+def test_duplicate_detection_uses_canonical_data_columns_across_batches() -> None:
+    """The same canonical rows written by two batches count as duplicates."""
+    first: dict[str, object] = _canonical_row()
+    second: dict[str, object] = _canonical_row(
+        _batch_id="green-2026-07-bbbbbbbb",
+        _ingested_at="2026-12-02T00:00:00+00:00",
+        _source_url="https://example.test/green-replay",
+        _etag="etag-b",
+    )
+    other: dict[str, object] = _canonical_row(
+        _batch_id="green-2026-07-cccccccc",
+        fare_amount=25.0,
+    )
+    frame: _FakeDuplicateFrame = _FakeDuplicateFrame([first, second, other])
+    rows: int
+    distinct_rows: int
+    rows, distinct_rows = silver_spark.duplicate_counts(frame)
+    assert (rows, distinct_rows) == (3, 2)
+    assert quality.duplicate_rate(rows, distinct_rows) == pytest.approx(1 / 3)
+
+
+def test_duplicate_detection_still_flags_exact_duplicates() -> None:
+    """An identical canonical row repeated in the sample remains a duplicate."""
+    first: dict[str, object] = _canonical_row()
+    frame: _FakeDuplicateFrame = _FakeDuplicateFrame([first, dict(first)])
+    assert silver_spark.duplicate_counts(frame) == (2, 1)

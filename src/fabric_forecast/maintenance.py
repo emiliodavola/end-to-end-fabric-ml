@@ -17,16 +17,8 @@ from fabric_forecast.validation import (
 )
 
 DEFAULT_RETENTION_HOURS: int = 168
-DEFAULT_MAINTENANCE_TABLES: tuple[str, ...] = (
-    "ws_dataplatform_dev.lh_silver.dbo.silver_trips",
-    "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly",
-    "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger",
-    "ws_dataplatform_dev.lh_gold.dbo.gold_replay_watermark",
-    "ws_dataplatform_dev.lh_gold.dbo.gold_replay_clock",
-)
 
 __all__: list[str] = [
-    "DEFAULT_MAINTENANCE_TABLES",
     "DEFAULT_RETENTION_HOURS",
     "SLICE_LABEL_PATTERN",
     "TABLE_NAME_PATTERN",
@@ -143,10 +135,17 @@ def maintenance_plan(
 
     Returns:
         Pairs of table name and SQL statements in execution order.
+
+    Raises:
+        ValueError: If no tables are given, the retention floor is invalid or a
+            table name is unsafe.
     """
+    table_names: list[str] = list(tables)
+    if not table_names:
+        raise ValueError("at least one maintenance table is required")
     hours: int = validate_retention_hours(retention_hours)
     plan: list[tuple[str, list[str]]] = []
-    for raw in tables:
+    for raw in table_names:
         table: str = validate_table_name(raw)
         statements: list[str] = [optimize_sql(table)]
         if run_vacuum:

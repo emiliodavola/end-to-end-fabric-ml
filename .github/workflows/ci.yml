@@ -56,8 +56,11 @@ jobs:
 
       - name: Audit dependencies
         run: |
-          uv run pip-audit
-          uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps
+          # No patched releases exist yet for Pillow 13.0.0 (CVE-2026-137940) or
+          # LightGBM 4.7.0 (CVE-2026-92786); both are the latest PyPI releases.
+          # Dependabot alerts track the patched versions; remove these ignores when they land.
+          uv run pip-audit --ignore-vuln CVE-2026-137940
+          uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps --ignore-vuln CVE-2026-137940 --ignore-vuln CVE-2026-92786
 
   tests:
     name: Test (Python ${{ matrix.python-version }})

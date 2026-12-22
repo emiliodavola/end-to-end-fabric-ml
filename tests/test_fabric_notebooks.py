@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
+
+import deploy
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 NOTEBOOKS: list[Path] = sorted((ROOT / "fabric").rglob("notebook-content.py"))
@@ -36,12 +39,35 @@ def test_fabric_notebooks_keep_the_required_marker_layout() -> None:
         assert lines[trailing_metadata - 2] == "", f"{path}: need two blanks before metadata"
 
 
+def test_dataplatform_notebooks_pin_utc_session_timezone_before_io() -> None:
+    """Every data-platform notebook pins the Spark timezone to UTC before reads/writes."""
+    notebooks: list[Path] = sorted((ROOT / "fabric" / "dataplatform").rglob("notebook-content.py"))
+    assert notebooks
+    pin: str = 'spark.conf.set("spark.sql.session.timeZone", "UTC")'
+    operation: re.Pattern[str] = re.compile(
+        r"\b(?:open|os\.makedirs)\s*\(|\bspark\.|\bmssparkutils\.|\brun_[a-z_]+\s*\("
+    )
+    for path in notebooks:
+        lines: list[str] = path.read_text(encoding="utf-8").splitlines()
+        pin_indexes: list[int] = [index for index, line in enumerate(lines) if line.strip() == pin]
+        assert len(pin_indexes) == 1, path
+        pin_index: int = pin_indexes[0]
+        for index, line in enumerate(lines[:pin_index]):
+            assert not operation.search(line), f"{path}:{index + 1}: {line}"
+
+
 def test_no_generated_caches_under_fabric() -> None:
     """Item folders must not carry local Python caches into deployment."""
     caches: list[Path] = list((ROOT / "fabric").rglob("__pycache__"))
     bytecode: list[Path] = list((ROOT / "fabric").rglob("*.pyc"))
     assert not caches, caches
     assert not bytecode, bytecode
+
+
+def test_no_unexpected_publishable_files_under_fabric() -> None:
+    """Item folders must not carry scratch notebooks or temporary files."""
+    unexpected: list[Path] = deploy.unexpected_item_files(ROOT / "fabric")
+    assert not unexpected, unexpected
 
 
 def test_every_item_has_a_non_zero_logical_id() -> None:
@@ -139,6 +165,8 @@ def test_dataplatform_validation_completeness_and_coverage_gates() -> None:
     assert "expected_origins" in validate_gold
     assert "missing_origins" in validate_gold
     assert "expected_coverage" in validate_gold
+    assert "window.json" in validate_gold
+    assert "window_path=WINDOW_PATH" in validate_gold
 
 
 def test_dataplatform_parameterization_covers_validate_replay() -> None:

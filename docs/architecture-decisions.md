@@ -197,9 +197,11 @@ mirror is only a CI fixture.
 
 The **ingestion** window runs from 2019-02 (the first month with the complete four-channel
 hierarchy) to 2026-07, plus the August replay. The canonical values live once in
-`conf/window.json`; manifest, ingest, silver, and gold consume that window (the same file is
-uploaded to each lakehouse `_config` before running those notebooks; missing `window.json` fails
-fast). The dataset's 2011-01 → 2019-01 total-only history
+`conf/window.json`; manifest, ingest, silver, gold build and gold validation consume that window
+(the same file is uploaded to each lakehouse `_config` before running those notebooks; missing
+`window.json` fails fast). `Validate_Gold` extends the effective end month to the latest replay
+month in silver for its sample month, expected coverage and replay-month reconciliation. The
+dataset's 2011-01 → 2019-01 total-only history
 is available but **descoped** (D39). See D28 for the staged ingestion order.
 
 ### D3 — Target: `completed_trips` `[decided]`
@@ -510,7 +512,9 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - The ledger key is **`(slice_id, service)`**. `status` is
   `pending | running | done | failed | missing | quarantined`; a failed row is retried up to
   **3 attempts** and then quarantined and skipped, so a poison slice never blocks the in-order
-  queue forever. A `running` row whose lease expired is retryable.
+  queue forever. A `running` row whose lease expired is retryable. An active slice renews
+  `started_at` with an ownership-guarded heartbeat (`renew_lease`/`renew_ledger`) while it runs, so
+  a live slice is not reclaimed when its original lease expires.
 - **Replay clock vs data time**: each real scheduled tick `k` maps to a fixed simulated slot
   `slot_k = replay_start + k · 15 min`, where `replay_start` is a stored constant (the first August
   slot to emit). `slice_id` is `slot_k`, not the wall-clock time of the run, so a delayed or
@@ -522,13 +526,18 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
   `DEFAULT_LEASE_MINUTES`); the separate serving watermark lease is 120 minutes
   (`src/fabric_forecast/watermark.py` `DEFAULT_LEASE_MINUTES`, mirrored by
   `Serve_Forecast.LEASE_MINUTES`).
-- Each slice is written with delete + insert or MERGE on the partition key.
+- Each slice is written with delete + insert or MERGE on the partition key. The replay silver write
+  checks ledger ownership before the delete and append, so a previous owner whose slice was
+  reclaimed aborts instead of appending duplicate rows.
 - **Equivalence test**: replay a **bulk-ingested** month (e.g. 2026-07) through the slice pipeline
   in a test schema and assert its gold equals the bulk gold for the same period. TLC cross-month
   strays are reproduced since #72: `Prepare_Replay` reads the previous month's file too and keeps the
-  rows whose pickup falls in the replay month (tagged with their source file's `year_month`), and
-  `write_silver` scopes the `DELETE` to the `year_month` values it re-inserts, so a foreign-month
-  stray is neither deleted nor lost. (August is not bulk-ingested, so it cannot serve as the
+  rows whose pickup falls in the replay month, tagged with their source file's `year_month` and
+  provenance (`_source_url`, `_etag`, `_ingested_at`), and `write_silver` scopes the `DELETE` to the
+  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. The
+  **next** month's file is deliberately not read: TLC publishes it only after the replay month has
+  ended, so requiring it would block preparation on a file that does not exist yet, and future-file
+  strays are excluded by policy (#228). (August is not bulk-ingested, so it cannot serve as the
   comparison target.)
 - The replay clock is **simulated** in both modes: `lag_minutes` and `lag_alert` must compare
   against the simulated slot, not the wall clock, or every replay run alerts.
@@ -551,6 +560,13 @@ The monthly idempotency of D7 is not enough for a 15-minute replay.
 - **Monitor**: `R_k = Σ|e_model| / Σ|e_lag7|` on non-overlapping 24-hour windows; alert when
   `R_k > (1 + δ)·r0` for `N` consecutive windows, with `r0` = median of `R_k` on val.
   Placeholders: `δ = 20 %`, `N = 3`, calibrated to ≤ 1 false alarm per 31 days.
+- **Tuning objective and cadence (#209)**: `fit_selection` passes an explicit loss to
+  `AutoMLForecast.fit` derived from `selection.primary_metric`: `mase` minimizes the mean
+  per-channel hourly MASE with the lag-168 naive train scale, and `wape` minimizes the city-total
+  hourly WAPE (channels summed per timestamp). The CV uses `cv.step_size` (168, weekly origins).
+  mlforecast has no CV `mode` switch — its backtest is a rolling/expanding-origin split — so
+  `cv.mode` is validated to `rolling` and any other value is rejected. The unused
+  `calibration_from_cv`/`rolling_origin_mase` helpers were removed.
 
 ### D22 — Model promotion: aliases and guarded auto-promotion `[decided]`
 
@@ -920,8 +936,11 @@ never calls `to_utc_timestamp`/`from_utc_timestamp`. This is the D19 gold grid.
 
 Verification: the leakage test recomputes the anchor features from demand truncated at `f` and
 requires exact equality; `Validate_Gold` samples origins across the range and fails loudly on any
-mismatch. It also reconciles the hourly table against `silver_trips` for the last month, checks
-`total − Σ channels = 0`, `daily − Σ hourly slots = 0`, the DST flags, and the feature contract.
+mismatch. It loads `window.json` like `Build_Gold` and reconciles the hourly table against
+`silver_trips` for the effective end month (including a replay month present in silver), checks
+`total − Σ channels = 0`, `daily − Σ hourly slots = 0` across all months with the replay month
+reported explicitly, the DST flags, expected coverage through the effective end month, and the
+feature contract.
 Measured on the full critical path: 262,816 hourly rows, 10,952 daily rows, 1,830,528 feature rows
 (2,724 origins × 168 × 4), 0 reconciliation mismatches, 28 fold rows (7 hours × 4 services), 0
 spring-gap rows.
@@ -1146,7 +1165,7 @@ scripts/check_conventions.py  # AGENTS.md rules 8-9/15 docstring/annotation/mini
 justfile                # portable POSIX sh / Windows pwsh; recipes: bootstrap | deploy | status | status-all | upload-configs | maintenance | destroy | destroy-all | versions | test | lint
 app/streamlit_app.py    # external forecast dashboard (Streamlit, SQL endpoint)
 src/fabric_forecast/    # shared forecast and data-platform library; module inventory in docs/runbook.md
-odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, docs-consistency, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
+odd/tasks/              # ODD feature documents (analytics-consumer, analytics-serving-orchestration, august-replay, bug-sweep, bug-sweep-2026-12, ci-security-release, dashboard-refresh, dataplatform-profile, dataplatform-reliability, docs-consistency, full-teardown, gold-layer, hourly-forecast, interval-calibration, monitoring, render-deployment, shared-tooling, notebook-functions-refactor)
 tests/                  # pytest for scripts, the forecast library, notebooks and provisioning
 docs/                   # runbook, ADR, dataset notes, item deployment, fabric-versions, interval-calibration, conformal-cross-temporal, render-deployment, process-diagram, drills/
 ```

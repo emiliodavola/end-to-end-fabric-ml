@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import dashboard
+import pandas as pd
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
@@ -281,3 +282,36 @@ def test_row_limit_helper_uses_the_engine_dialect() -> None:
     )
     with pytest.raises(ValueError):
         dashboard._with_row_limit(plain, 0, dialect_name="sqlite")
+
+
+def test_complete_window_totals_requires_full_hour_coverage() -> None:
+    """Complete windows sum demand; gaps and out-of-span windows are excluded."""
+    hourly: pd.Series = pd.Series(
+        [10.0, 20.0, 40.0],
+        index=pd.to_datetime(["2026-08-01 00:00:00", "2026-08-01 01:00:00", "2026-08-01 03:00:00"]),
+    )
+    windows: pd.DataFrame = pd.DataFrame(
+        {
+            "start_local": pd.to_datetime(
+                [
+                    "2026-08-01 00:00:00",
+                    "2026-08-01 01:00:00",
+                    "2026-08-01 03:00:00",
+                    "2026-07-31 23:30:00",
+                ]
+            ),
+            "end_local": pd.to_datetime(
+                [
+                    "2026-08-01 01:00:00",
+                    "2026-08-01 03:00:00",
+                    "2026-08-01 04:00:00",
+                    "2026-08-01 00:30:00",
+                ]
+            ),
+        }
+    )
+    totals: pd.Series
+    covered: pd.Series
+    totals, covered = dashboard.complete_window_totals(windows, hourly)
+    assert totals.tolist() == [10.0, 20.0, 40.0, 10.0]
+    assert covered.tolist() == [True, False, True, False]

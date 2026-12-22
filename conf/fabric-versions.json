@@ -1,4 +1,5 @@
 {
+  "content_hash": "be76e9f4444d530158a45114266d9bd2a8ea5b859aea9e94648203d2f17805a0",
   "fabric": {
     "capacity": {
       "display_name": "Trial-20261127T190037Z-wOCDp3Ohh0C6aWhtwhGQIA",
@@ -43,7 +44,7 @@
       }
     }
   },
-  "generated_at": "2026-12-06T22:54:52.936120+00:00",
+  "generated_at": "2026-12-21T22:10:34.779676+00:00",
   "sources": [
     "https://learn.microsoft.com/en-us/fabric/data-engineering/runtime",
     "https://learn.microsoft.com/en-us/fabric/data-science/machine-learning-experiment"

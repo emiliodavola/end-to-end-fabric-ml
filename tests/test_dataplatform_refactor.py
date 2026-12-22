@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import ingest_helpers
@@ -25,10 +27,12 @@ from fabric_forecast import (
     maintenance_spark,
     quality,
     silver,
+    silver_spark,
     validation,
 )
 
 ROOT: Path = Path(__file__).resolve().parents[1]
+REPLAY_LEDGER_TABLE: str = "ws.lh_gold.dbo.gold_replay_ledger"
 NOTEBOOKS: dict[str, Path] = {
     "Ingest_Bronze": ROOT / "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py",
     "Build_Silver": ROOT / "fabric/dataplatform/silver/Build_Silver.Notebook/notebook-content.py",
@@ -219,7 +223,8 @@ def test_script_shims_reexport_shared_dataplatform_contracts() -> None:
     assert maintenance_helpers.optimize_sql is maintenance.optimize_sql
     assert maintenance_helpers.vacuum_sql is maintenance.vacuum_sql
     assert maintenance_helpers.replay_slice_day is maintenance.replay_slice_day
-    assert maintenance_helpers.DEFAULT_MAINTENANCE_TABLES is maintenance.DEFAULT_MAINTENANCE_TABLES
+    assert not hasattr(maintenance_helpers, "DEFAULT_MAINTENANCE_TABLES")
+    assert not hasattr(maintenance, "DEFAULT_MAINTENANCE_TABLES")
 
 
 def test_target_notebooks_are_minimal_and_keep_serialized_parameters() -> None:
@@ -258,6 +263,11 @@ def test_target_notebooks_are_minimal_and_keep_serialized_parameters() -> None:
     assert "left_anti" in validate_silver_text
     assert 'BRONZE_PREFIX: str = "ws_dataplatform_dev.lh_bronze.dbo"' in validate_silver_text
     assert "FH_HV_TOTAL_TOLERANCE: float = 1.0" in validate_silver_text
+    assert (
+        'REPLAY_LEDGER_TABLE: str = "ws_dataplatform_dev.lh_gold.dbo.gold_replay_ledger"'
+        in validate_silver_text
+    )
+    assert "replay_ledger_table=REPLAY_LEDGER_TABLE" in validate_silver_text
 
     cdf_text: str = NOTEBOOKS["Enable_Bronze_CDF"].read_text(encoding="utf-8")
     assert "mssparkutils.notebook.exit" in cdf_text
@@ -513,6 +523,120 @@ def test_silver_mapping_canonical_columns_and_config_parsing() -> None:
     assert silver.ledger_rows({("yellow", "2026-07"): entry}) == [
         ("yellow", "2026-07", "", 5, "done", "")
     ]
+
+
+def test_silver_reset_months_are_validated_and_collected() -> None:
+    """Valid reset months populate the settings set and invalid values fail."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    reset_config: dict[str, Any] = dict(config)
+    reset_config["reset_months"] = ["2026-06", " 2026-07 "]
+    reset_settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        reset_config, window, target_table="silver_trips"
+    )
+    assert reset_settings.reset_months == {"2026-06", "2026-07"}
+    invalid_values: list[object] = [["2026-7"], ["2026-13"], "2026-07", [None]]
+    for invalid_value in invalid_values:
+        invalid_config: dict[str, Any] = dict(config)
+        invalid_config["reset_months"] = invalid_value
+        with pytest.raises(ValueError):
+            silver.parse_silver_build_config(invalid_config, window, target_table="silver_trips")
+
+
+def test_silver_reset_months_absent_keeps_unchanged_months_skippable() -> None:
+    """Omitting reset_months preserves empty settings and unchanged-month skips."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    no_reset_config: dict[str, Any] = dict(config)
+    no_reset_config.pop("reset_months")
+    settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        no_reset_config, window, target_table="silver_trips"
+    )
+    assert settings.reset_months == set()
+    ledger: dict[tuple[str, str], silver.LedgerEntry] = {
+        ("yellow", "2026-07"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-07",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at="2026-12-18T00:00:00+00:00",
+        )
+    }
+    assert silver.can_skip_month(
+        ["yellow"],
+        "2026-07",
+        {"yellow": "10:abc"},
+        {"yellow": 10},
+        ledger,
+        settings.reset_months,
+    )
+
+
+def test_configured_reset_month_rebuilds_while_other_months_skip() -> None:
+    """A configured reset month is rebuilt even when the ledger fingerprint matches."""
+    config: dict[str, Any] = json.loads((ROOT / "conf" / "silver.json").read_text(encoding="utf-8"))
+    window: dict[str, Any] = json.loads((ROOT / "conf" / "window.json").read_text(encoding="utf-8"))
+    reset_config: dict[str, Any] = dict(config)
+    reset_config["reset_months"] = ["2026-07"]
+    settings: silver.SilverBuildSettings = silver.parse_silver_build_config(
+        reset_config, window, target_table="silver_trips"
+    )
+    assert settings.reset_months == {"2026-07"}
+    services: list[str] = ["yellow", "green"]
+    fingerprints: dict[str, str] = {"yellow": "10:abc", "green": "20:def"}
+    silver_row_counts: dict[str, int] = {"yellow": 10, "green": 20}
+    updated_at: str = "2026-12-18T00:00:00+00:00"
+    ledger: dict[tuple[str, str], silver.LedgerEntry] = {
+        ("yellow", "2026-06"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-06",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("green", "2026-06"): silver.LedgerEntry(
+            service="green",
+            year_month="2026-06",
+            source_fingerprint="20:def",
+            row_count=20,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("yellow", "2026-07"): silver.LedgerEntry(
+            service="yellow",
+            year_month="2026-07",
+            source_fingerprint="10:abc",
+            row_count=10,
+            status="done",
+            updated_at=updated_at,
+        ),
+        ("green", "2026-07"): silver.LedgerEntry(
+            service="green",
+            year_month="2026-07",
+            source_fingerprint="20:def",
+            row_count=20,
+            status="done",
+            updated_at=updated_at,
+        ),
+    }
+    assert not silver.can_skip_month(
+        services,
+        "2026-07",
+        fingerprints,
+        silver_row_counts,
+        ledger,
+        settings.reset_months,
+    )
+    assert silver.can_skip_month(
+        services,
+        "2026-06",
+        fingerprints,
+        silver_row_counts,
+        ledger,
+        settings.reset_months,
+    )
 
 
 def test_silver_validation_checks_and_result_contract() -> None:
@@ -787,3 +911,533 @@ def test_cdf_helpers_and_adapter_keep_report_shape() -> None:
     assert build_spark.statements == [
         "ALTER TABLE dbo.bronze_yellow SET TBLPROPERTIES (delta.enableChangeDataFeed = true)"
     ]
+
+
+def test_cdf_builders_and_adapters_reject_invalid_identifiers() -> None:
+    """S39: CDF discovery and SQL adapters validate schema and table identifiers."""
+    with pytest.raises(ValueError, match="invalid schema"):
+        cdf.bronze_table_names(["bronze_yellow"], "dbo; DROP TABLE x", "")
+    with pytest.raises(ValueError, match="invalid table"):
+        cdf.bronze_table_names(["bronze_yellow; DROP TABLE x"], "dbo", "")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf.bronze_table_names(["bronze_yellow"], "dbo", "dbo.custom; DROP TABLE x")
+
+    spark: _CdfSpark = _CdfSpark(["bronze_yellow"], {"dbo.bronze_yellow"})
+    enabled: set[str] = set()
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.ensure_cdf(spark, "dbo.bronze_yellow; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.ensure_cdf_once(spark, "dbo.bronze_yellow; DROP TABLE x", enabled)
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.enable_cdf(spark, "dbo.bronze_yellow; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid schema"):
+        cdf_spark.run_enable_bronze_cdf(spark, "dbo; DROP TABLE x", "")
+    with pytest.raises(ValueError, match="invalid table name"):
+        cdf_spark.run_enable_bronze_cdf(spark, "dbo", "dbo.custom; DROP TABLE x")
+    assert enabled == set()
+    assert spark.statements == []
+
+
+class _FakeReplayColumn:
+    """Column reference or predicate for offline replay reconciliation tests."""
+
+    def __init__(
+        self,
+        name: str,
+        kind: str = "column",
+        values: frozenset[object] | None = None,
+    ) -> None:
+        """Store the column name, predicate kind and optional values.
+
+        Args:
+            name: Referenced column name.
+            kind: ``column``, ``isin`` or ``not_null``.
+            values: Membership values for an ``isin`` predicate.
+        """
+        self.name: str = name
+        self.kind: str = kind
+        self.values: frozenset[object] | None = values
+
+    def isin(self, values: list[object]) -> _FakeReplayColumn:
+        """Return an ``isin`` predicate for this column.
+
+        Args:
+            values: Candidate membership values.
+
+        Returns:
+            A predicate column.
+        """
+        return _FakeReplayColumn(self.name, "isin", frozenset(values))
+
+    def isNotNull(self) -> _FakeReplayColumn:
+        """Return a not-null predicate for this column.
+
+        Returns:
+            A predicate column.
+        """
+        return _FakeReplayColumn(self.name, "not_null")
+
+    def matches(self, row: dict[str, object]) -> bool:
+        """Evaluate the predicate against one row.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            Whether the row satisfies the predicate.
+        """
+        value: object = row.get(self.name)
+        if self.kind == "isin":
+            return value in (self.values or frozenset())
+        if self.kind == "not_null":
+            return value is not None
+        return bool(value)
+
+
+class _FakeReplayDateMonth:
+    """Expression formatting a timestamp column as ``YYYY-MM``."""
+
+    def __init__(self, column: str) -> None:
+        """Store the source column name.
+
+        Args:
+            column: Timestamp column name.
+        """
+        self.column: str = column
+
+    def evaluate(self, row: dict[str, object]) -> str:
+        """Evaluate the month expression for one row.
+
+        Args:
+            row: Row mapping.
+
+        Returns:
+            The ``YYYY-MM`` month label.
+        """
+        value: object = row.get(self.column)
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m")
+        return str(value)[:7]
+
+
+class _FakeReplayFunctions:
+    """Fake ``pyspark.sql.functions`` subset for replay reconciliation tests."""
+
+    @staticmethod
+    def col(name: str) -> _FakeReplayColumn:
+        """Return a fake column reference.
+
+        Args:
+            name: Column name.
+
+        Returns:
+            The column reference.
+        """
+        return _FakeReplayColumn(name)
+
+    @staticmethod
+    def date_format(column: _FakeReplayColumn | str, fmt: str) -> _FakeReplayDateMonth:
+        """Return a fake month formatting expression.
+
+        Args:
+            column: Column reference or name.
+            fmt: Spark datetime format pattern.
+
+        Returns:
+            The month expression.
+        """
+        name: str = column.name if isinstance(column, _FakeReplayColumn) else str(column)
+        return _FakeReplayDateMonth(name)
+
+
+class _FakeReplayGrouped:
+    """Grouped DataFrame double computing row counts per key tuple."""
+
+    def __init__(self, rows: list[dict[str, object]], keys: tuple[str, ...]) -> None:
+        """Store rows and grouping keys.
+
+        Args:
+            rows: Row mappings to group.
+            keys: Grouping column names.
+        """
+        self.rows: list[dict[str, object]] = rows
+        self.keys: tuple[str, ...] = keys
+
+    def count(self) -> _FakeRows:
+        """Count rows per key tuple.
+
+        Returns:
+            Result rows with the key columns and a ``count`` column.
+        """
+        counts: dict[tuple[object, ...], int] = {}
+        for row in self.rows:
+            key: tuple[object, ...] = tuple(row.get(column) for column in self.keys)
+            counts[key] = counts.get(key, 0) + 1
+        result: list[dict[str, object]] = [
+            {**dict(zip(self.keys, key, strict=True)), "count": count}
+            for key, count in counts.items()
+        ]
+        return _FakeRows(result)
+
+
+class _FakeReplayFrame:
+    """Minimal Spark DataFrame double for replay reconciliation queries."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        """Store a copy of the frame rows.
+
+        Args:
+            rows: Row mappings.
+        """
+        self._rows: list[dict[str, object]] = [dict(row) for row in rows]
+
+    def where(self, predicate: _FakeReplayColumn) -> _FakeReplayFrame:
+        """Filter rows by a predicate.
+
+        Args:
+            predicate: Predicate column.
+
+        Returns:
+            A frame with matching rows.
+        """
+        return _FakeReplayFrame([row for row in self._rows if predicate.matches(row)])
+
+    def withColumn(self, name: str, expression: _FakeReplayDateMonth) -> _FakeReplayFrame:
+        """Add a computed column.
+
+        Args:
+            name: New column name.
+            expression: Expression evaluated per row.
+
+        Returns:
+            A frame with the added column.
+        """
+        rows: list[dict[str, object]] = []
+        for row in self._rows:
+            updated: dict[str, object] = dict(row)
+            updated[name] = expression.evaluate(row)
+            rows.append(updated)
+        return _FakeReplayFrame(rows)
+
+    def groupBy(self, *columns: str) -> _FakeReplayGrouped:
+        """Group rows by the requested columns.
+
+        Args:
+            *columns: Grouping column names.
+
+        Returns:
+            A grouped frame double.
+        """
+        return _FakeReplayGrouped(self._rows, tuple(columns))
+
+
+class _FakeReplayReader:
+    """Fake Spark reader returning replay chunk frames."""
+
+    def __init__(
+        self,
+        chunks: dict[str, list[dict[str, object]]],
+        paths: list[str],
+    ) -> None:
+        """Store chunk rows and the shared path log.
+
+        Args:
+            chunks: Chunk rows keyed by service name.
+            paths: List recording every requested parquet path.
+        """
+        self._chunks: dict[str, list[dict[str, object]]] = chunks
+        self.paths: list[str] = paths
+
+    def parquet(self, path: str) -> _FakeReplayFrame:
+        """Read a chunk frame from a path.
+
+        Args:
+            path: Replay chunk path.
+
+        Returns:
+            The chunk frame.
+
+        Raises:
+            AssertionError: If the path is not a configured service chunk.
+        """
+        self.paths.append(path)
+        service: str = path.rsplit("/", 1)[-1]
+        if service not in self._chunks:
+            raise AssertionError(f"unexpected replay chunk path: {path}")
+        return _FakeReplayFrame(self._chunks[service])
+
+
+class _FakeReplaySpark:
+    """Fake Spark session for replay reconciliation tests."""
+
+    def __init__(
+        self,
+        *,
+        tables: dict[str, list[dict[str, object]]],
+        chunks: dict[str, list[dict[str, object]]],
+    ) -> None:
+        """Configure tables, chunks and the recording reader.
+
+        Args:
+            tables: Table rows keyed by qualified table name.
+            chunks: Chunk rows keyed by service name.
+        """
+        self._tables: dict[str, list[dict[str, object]]] = tables
+        self.read_paths: list[str] = []
+        self.read: _FakeReplayReader = _FakeReplayReader(chunks, self.read_paths)
+        self.catalog: SimpleNamespace = SimpleNamespace(
+            tableExists=lambda name: name in self._tables
+        )
+
+    def table(self, name: str) -> _FakeReplayFrame:
+        """Return a configured table frame.
+
+        Args:
+            name: Qualified table name.
+
+        Returns:
+            The table frame.
+
+        Raises:
+            AssertionError: If the table is not configured.
+        """
+        if name not in self._tables:
+            raise AssertionError(f"unexpected table: {name}")
+        return _FakeReplayFrame(self._tables[name])
+
+
+def _install_fake_replay_pyspark(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a minimal fake ``pyspark.sql.functions`` module.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture restoring ``sys.modules``.
+    """
+    pyspark_module: Any = ModuleType("pyspark")
+    sql_module: Any = ModuleType("pyspark.sql")
+    functions_module: Any = ModuleType("pyspark.sql.functions")
+    functions_module.col = _FakeReplayFunctions.col
+    functions_module.date_format = _FakeReplayFunctions.date_format
+    sql_module.functions = functions_module
+    pyspark_module.sql = sql_module
+    monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions_module)
+
+
+def test_replay_reconciliation_passes_when_chunks_ledger_and_silver_agree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay silver matches chunk pickup counts and a fully done ledger.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    ledger_table: str = REPLAY_LEDGER_TABLE
+    spark: _FakeReplaySpark = _FakeReplaySpark(
+        tables={
+            ledger_table: [
+                {"service": "yellow", "status": "done"},
+                {"service": "yellow", "status": "done"},
+            ]
+        },
+        chunks={
+            "yellow": [
+                {"slice_label": "2026-08-01T0000"},
+                {"slice_label": "2026-08-01T0015"},
+            ]
+        },
+    )
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame(
+        [
+            {
+                "service": "yellow",
+                "pickup_ts": datetime(2026, 8, 1, 0, 5),
+                "year_month": "2026-08",
+            },
+            {
+                "service": "yellow",
+                "pickup_ts": datetime(2026, 8, 1, 0, 20),
+                "year_month": "2026-07",
+            },
+        ]
+    )
+    payload: dict[str, Any] = silver_spark.replay_reconciliation(
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
+    )
+    assert payload["ok"] is True
+    assert payload["present"] is True
+    assert payload["ledger_status_counts"] == {"done": 2}
+    assert payload["chunk_rows"] == 2
+    assert payload["mismatches"] == []
+    assert spark.read_paths == [
+        "abfss://ws@onelake.dfs.fabric.microsoft.com/lh_bronze.Lakehouse/Files/_replay/yellow"
+    ]
+
+
+def test_replay_reconciliation_fails_on_silver_chunk_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing silver row for a replay pickup month fails the check.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    ledger_table: str = REPLAY_LEDGER_TABLE
+    spark: _FakeReplaySpark = _FakeReplaySpark(
+        tables={ledger_table: [{"service": "yellow", "status": "done"}]},
+        chunks={
+            "yellow": [
+                {"slice_label": "2026-08-01T0000"},
+                {"slice_label": "2026-08-01T0015"},
+            ]
+        },
+    )
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame(
+        [
+            {
+                "service": "yellow",
+                "pickup_ts": datetime(2026, 8, 1, 0, 5),
+                "year_month": "2026-08",
+            }
+        ]
+    )
+    payload: dict[str, Any] = silver_spark.replay_reconciliation(
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
+    )
+    assert payload["ok"] is False
+    assert payload["mismatches"] == [
+        {"service": "yellow", "pickup_month": "2026-08", "chunk_rows": 2, "silver_rows": 1}
+    ]
+
+
+def test_replay_reconciliation_fails_when_ledger_has_unfinished_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-done ledger row fails the check even when counts match.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    ledger_table: str = REPLAY_LEDGER_TABLE
+    spark: _FakeReplaySpark = _FakeReplaySpark(
+        tables={
+            ledger_table: [
+                {"service": "yellow", "status": "done"},
+                {"service": "yellow", "status": "quarantined"},
+            ]
+        },
+        chunks={"yellow": [{"slice_label": "2026-08-01T0000"}]},
+    )
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame(
+        [
+            {
+                "service": "yellow",
+                "pickup_ts": datetime(2026, 8, 1, 0, 5),
+                "year_month": "2026-08",
+            }
+        ]
+    )
+    payload: dict[str, Any] = silver_spark.replay_reconciliation(
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
+    )
+    assert payload["ok"] is False
+    assert payload["ledger_status_counts"] == {"done": 1, "quarantined": 1}
+    assert payload["mismatches"] == []
+
+
+def test_replay_reconciliation_is_skipped_without_replay_artifacts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bulk-only validation passes when the replay ledger is absent.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    ledger_table: str = REPLAY_LEDGER_TABLE
+    spark: _FakeReplaySpark = _FakeReplaySpark(tables={}, chunks={})
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame([])
+    payload: dict[str, Any] = silver_spark.replay_reconciliation(
+        spark,
+        silver_frame,
+        services=["yellow"],
+        bronze_prefix="ws.lh_bronze.dbo",
+        ledger_table=ledger_table,
+    )
+    assert payload == {
+        "ok": True,
+        "present": False,
+        "ledger_table": ledger_table,
+        "ledger_status_counts": {},
+        "chunk_root": (
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/lh_bronze.Lakehouse/Files/_replay"
+        ),
+        "chunk_services": [],
+        "chunk_rows": 0,
+        "mismatches": [],
+    }
+
+
+def test_replay_reconciliation_requires_explicit_ledger_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S27: replay reconciliation has no workspace ledger default.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _install_fake_replay_pyspark(monkeypatch)
+    spark: _FakeReplaySpark = _FakeReplaySpark(tables={}, chunks={})
+    silver_frame: _FakeReplayFrame = _FakeReplayFrame([])
+    arguments: dict[str, Any] = {
+        "services": ["yellow"],
+        "bronze_prefix": "ws.lh_bronze.dbo",
+    }
+    with pytest.raises(TypeError, match="ledger_table"):
+        silver_spark.replay_reconciliation(spark, silver_frame, **arguments)
+
+
+def test_silver_spark_requires_explicit_validation_ledger_table() -> None:
+    """S27: silver_spark embeds no workspace ledger default and needs the table."""
+    source: str = (ROOT / "src/fabric_forecast/silver_spark.py").read_text(encoding="utf-8")
+    assert "ws_dataplatform_dev" not in source
+    assert "DEFAULT_REPLAY_LEDGER_TABLE" not in source
+    parameters: dict[str, inspect.Parameter] = dict(
+        inspect.signature(silver_spark.run_silver_validation).parameters
+    )
+    assert parameters["replay_ledger_table"].default is inspect.Parameter.empty
+
+
+def test_replay_reconciliation_gate_controls_validation_status() -> None:
+    """The replay reconciliation result participates in the validation gate."""
+    checks: dict[str, bool] = {"schema_ok": True}
+    failed: dict[str, bool] = silver_spark.validation_checks_with_replay(
+        checks, {"ok": False, "mismatches": [{"service": "yellow"}]}
+    )
+    assert failed["replay_reconciliation_ok"] is False
+    assert silver.validation_status(failed) == "failed"
+    passed: dict[str, bool] = silver_spark.validation_checks_with_replay(checks, {"ok": True})
+    assert passed["replay_reconciliation_ok"] is True
+    assert silver.validation_status(passed) == "passed"
+    assert checks == {"schema_ok": True}
+
+
+def test_replay_chunk_root_requires_a_qualified_bronze_prefix() -> None:
+    """An unqualified bronze prefix cannot derive the OneLake chunk path."""
+    with pytest.raises(ValueError, match="bronze_prefix"):
+        silver_spark.replay_chunk_root("dbo")

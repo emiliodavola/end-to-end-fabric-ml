@@ -1,11 +1,13 @@
 """The ``gold_predictions`` schema and its validator.
 
-The grain is ``(origin, series, level, h, variant, reconciliation)``. Points are
-coherent across channels (``total = sum(channels)``) and time (``day``/``week``
-equal the sums of hourly points) within :data:`COHERENCE_ATOL`. Intervals
-satisfy ``0 <= lo_90 <= lo_85 <= y_hat <= hi_85 <= hi_90`` per node. The model
-axis and ``origin`` stay UTC; the partition and convenience columns are New York
-local.
+The grain is ``(origin, series, level, h, variant, reconciliation)``. Every
+origin covers the complete ``(series, level, h)`` grid. Points are coherent
+across channels (``total = sum(channels)``) and time (``day``/``week`` equal the
+sums of hourly points) within :data:`COHERENCE_ATOL`. Intervals satisfy
+``0 <= lo_90 <= lo_85 <= y_hat <= hi_85 <= hi_90`` per node, and
+``base_y_hat`` is finite and non-negative. The model axis and ``origin`` stay
+UTC; the partition and convenience columns are New York local and equal the
+UTC columns converted to :data:`NEW_YORK_TIMEZONE` as exact instants.
 """
 
 from __future__ import annotations
@@ -165,7 +167,8 @@ def validate_predictions(
         product_horizon: Hourly product length; a positive multiple of 168.
 
     Raises:
-        ValueError: If a column, key, level, value or coherence invariant fails.
+        ValueError: If a column, key, level, value, metadata or coherence
+            invariant fails.
     """
     missing: list[str] = [name for name in GOLD_PREDICTIONS_COLUMNS if name not in frame.columns]
     if missing:
@@ -189,7 +192,10 @@ def validate_predictions(
     _validate_levels(frame, product_horizon)
     _validate_variants(frame)
     _validate_intervals(frame)
+    _validate_base_points(frame)
     _validate_windows(frame)
+    _validate_local_timestamps(frame)
+    _validate_completeness(frame, product_horizon)
     _validate_keys(frame)
     _validate_coherence(frame)
 
@@ -261,6 +267,22 @@ def _validate_intervals(frame: pd.DataFrame) -> None:
         raise ValueError("hi_85 is greater than hi_90")
 
 
+def _validate_base_points(frame: pd.DataFrame) -> None:
+    """Check the base point forecasts are finite and non-negative.
+
+    Args:
+        frame: Input frame.
+
+    Raises:
+        ValueError: If ``base_y_hat`` has non-finite or negative values.
+    """
+    base: np.ndarray = frame["base_y_hat"].to_numpy(dtype=float)
+    if not bool(np.isfinite(base).all()):
+        raise ValueError("base_y_hat has non-finite values")
+    if (base < 0.0).any():
+        raise ValueError("base_y_hat has negative values")
+
+
 def _validate_coherence(frame: pd.DataFrame) -> None:
     """Check cross-sectional and temporal point coherence for reconciled rows.
 
@@ -322,6 +344,110 @@ def _validate_windows(frame: pd.DataFrame) -> None:
         deltas: pd.TimedeltaIndex = ends - starts
         if not bool((deltas == pd.Timedelta(hours=hours)).all()):
             raise ValueError(f"level {level!r} has a target window other than {hours}h")
+
+
+def _timestamp_index(values: pd.Series, column: str) -> pd.DatetimeIndex:
+    """Parse a column as timezone-aware or naive timestamps.
+
+    Args:
+        values: Column values.
+        column: Column name used in the error message.
+
+    Returns:
+        The parsed timestamp index.
+
+    Raises:
+        ValueError: If the values cannot be parsed as timestamps.
+    """
+    try:
+        return pd.DatetimeIndex(values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{column} could not be parsed as timestamps") from exc
+
+
+def _validate_local_timestamps(frame: pd.DataFrame) -> None:
+    """Check New York local columns against the UTC columns.
+
+    Local timestamps must equal the UTC columns converted to
+    :data:`NEW_YORK_TIMEZONE` as exact instants carrying the New York wall
+    clock.
+
+    Args:
+        frame: Input frame.
+
+    Raises:
+        ValueError: If a timestamp is not timezone-aware or a local column does
+            not match its UTC-derived New York value.
+    """
+    for utc_column, local_column in (
+        ("origin", "origin_local"),
+        ("target_start_utc", "target_start_local"),
+        ("target_end_utc", "target_end_local"),
+        ("target_start_utc", "target_hour_local"),
+    ):
+        utc_values: pd.DatetimeIndex = _timestamp_index(frame[utc_column], utc_column)
+        local_values: pd.DatetimeIndex = _timestamp_index(frame[local_column], local_column)
+        if utc_values.tz is None:
+            raise ValueError(f"{utc_column} must be timezone-aware")
+        if local_values.tz is None:
+            raise ValueError(f"{local_column} must be timezone-aware")
+        expected: pd.DatetimeIndex = utc_values.tz_convert(NEW_YORK_TIMEZONE)
+        matches_instant: bool = bool((local_values == expected).all())
+        matches_wall: bool = bool(
+            (local_values.tz_localize(None) == expected.tz_localize(None)).all()
+        )
+        if not (matches_instant and matches_wall):
+            raise ValueError(
+                f"{local_column} does not match {utc_column} converted to {NEW_YORK_TIMEZONE}"
+            )
+    origin_values: pd.DatetimeIndex = _timestamp_index(frame["origin"], "origin")
+    origin_local: pd.DatetimeIndex = origin_values.tz_convert(NEW_YORK_TIMEZONE)
+    dates: pd.DatetimeIndex = _timestamp_index(frame["origin_date_local"], "origin_date_local")
+    if not bool((dates.date == origin_local.date).all()):
+        raise ValueError(
+            f"origin_date_local does not match origin converted to {NEW_YORK_TIMEZONE}"
+        )
+    hours: pd.Series = pd.to_numeric(frame["origin_hour_local"], errors="coerce")
+    expected_hours: np.ndarray = origin_local.hour.to_numpy()
+    if hours.isna().any() or not bool((hours.to_numpy(dtype=float) == expected_hours).all()):
+        raise ValueError(
+            f"origin_hour_local does not match origin converted to {NEW_YORK_TIMEZONE}"
+        )
+
+
+def _validate_completeness(
+    frame: pd.DataFrame, product_horizon: int = DEFAULT_PRODUCT_HORIZON
+) -> None:
+    """Check every origin covers the complete ``(series, level, h)`` grid.
+
+    Args:
+        frame: Input frame.
+        product_horizon: Value passed as ``product_horizon``.
+
+    Raises:
+        ValueError: If an origin is missing any ``(series, level, h)`` row.
+    """
+    max_h: dict[str, int] = level_max_h(product_horizon)
+    expected: set[tuple[str, str, int]] = {
+        (series, level, h)
+        for series in VALID_SERIES
+        for level, maximum in max_h.items()
+        for h in range(maximum + 1)
+    }
+    for origin, group in frame.groupby("origin", sort=False, dropna=False):
+        present: set[tuple[str, str, int]] = {
+            (str(series), str(level), int(h))
+            for series, level, h in zip(group["series"], group["level"], group["h"], strict=True)
+        }
+        missing: set[tuple[str, str, int]] = expected - present
+        if missing:
+            sample: list[tuple[str, str, int]] = sorted(missing)[:3]
+            preview: str = ", ".join(f"({series}, {level}, {h})" for series, level, h in sample)
+            suffix: str = "..." if len(missing) > len(sample) else ""
+            raise ValueError(
+                f"incomplete grid for origin {origin}: missing {len(missing)} "
+                f"(series, level, h) rows such as {preview}{suffix}"
+            )
 
 
 def _validate_keys(frame: pd.DataFrame) -> None:

@@ -2,8 +2,9 @@
 
 The Ingest_Bronze notebook keeps parameters, config reading and destructive
 reset wiring; this adapter owns the resumable per-service-month download,
-schema alignment, Delta writes, CDF enablement, log batching and progress files.
-PySpark is imported lazily inside the adapter so the module works offline.
+schema alignment, Delta writes, CDF enablement, incremental audit-log
+persistence and progress files. PySpark is imported lazily inside the adapter
+so the module works offline.
 """
 
 from __future__ import annotations
@@ -12,11 +13,12 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from urllib.request import Request, urlopen
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.cdf_spark import ensure_cdf_once
 from fabric_forecast.ingest import (
     LOG_COLUMNS,
@@ -25,8 +27,14 @@ from fabric_forecast.ingest import (
     build_progress_payload,
     failure_log_row,
     success_log_row,
+    validate_manifest_entry,
 )
 from fabric_forecast.quality import cast_null_drift_counts, cast_null_drift_rate
+from fabric_forecast.validation import (
+    validate_service,
+    validate_table_name,
+    validate_year_month,
+)
 
 
 def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
@@ -36,8 +44,7 @@ def _write_progress(result_dir: str, payload: dict[str, object]) -> None:
         result_dir: Directory for ``progress.json``.
         payload: Progress payload.
     """
-    with open(f"{result_dir}/progress.json", "w", encoding="utf-8") as handle:
-        json.dump(payload, handle)
+    atomic_write_json(f"{result_dir}/progress.json", payload, indent=None)
 
 
 def _write_log_rows(
@@ -46,10 +53,12 @@ def _write_log_rows(
     log_rows: list[tuple[object, ...]],
     F: Any,
 ) -> None:
-    """Persist all audit rows with one batched Delta write per run.
+    """Persist audit rows as append-only events while keeping attempt history.
 
-    Previous rows for the same ``(service, year_month)`` keys are replaced, so
-    a rerun stays idempotent and failed attempts remain visible with a reason.
+    Rows are keyed by the ``(service, year_month, batch_id, status)`` attempt
+    identity: earlier attempts for the same service-month are never deleted,
+    and re-persisting the same event is idempotent. Missing columns in an older
+    table are added as empty strings before the merge.
 
     Args:
         spark: Active Spark session.
@@ -67,10 +76,14 @@ def _write_log_rows(
         for column_name in columns:
             if column_name not in existing.columns:
                 existing = existing.withColumn(column_name, F.lit(""))
-        keys: Any = new_log.select("service", "year_month")
+        keys: Any = new_log.select("service", "year_month", "batch_id", "status")
         merged = (
             existing.select(*columns)
-            .join(keys, ["service", "year_month"], "left_anti")
+            .join(
+                keys,
+                ["service", "year_month", "batch_id", "status"],
+                "left_anti",
+            )
             .unionByName(new_log.select(*columns))
         )
     else:
@@ -83,6 +96,23 @@ def _write_log_rows(
     )
 
 
+def _persist_log_row(
+    spark: Any,
+    log_table: str,
+    row: tuple[object, ...],
+    F: Any,
+) -> None:
+    """Persist one audit row immediately as its own append-only event.
+
+    Args:
+        spark: Active Spark session.
+        log_table: Target audit log table.
+        row: Audit row in :data:`LOG_COLUMNS` order.
+        F: ``pyspark.sql.functions`` module.
+    """
+    _write_log_rows(spark, log_table, [row], F)
+
+
 def _already_ingested(
     spark: Any,
     ingested: Mapping[tuple[str, str], str],
@@ -90,6 +120,7 @@ def _already_ingested(
     year_month: str,
     etag: str,
     table: str,
+    F: Any,
 ) -> bool:
     """Return True when the log etag matches and the target partition exists.
 
@@ -100,15 +131,45 @@ def _already_ingested(
         year_month: Month key, ``YYYY-MM``.
         etag: The manifest ETag for the file.
         table: Target bronze table for the service.
+        F: ``pyspark.sql.functions`` module used for column expressions.
 
     Returns:
         True when the file can be skipped safely.
+
+    Raises:
+        ValueError: If the service, month or table identifier is invalid.
     """
-    if ingested.get((service, year_month)) != etag:
+    validated_service: str = validate_service(service)
+    validated_year_month: str = validate_year_month(year_month)
+    validated_table: str = validate_table_name(table)
+    if ingested.get((validated_service, validated_year_month)) != etag:
         return False
-    if not spark.catalog.tableExists(table):
+    if not spark.catalog.tableExists(validated_table):
         return False
-    return spark.table(table).where(f"year_month = '{year_month}'").limit(1).count() > 0
+    condition: Any = F.col("year_month") == validated_year_month
+    return spark.table(validated_table).where(condition).limit(1).count() > 0
+
+
+def missing_target_columns(
+    source_columns: Sequence[str],
+    target_fields: Mapping[str, Any],
+) -> list[str]:
+    """Return required target columns absent from a source frame.
+
+    Args:
+        source_columns: Column names present in the enriched source frame.
+        target_fields: Target-table fields keyed by column name, with Spark data
+            types exposing ``typeName()``.
+
+    Returns:
+        Sorted names of non-void target columns missing from the source.
+    """
+    present: set[str] = set(source_columns)
+    return sorted(
+        field_name
+        for field_name, data_type in target_fields.items()
+        if data_type.typeName() != "void" and field_name not in present
+    )
 
 
 def _align_to_target_schema(
@@ -133,10 +194,12 @@ def _align_to_target_schema(
         The aligned DataFrame ready to write.
 
     Raises:
-        ValueError: If cast-null drift exceeds ``max_cast_null_drift``.
+        ValueError: If a required target column is missing from the source or
+            if cast-null drift exceeds ``max_cast_null_drift``.
     """
     aligned: Any = enriched
-    if not spark.catalog.tableExists(table):
+    validated_table: str = validate_table_name(table)
+    if not spark.catalog.tableExists(validated_table):
         void_columns: list[str] = [
             field.name for field in enriched.schema.fields if field.dataType.typeName() == "void"
         ]
@@ -144,8 +207,13 @@ def _align_to_target_schema(
             aligned = aligned.drop(column_name)
         return aligned
     target_fields: dict[str, Any] = {
-        field.name: field.dataType for field in spark.table(table).schema.fields
+        field.name: field.dataType for field in spark.table(validated_table).schema.fields
     }
+    missing: list[str] = missing_target_columns(enriched.columns, target_fields)
+    if missing:
+        raise ValueError(
+            f"missing target columns in source for {validated_table}: {', '.join(missing)}"
+        )
     cast_targets: dict[str, Any] = {}
     for field_name, data_type in target_fields.items():
         if data_type.typeName() != "void" and field_name in enriched.columns:
@@ -159,10 +227,7 @@ def _align_to_target_schema(
     for field_name, data_type in target_fields.items():
         if data_type.typeName() == "void":
             continue
-        if field_name in enriched.columns:
-            aligned = aligned.withColumn(field_name, F.col(field_name).cast(data_type))
-        else:
-            aligned = aligned.withColumn(field_name, F.lit(None).cast(data_type))
+        aligned = aligned.withColumn(field_name, F.col(field_name).cast(data_type))
     if cast_targets:
         cast_null_row: dict[str, Any] = aligned.agg(*cast_null_expressions).first().asDict()
         for field_name in cast_targets:
@@ -210,38 +275,73 @@ def run_bronze_ingest(
 
     Raises:
         RuntimeError: If any file failed; the summary and error files are kept.
-        ValueError: If a downloaded size, ETag, cast-null drift or row count fails.
+        ValueError: If a manifest row, identifier, downloaded size, ETag,
+            cast-null drift or row count fails.
     """
     from pyspark.sql import functions as F
+
+    validated_log_table: str = validate_table_name(log_table)
+    missing_columns: set[str] = {"service", "year_month", "url"} - set(manifest.columns)
+    if missing_columns:
+        raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
+    manifest_rows: list[tuple[str, str, str, int, str]] = []
+    for index, (_, row) in enumerate(manifest.iterrows(), start=1):
+        try:
+            validated_entry: tuple[str, str, str] = validate_manifest_entry(
+                service=str(row["service"]),
+                year_month=str(row["year_month"]),
+                url=str(row["url"]),
+            )
+        except ValueError as exc:
+            raise ValueError(f"manifest row {index}: {exc}") from exc
+        expected_size_value: int = int(row["size"]) if str(row["size"]).isdigit() else 0
+        expected_etag_value: str = str(row["etag"]).strip('"')
+        manifest_rows.append(
+            (
+                validated_entry[0],
+                validated_entry[1],
+                validated_entry[2],
+                expected_size_value,
+                expected_etag_value,
+            )
+        )
 
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
 
     ingested: dict[tuple[str, str], str] = {}
-    if spark.catalog.tableExists(log_table):
-        for existing in (
-            spark.table(log_table).select("service", "year_month", "etag", "status").collect()
-        ):
-            if existing["status"] == "present":
-                ingested[(existing["service"], existing["year_month"])] = existing["etag"]
+    latest_present_at: dict[tuple[str, str], str] = {}
+    if spark.catalog.tableExists(validated_log_table):
+        existing_log: Any = spark.table(validated_log_table)
+        has_ingested_at: bool = "ingested_at" in existing_log.columns
+        selected_columns: list[str] = ["service", "year_month", "etag", "status"]
+        if has_ingested_at:
+            selected_columns.append("ingested_at")
+        for existing in existing_log.select(*selected_columns).collect():
+            if existing["status"] != "present":
+                continue
+            key: tuple[str, str] = (str(existing["service"]), str(existing["year_month"]))
+            present_at: str = str(existing["ingested_at"] or "") if has_ingested_at else ""
+            if key not in latest_present_at or present_at >= latest_present_at[key]:
+                latest_present_at[key] = present_at
+                ingested[key] = str(existing["etag"])
 
     processed: int = 0
     skipped: int = 0
     failed: list[dict[str, str]] = []
-    log_rows: list[tuple[object, ...]] = []
     per_service: dict[str, int] = {}
     cdf_enabled: set[str] = set()
 
-    target_tables: set[str] = {f"bronze_{service}" for service in manifest["service"].unique()}
+    target_tables: set[str] = {f"bronze_{row[0]}" for row in manifest_rows}
     for target_table in sorted(target_tables):
         ensure_cdf_once(spark, target_table, cdf_enabled)
 
-    for _, row in manifest.iterrows():
-        service: str = str(row["service"])
-        year_month: str = str(row["year_month"])
-        url: str = str(row["url"])
-        expected_size: int = int(row["size"]) if str(row["size"]).isdigit() else 0
-        expected_etag: str = str(row["etag"]).strip('"')
+    for manifest_row in manifest_rows:
+        service: str = manifest_row[0]
+        year_month: str = manifest_row[1]
+        url: str = manifest_row[2]
+        expected_size: int = manifest_row[3]
+        expected_etag: str = manifest_row[4]
         table: str = f"bronze_{service}"
 
         _write_progress(
@@ -256,7 +356,7 @@ def run_bronze_ingest(
             ),
         )
 
-        if _already_ingested(spark, ingested, service, year_month, expected_etag, table):
+        if _already_ingested(spark, ingested, service, year_month, expected_etag, table, F):
             skipped += 1
             continue
 
@@ -319,14 +419,16 @@ def run_bronze_ingest(
             # has more than src_count rows, limit(src_count + 1) exposes the drift.
             dest_count: int = (
                 spark.table(table)
-                .where(f"year_month = '{year_month}'")
+                .where(F.col("year_month") == year_month)
                 .limit(src_count + 1)
                 .count()
             )
             if dest_count != src_count:
                 raise ValueError(f"row-count mismatch: {dest_count} != {src_count}")
 
-            log_rows.append(
+            _persist_log_row(
+                spark,
+                validated_log_table,
                 success_log_row(
                     service=service,
                     year_month=year_month,
@@ -337,7 +439,8 @@ def run_bronze_ingest(
                     row_count=src_count,
                     ingested_at=ingested_at,
                     batch_id=batch_id,
-                )
+                ),
+                F,
             )
 
             if not keep_landing:
@@ -349,7 +452,9 @@ def run_bronze_ingest(
         except Exception as exc:
             failed.append({"service": service, "year_month": year_month, "error": str(exc)})
             failed_at: str = datetime.now(UTC).isoformat()
-            log_rows.append(
+            _persist_log_row(
+                spark,
+                validated_log_table,
                 failure_log_row(
                     service=service,
                     year_month=year_month,
@@ -360,11 +465,11 @@ def run_bronze_ingest(
                     ingested_at=failed_at,
                     batch_id=batch_id,
                     reason=str(exc),
-                )
+                ),
+                F,
             )
             print(f"FAIL {service} {year_month}: {exc}")
 
-    _write_log_rows(spark, log_table, log_rows, F)
     summary: dict[str, object] = build_ingest_summary(
         manifest_rows=len(manifest),
         processed=processed,
@@ -374,10 +479,8 @@ def run_bronze_ingest(
         config=config,
         finished_at=datetime.now(UTC).isoformat(),
     )
-    with open(f"{result_dir}/bulk_summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
-    with open(f"{result_dir}/errors.json", "w", encoding="utf-8") as handle:
-        json.dump(failed, handle, indent=2)
+    atomic_write_json(f"{result_dir}/bulk_summary.json", summary, indent=2)
+    atomic_write_json(f"{result_dir}/errors.json", failed, indent=2)
     _write_progress(
         result_dir,
         build_progress_payload(

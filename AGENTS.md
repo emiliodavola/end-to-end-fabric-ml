@@ -153,7 +153,7 @@ render.yaml    # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # pinned Render CLI deploy on main (exact commit)
 src/fabric_forecast/  # shared forecast and data-platform library, built into the pure-Python wheel
 odd/tasks/     # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
-               # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
+               # august-replay, bug-sweep, bug-sweep-2026-12, ci-security-release, dashboard-refresh,
                # dataplatform-profile, dataplatform-reliability, docs-consistency,
                # full-teardown, gold-layer,
                # hourly-forecast, interval-calibration, monitoring, render-deployment,

@@ -8,7 +8,6 @@ script share one implementation.
 from __future__ import annotations
 
 from fabric_forecast.maintenance import (
-    DEFAULT_MAINTENANCE_TABLES,
     DEFAULT_RETENTION_HOURS,
     SLICE_LABEL_PATTERN,
     TABLE_NAME_PATTERN,
@@ -22,7 +21,6 @@ from fabric_forecast.maintenance import (
 )
 
 __all__: list[str] = [
-    "DEFAULT_MAINTENANCE_TABLES",
     "DEFAULT_RETENTION_HOURS",
     "SLICE_LABEL_PATTERN",
     "TABLE_NAME_PATTERN",

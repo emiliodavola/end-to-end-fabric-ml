@@ -11,6 +11,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.maintenance import (
     DEFAULT_RETENTION_HOURS,
     optimize_sql,
@@ -84,6 +85,5 @@ def run_maintenance(
         )
         print(json.dumps(summary["tables"][-1], default=str))
     summary["finished_at"] = datetime.now(UTC).isoformat()
-    with open(f"{result_dir}/summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/summary.json", summary, indent=2)
     return summary

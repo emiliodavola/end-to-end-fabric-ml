@@ -203,6 +203,33 @@ def test_backoff_is_flagged_when_origins_are_below_the_minimum() -> None:
     assert bool(bounds["backoff"].all())
 
 
+def test_backoff_flags_rows_without_changing_bounds() -> None:
+    """Backoff reports the flag but leaves every bootstrap bound unchanged."""
+    hourly: pd.DataFrame = hourly_points(168)
+    residuals: pd.DataFrame = residual_frame(2, 168)
+    backoff: pd.DataFrame = bootstrap_interval_paths(
+        hourly,
+        residuals,
+        samples=100,
+        seed=1,
+        min_origins=60,
+    )
+    unflagged: pd.DataFrame = bootstrap_interval_paths(
+        hourly,
+        residuals,
+        samples=100,
+        seed=1,
+        min_origins=2,
+    )
+    assert bool(backoff["backoff"].all())
+    assert not bool(unflagged["backoff"].any())
+    pd.testing.assert_frame_equal(
+        backoff.drop(columns=["backoff"]),
+        unflagged.drop(columns=["backoff"]),
+        check_exact=True,
+    )
+
+
 def test_missing_or_incomplete_residuals_are_rejected() -> None:
     """Missing channels, incomplete horizons or bad horizons raise."""
     partial: pd.DataFrame = residual_frame(2, 168)

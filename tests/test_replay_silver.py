@@ -63,3 +63,15 @@ def test_delete_with_only_the_current_month_cannot_touch_a_foreign_month() -> No
     assert "year_month IN ('2026-08')" in sql
     assert "2026-07" not in sql
     assert "2026-06" not in sql
+
+
+def test_delete_rejects_invalid_table_and_service_identifiers() -> None:
+    """S39: the DELETE builder validates its table, service and slot label."""
+    with pytest.raises(ValueError, match="invalid table name"):
+        silver_delete_sql("silver_trips; DROP TABLE x", "yellow", "2026-08-01T0015", ["2026-08"])
+    with pytest.raises(ValueError, match="invalid service"):
+        silver_delete_sql("silver_trips", "yellow' OR '1'='1", "2026-08-01T0015", ["2026-08"])
+    with pytest.raises(ValueError, match="invalid service"):
+        silver_delete_sql("silver_trips", "tram", "2026-08-01T0015", ["2026-08"])
+    with pytest.raises(ValueError):
+        silver_delete_sql("silver_trips", "yellow", "not-a-label", ["2026-08"])

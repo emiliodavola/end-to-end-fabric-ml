@@ -30,3 +30,19 @@ odd
 tests
 data
 *.parquet
+
+# Local logs, temp/scratch files and IDE/OS artifacts (mirrors .gitignore).
+*.log
+logs/
+tmp/
+.tmp/
+scratch/
+*.tmp
+*.bak
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini

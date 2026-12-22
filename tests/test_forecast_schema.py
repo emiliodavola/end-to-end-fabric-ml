@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pandas as pd
@@ -178,4 +178,88 @@ def test_temporal_coherence_is_enforced() -> None:
     week_row: Any = frame.index[(frame["series"] == "green") & (frame["level"] == "week")][0]
     frame.loc[week_row, "y_hat"] = float(frame.loc[week_row, "y_hat"]) + 1.0
     with pytest.raises(ValueError):
+        validate_predictions(frame)
+
+
+def test_incomplete_grid_fails_with_clear_error() -> None:
+    """Every (series, level, h) must exist for an origin."""
+    frame: pd.DataFrame = valid_frame()
+    missing_row: Any = frame.index[
+        (frame["series"] == "yellow") & (frame["level"] == "day") & (frame["h"] == 0)
+    ][0]
+    frame = frame.drop(index=missing_row).reset_index(drop=True)
+    with pytest.raises(ValueError, match=r"incomplete grid.*yellow, day, 0"):
+        validate_predictions(frame)
+
+
+def test_missing_level_fails_completeness() -> None:
+    """An origin missing an entire level is an incomplete grid."""
+    frame: pd.DataFrame = valid_frame()
+    frame = frame.loc[frame["level"] != "week"].reset_index(drop=True)
+    with pytest.raises(ValueError, match="incomplete grid"):
+        validate_predictions(frame)
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["origin_local", "target_start_local", "target_end_local", "target_hour_local"],
+)
+def test_local_timestamp_mismatch_fails(column: str) -> None:
+    """Local timestamps must match the UTC columns converted to New York.
+
+    Args:
+        column: Local timestamp column to corrupt.
+    """
+    frame: pd.DataFrame = valid_frame()
+    frame[column] = frame[column] + pd.Timedelta(hours=1)
+    with pytest.raises(ValueError, match=column):
+        validate_predictions(frame)
+
+
+def test_local_timestamps_cannot_reuse_utc_values() -> None:
+    """Local columns must carry the New York wall clock, not the UTC instant."""
+    frame: pd.DataFrame = valid_frame()
+    frame["target_start_local"] = frame["target_start_utc"]
+    with pytest.raises(ValueError, match="target_start_local"):
+        validate_predictions(frame)
+
+
+def test_origin_date_and_hour_local_must_match_origin() -> None:
+    """Origin local date and hour fields derive from the UTC origin."""
+    frame: pd.DataFrame = valid_frame()
+    frame["origin_date_local"] = date(2026, 8, 2)
+    with pytest.raises(ValueError, match="origin_date_local"):
+        validate_predictions(frame)
+    frame = valid_frame()
+    frame["origin_hour_local"] = 7
+    with pytest.raises(ValueError, match="origin_hour_local"):
+        validate_predictions(frame)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_base_point_is_rejected(value: float) -> None:
+    """base_y_hat must be finite.
+
+    Args:
+        value: Non-finite value injected into ``base_y_hat``.
+    """
+    frame: pd.DataFrame = valid_frame()
+    frame.loc[0, "base_y_hat"] = value
+    with pytest.raises(ValueError, match="base_y_hat"):
+        validate_predictions(frame)
+
+
+def test_negative_base_point_is_rejected() -> None:
+    """base_y_hat must be non-negative."""
+    frame: pd.DataFrame = valid_frame()
+    frame.loc[0, "base_y_hat"] = -1.0
+    with pytest.raises(ValueError, match="base_y_hat"):
+        validate_predictions(frame)
+
+
+def test_unknown_series_is_still_rejected() -> None:
+    """Existing membership checks still run before completeness."""
+    frame: pd.DataFrame = valid_frame()
+    frame.loc[0, "series"] = "unknown"
+    with pytest.raises(ValueError, match="unknown series"):
         validate_predictions(frame)

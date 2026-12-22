@@ -42,6 +42,7 @@ from typing import Any
 from fabric_forecast.maintenance_spark import run_maintenance
 
 RESULT_DIR: str = "/lakehouse/default/Files/_maintenance_log"
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 os.makedirs(RESULT_DIR, exist_ok=True)
 
 summary: dict[str, Any] = run_maintenance(

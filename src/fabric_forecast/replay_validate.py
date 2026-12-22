@@ -4,6 +4,10 @@ The validation notebook compares one configured day of replay silver/gold tables
 with the bulk production tables. This module owns the canonical read helpers and
 the summary assembly so the notebook stays a minimal entrypoint; PySpark is
 imported lazily inside the Spark adapters.
+
+Silver equivalence projects the canonical silver data columns and excludes the
+run-specific ingest metadata (``_ingested_at``, ``_batch_id``) that changes
+between bulk and replay runs.
 """
 
 from __future__ import annotations
@@ -11,16 +15,24 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from fabric_forecast.atomic_io import atomic_write_json
 from fabric_forecast.replay import service_list
 from fabric_forecast.replay_gold import GOLD_COLUMNS
+from fabric_forecast.silver import CANONICAL_COLUMNS
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame
 
 RESULT_DIR: str = "/lakehouse/default/Files/_replay_log"
+SILVER_RUN_METADATA_COLUMNS: frozenset[str] = frozenset({"_ingested_at", "_batch_id"})
+SILVER_EQUIVALENCE_COLUMNS: list[str] = [
+    column for column in CANONICAL_COLUMNS if column not in SILVER_RUN_METADATA_COLUMNS
+]
 
 __all__: list[str] = [
     "RESULT_DIR",
+    "SILVER_EQUIVALENCE_COLUMNS",
+    "SILVER_RUN_METADATA_COLUMNS",
     "comparison_status",
     "day_bounds",
     "gold_frame",
@@ -108,6 +120,12 @@ def silver_rows(
 ) -> DataFrame:
     """Return one canonical day of a silver table for row-level equivalence.
 
+    The canonical silver data columns are projected explicitly. The run-specific
+    ingest columns ``_ingested_at`` and ``_batch_id`` are excluded because they
+    differ between the bulk and replay runs even when the underlying data is
+    identical. Every other canonical column, including the source provenance
+    columns ``_source_url`` and ``_etag``, is compared.
+
     Args:
         spark: Active Spark session.
         table: Silver table name.
@@ -116,7 +134,7 @@ def silver_rows(
         services: Channel names.
 
     Returns:
-        The canonical silver rows (all columns, including technical columns).
+        The canonical silver data rows used for equivalence checking.
     """
     from pyspark.sql import functions as F
 
@@ -125,6 +143,7 @@ def silver_rows(
         .where(F.col("pickup_ts") >= F.lit(day))
         .where(F.col("pickup_ts") < F.lit(end))
         .where(F.col("service").isin(services))
+        .select(*SILVER_EQUIVALENCE_COLUMNS)
     )
 
 
@@ -157,8 +176,6 @@ def run_validate(
     Raises:
         ValueError: If the day is malformed.
     """
-    import json
-
     day_start: datetime
     end: datetime
     day_start, end = day_bounds(day, hours)
@@ -216,6 +233,5 @@ def run_validate(
         },
         "finished_at": datetime.now(UTC).isoformat(),
     }
-    with open(f"{result_dir}/validate_summary.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/validate_summary.json", summary, indent=2)
     return summary

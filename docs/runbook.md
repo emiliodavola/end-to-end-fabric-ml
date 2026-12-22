@@ -228,7 +228,7 @@ render.yaml         # Render free Docker web service Blueprint (#87)
 .github/workflows/deploy-render.yml  # CI-gated pinned Render CLI deploy of the exact main commit
 odd/
   tasks/            # ODD feature documents: analytics-consumer, analytics-serving-orchestration,
-                    # august-replay, bug-sweep, ci-security-release, dashboard-refresh,
+                    # august-replay, bug-sweep, bug-sweep-2026-12, ci-security-release, dashboard-refresh,
                     # dataplatform-profile, dataplatform-reliability, docs-consistency,
                     # full-teardown, gold-layer,
                     # hourly-forecast, interval-calibration, monitoring, render-deployment,
@@ -315,8 +315,11 @@ canonical `window.json`; a fresh workspace has none until step 10 runs. The silv
 `start_month`/`end_month`; upload the same file to every lakehouse `_config`.
 
 **Required before deploy/run (verified 2026-12-18):** `window.json` must exist in each lakehouse
-`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, or
-`Build_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `deploy.py`
+`Files/_config` before running `Ingest_Bronze`, `Build_Silver`, `Validate_Silver`, `Build_Gold`, or
+`Validate_Gold`; those notebooks fail fast with `FileNotFoundError` if it is missing. `Build_Gold`
+and `Validate_Gold` load `window.json` the same way, and validation derives the effective end month
+(including a replay month present in silver) for its grid, sample-month reconciliation, expected
+coverage, and daily replay-month check. `deploy.py`
 publishes definitions only and does not upload runtime config files, so upload `conf/window.json`
 and the current `ingest.json`/`silver.json`/`gold.json` first. On 2026-12-18 the three `_config`
 folders were updated and all 9 dataplatform notebooks were republished from branch
@@ -490,20 +493,28 @@ and `rows`); the report groups coverage, width and pinball by
 `series x level x h x hour_of_day x weekday_iso` and compares with the legacy fixed-width
 baseline. The documented calibration gates (`evaluate_interval_gates`) are enforced before
 promotion: overall coverage 85 in `0.82-0.88`, coverage 90 in `0.87-0.93`, overall pinball 85/90
-at or below the legacy baseline, no `backoff` rows, buckets with `n >= 60` above the
-under-coverage floors, and at least 10 distinct `width_85` values per series x level. The gate
-booleans and failing names are recorded in the report and training summary; a failing gate turns
-a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
-skips the conformal sampler and does not read `forecast_calibration`. `Serve_Forecast` selects the method from the training summary
-(legacy fallback until a summary records `interval_method`), loads the residuals of the served
-version and passes them to `run_hourly_job`; `gold_predictions` gains no new columns. Bounds are
+at or below the legacy baseline, no `backoff` rows, buckets at the achievable floor above the
+under-coverage floors, and at least `min(10, achievable h blocks)` distinct `width_85` values
+per series x level (week needs 4, hour/day need 10 for the 672-hour horizon). The bucket floor
+is `min(min_bucket_n, largest report bucket)` (at most the holdout origin count: 21 with the
+104-origin/0.2 holdout), and the gate result reports `buckets_evaluated`. Gate booleans, failing
+names and `buckets_evaluated` are recorded in the report and training summary; a failing gate
+turns a would-be promotion into `retain` with reason `interval-gates`. The bootstrap interval path
+skips the conformal sampler and does not read `forecast_calibration`. Promotion records
+`interval_method` in the champion block; a retained candidate never overrides the serving
+champion's method. `Train_Forecast` persists residuals under the effective serving version/method
+(recalibrating the serving champion when a bootstrap champion is retained), and `Serve_Forecast`
+reads `interval_method` from the champion block (legacy fallback for old summaries), loads the
+residuals of the served version and passes them to `run_hourly_job`; `gold_predictions` gains no
+new columns. Bounds are
 marginal per node (not additive); coherence applies to the point forecasts and the simulated
 paths. The method is live since 2026-12-16: `Train_Forecast` wrote 279,552 residuals (104 weekly
 origins x 4 channels x 672 h) for serving version 3 and 6,330 report rows; the holdout passed the
 overall coverage gates (85: 0.861, 90: 0.910) and pinball was below the legacy baseline (85: 1016
 vs 1078, 90: 923 vs 964). Per series x level, yellow day/week over-cover slightly (cov85
-0.910/0.893, cov90 0.946/0.964) and the week level has fewer than 10 distinct widths (4 h nodes
-per origin); no bucket is below the under-coverage floors. `Serve_Forecast` reissued origin
+0.910/0.893, cov90 0.946/0.964); the week level meets its level-aware 4-block width-variation
+threshold. Recorded series-by-level coverage showed no bucket below the under-coverage floors.
+`Serve_Forecast` reissued origin
 `2026-09-01 06:00` with `interval_method=origin_bootstrap_v1` (3,520 rows, calibration_run_id
 `41827ce9-dea3-44c4-b229-2bfa5b2aa368`); the legacy method remains selectable during migration.
 
@@ -530,8 +541,11 @@ uv run python scripts/versions.py
 uv run python scripts/versions.py --check
 ```
 
-`--check` compares the committed manifest against the live workspace and exits non-zero on drift; it
-requires an authenticated `fab` session and is not part of CI.
+`--check` exits non-zero on drift; it requires an authenticated `fab` session and is not part of
+CI. It compares the committed manifest against the live workspace and validates the snapshot's
+provenance: a valid UTC `generated_at`, a matching SHA-256 `content_hash`, and a
+`docs/fabric-versions.md` whose timestamp and rendered content match the JSON snapshot. Missing or
+corrupt snapshot files also fail with a clear message.
 
 ## Training and registry (#31)
 
@@ -539,7 +553,8 @@ requires an authenticated `fab` session and is not part of CI.
 `gold_demand_hourly` by four-part reference, builds the UTC model series and:
 
 1. tunes `AutoMLForecast` per scheme (`A_full`, `B_postcovid`) with the smoke or full budget;
-2. reports per-family MASE per channel, WAPE per level and rolling-origin MASE on `val`;
+2. reports per-family MASE per channel and WAPE per level on `val`, plus the reconciled selection
+   score on `selection.primary_metric`;
 3. refits the winning scheme/family on `train + val` (never August);
 4. writes `forecast_monitoring_baseline` from the **out-of-sample** `val` windows (the model fitted
    on `train` predicting `val`), one median `R_k` per series;
@@ -547,6 +562,13 @@ requires an authenticated `fab` session and is not part of CI.
    August holdout and promotes only on a win; otherwise the candidate stays in `Staging`;
 6. evaluates the challenger once on August as a walk-forward (`update`, no refit) when August is
    available.
+
+Tuning passes an explicit `AutoMLForecast.fit` loss derived from `selection.primary_metric` (#209):
+`mase` minimizes the mean per-channel hourly MASE with the lag-168 naive train scale
+(`mase_by_series`), and `wape` minimizes the city-total hourly WAPE (channels summed per timestamp).
+The CV cadence uses `cv.step_size` (168, weekly origins). mlforecast has no CV mode switch: its
+backtest is a rolling/expanding-origin split, so `cv.mode` is validated to `rolling` and any other
+value is rejected. The unused `calibration_from_cv`/`rolling_origin_mase` helpers were removed.
 
 `SMOKE = False` at the top of the notebook selects the full budget (`num_samples=40`,
 `timeout=1200`, `n_windows=8`); set it to `True` for the smoke budget (`5`/`300`/`3`). The summary
@@ -675,11 +697,46 @@ items are:
 The ledger key is `(slice_id, service)`; statuses `pending|running|done|failed|missing|quarantined`;
 each simulated slot is 15 minutes wide (`scripts/replay.py` `DEFAULT_SLICE_MINUTES = 15`) and the
 replay ledger lease is 15 minutes (`DEFAULT_LEASE_MINUTES = 15`), a failed slice retries up to 3
-attempts and is then quarantined. The separate serving watermark lease in `forecast_watermark` is
+attempts and is then quarantined. While a slice is processing, `process_row` sends an
+ownership-guarded heartbeat (`renew_lease`/`renew_ledger`) that refreshes the row's `started_at`
+before each stage and mutation, so an active slice is not reclaimed when its original lease
+expires. The silver write rechecks that ownership before the delete and before the append: if
+another run reclaimed the row, the previous owner aborts instead of appending duplicate rows. The
+separate serving watermark lease in `forecast_watermark` is
 120 minutes (`src/fabric_forecast/watermark.py::DEFAULT_LEASE_MINUTES` and
 `Serve_Forecast.LEASE_MINUTES`). Gold is watermark-driven (only finalized hours, no zero-fill of the
 future), an empty pre-split slot is an empty slice, and the plan ends at `2026-09-01 02:45` so
 clock-only September slots finalize the last three August hours (21:00-23:00).
+
+**Quarantined slices and stuck windows (S7/#219)**: a failed slice retries up to `RETRY_CAP`
+attempts; once the cap is reached the row becomes `quarantined` and `next_actionable` skips it.
+A quarantined row keeps the window incomplete and blocks gold from its local slot hour onward, so
+the watermark never advances past a missing hour. The cycle summary reports `status: "partial"`,
+`stuck: true`, `quarantined` and `quarantined_keys` (UTC `slice_id` plus `service`), and
+`progress.json` carries the same stuck fields; `scripts/status.py --profile dataplatform --json`
+exposes them under `replay.summary` / `replay.progress` (and `replay.ledger.counts.quarantined`).
+Post-run validation still runs when rows are quarantined and returns `ok: false` with the
+mismatched `missing` hours, `quarantined_keys` and an `incomplete_hours` range per affected
+service.
+
+To recover a stuck window:
+
+1. Fix the root cause (inspect `failures` in `summary.json` and the source chunk under
+   `Files/_replay/<service>/`).
+2. Requeue the quarantined rows by running `Replay_Month` with
+   `--params "REQUEUE_QUARANTINED:bool=true"`:
+
+   ```powershell
+   uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Replay_Month.Notebook" --params "REQUEUE_QUARANTINED:bool=true" --json
+   ```
+
+   The helper `fabric_forecast.replay_month.requeue_quarantined(spark, ledger_table=...)` is the
+   programmatic equivalent. Both reset only `quarantined` rows to `pending` with `attempts = 0`
+   and cleared timestamps/run id; the same cycle retries them. If the CLI rejects the parameter
+   type, set `REQUEUE_QUARANTINED = True` in the notebook, redeploy, run, and set it back to
+   `False`.
+3. Re-run the normal cycle (or let the schedule fire). Gold resumes from the earliest unblocked
+   hour and validation returns `ok: true` once the window is complete.
 
 **Rename (2026-12-14, #71)**: the runner was renamed to `Replay_Month` (month-agnostic; code and
 defaults unchanged) and deployed. The previous item and its disabled schedule `7845ecad` were
@@ -745,9 +802,12 @@ day/week window holds one aggregate point and its `R_k` is noise. The threshold 
 `R_k` of the out-of-sample `val` windows stored in `forecast_monitoring_baseline` by the training
 run and filtered by the serving `registered_version`.
 
-An incomplete window (pipeline outage) is marked `complete = false`, has no `R_k`, breaks the
-consecutive streak and raises a `dq_alert` with `dq_reason = incomplete-window` instead of a model
-alert. With no baseline for the serving version, the monitor still writes the windows (status
+An incomplete window (pipeline outage, or the current partial UTC day) is persisted with
+`complete = false` and no `R_k`, raises a `dq_alert` with `dq_reason = incomplete-window`, and does
+not break the consecutive streak or clear an alert from completed windows; it carries the streak and
+alert state of the latest completed window. It is updated on each hourly run while
+still incomplete and matures in place once the full 24 hours are observed; a completed row is
+frozen. With no baseline for the serving version, the monitor still writes the windows (status
 `baseline-missing`) and stays quiet. When the predictions and the finalized demand do not overlap
 (a stale gold table), the run reports `no-windows` with both date ranges and still creates
 `gold_monitoring` with its documented schema.
@@ -755,9 +815,13 @@ alert. With no baseline for the serving version, the monitor still writes the wi
 `gold_monitoring` columns: `series`, `level`, `window_start`, `window_end`, `hours`, `actual`,
 `predicted`, `baseline`, `r_k`, `r0`, `threshold`, `breach`, `consecutive_breaches`, `alert`,
 `complete`, `dq_alert`, `dq_reason`, `model_uri`, `run_id`, `created_at`; key
-`(series, level, window_start)`. The MERGE is insert-only: new windows are appended and historical
-rows are never rewritten with new decisions. `retrain_requested`, `alerts` and `dq_alerts` in the
-summary reflect the latest window per series, so the trigger clears when the latest state is clean.
+`(series, level, window_start)`. The MERGE inserts new windows and updates a matching row only
+while the stored `complete` flag is false: the first-seen partial UTC-day row
+(`complete = false`, null `r_k`) is replaced by the full-window row (`complete = true` with a valid
+`r_k`), and completed rows are frozen so later runs never rewrite them. `retrain_requested` and
+`alerts` in the summary derive from the latest completed window per series, so the trigger clears
+when that completed window is clean; `dq_alerts` still reflects the latest window per series,
+including a trailing incomplete one.
 The run also writes `lh_analytics/Files/_monitor_log/summary.json` with the decision and the
 triggering series/windows. The trigger is persisted, not dispatched: wiring the dispatch to
 the challenger pipeline remains an open decision; #36 closed after the August evaluation completed
@@ -790,10 +854,12 @@ outputs, reports `primary_metric` at each configured level and ranks by their me
 configuration is persisted in the summary/model metadata, the final champion is refitted from that
 configuration on `train + val` without tuning again, and serving reads the selected reconciliation
 method (falling back to `bottom_up` when metadata is absent). The old `rolling_origin_mase`
-selection computation was removed. If the training summary is lost while a `Production` model
-exists, bootstrap promotion is refused as `production-without-summary`; it promotes only when the
-registry has no Production model. Smoke runs and runs without a full holdout never promote; the
-candidate stays in `Staging` and the summary keeps `champion` pointing at the serving model. The fault-injection plan (D32) is covered
+selection computation and the unused `calibration_from_cv` helper were removed (the tuning objective
+and cadence are documented under Training and registry). If the training summary is lost while a
+`Production` model exists, bootstrap promotion is refused as `production-without-summary`; it
+promotes only when the registry has no Production model. Smoke runs and runs without a full holdout
+never promote; the candidate stays in `Staging` and the summary keeps `champion` pointing at the
+serving model. The fault-injection plan (D32) is covered
 by `tests/test_forecast_monitoring.py`: transient dip and calendar one-offs do not trigger,
 three consecutive windows do, an outage produces no false alarm and a data-quality rate raises a
 separate alert. Live holdout validation completed on 2026-12-15: the full-budget candidate v4 was
@@ -806,6 +872,7 @@ Read-only status (human-readable by default; `--json` for machines):
 ```powershell
 uv run python scripts/status.py --profile dataplatform
 uv run python scripts/status.py --profile analytics --json
+uv run python scripts/status.py --profile dataplatform --table-suffix _replay_test
 ```
 
 `status` lists the workspace items, the scheduled serving runs and the last serving summary
@@ -813,8 +880,14 @@ uv run python scripts/status.py --profile analytics --json
 `lh_analytics/Files/_serve_log/summary.json`). For `--profile dataplatform` it additionally reports
 manifest coverage of the canonical window, ingest summary/progress, latest silver/gold validation
 results, replay ledger/watermark/clock table presence plus replay summary/progress, and silver/gold
-lakehouse table/file-entry counts (all paths from `[dataplatform_status]`). It never writes to
-Fabric; a genuinely missing summary/validation is reported as unknown, while a Fabric/auth query
+lakehouse table/file-entry counts (all paths from `[dataplatform_status]`). Manifest coverage
+derives its expected service channels from `conf/ingest.json` (`services`; empty or absent means
+all four) rather than from manifest rows, so a service missing from the manifest is reported
+incomplete. Replay table checks honor `TABLE_SUFFIX`: `--table-suffix <suffix>` (default
+`$TABLE_SUFFIX`, empty for production) resolves and reports the suffixed
+`gold_replay_ledger{suffix}`, `gold_replay_watermark{suffix}` and `gold_replay_clock{suffix}`
+tables via `table_suffix` and the per-section table names. It never writes to Fabric; a genuinely
+missing summary/validation is reported as unknown, while a Fabric/auth query
 failure or malformed payload exits nonzero with the error instead of printing zero runs or an
 unknown summary. `scripts/upload_configs.py` (or `just upload-configs`) uploads every file mapped
 in the profile's `[uploads]` table with `fab cp ... -f`, so rerunning is idempotent.
@@ -929,7 +1002,9 @@ The refreshed dashboard is read-only and keeps the forecast chart as the focal p
   85/90 with the same definitions as `scripts/evaluate_intervals.py`, plus per-series metrics and
   delta vs a comparison origin. Actuals failures are classified (missing configuration, endpoint,
   authentication, missing table, no overlap) with distinct sanitized guidance and a reference id;
-  raw exception text and internal model/run identifiers are never rendered to visitors.
+  raw exception text and internal model/run identifiers are never rendered to visitors, and
+  server logs record only the sanitized failure category, operation context and the same
+  correlation reference, never raw exception text or tracebacks.
 - **Time alignment**: Fabric stores the timezone-aware `target_start_local`/`target_end_local`
   columns as UTC instants in the SQL endpoint, while `gold_demand_hourly.pickup_hour` is naive
   New York wall time. `scripts/dashboard.py` re-derives local times from
@@ -1062,8 +1137,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    ```
    Monitor `lh_bronze/Files/_ingest_log/progress.json` and `bulk_summary.json`. The ingester
    enables CDF on every `bronze_<service>` table as it creates it, checks each partition with
-   bounded reads, writes `bronze_ingest_log` once per run, and persists failed attempts with
-   `status='failed'` and a `reason`.
+   bounded reads, and persists each `bronze_ingest_log` audit row immediately as it finishes.
+   The log is append-only, keyed by attempt (`batch_id`): failed attempts are written with
+   `status='failed'` and a `reason`, a crash after a failed file keeps that row, and a failed
+   rerun does not erase an earlier `status='present'` row for the same service-month. The schema
+   (`LOG_COLUMNS`) is unchanged; older log tables missing columns have them added as empty strings
+   on the next write, and skip checks use the latest `present` row's `ingested_at`/ETag.
 5. **Build silver** (~61 minutes for 2019-02 → 2026-07):
    ```powershell
    uv run fab job start "ws_dataplatform_dev.Workspace/silver.Folder/Build_Silver.Notebook" --json
@@ -1084,9 +1163,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
    Check `lh_silver/Files/_validation/silver_validation.json`; `status` must be `passed`.
    `conf/silver.json` configures the validation sample (`sample_month=2026-07`,
    `duplicate_service=green`) and gates: validity `>= 0.95`, unknown-zone rate `<= 0.10`
-   (pickup and dropoff), duplicate rate `<= 0.001`. `Build_Silver` also gates validity and
-   unknown-zone rates per month before writing; `Ingest_Bronze` rejects cast-null drift above
-   `ingest.json quality.max_cast_null_drift` (`0.01`).
+   (pickup and dropoff), duplicate rate `<= 0.001`. `Validate_Silver` also reconciles replay
+   silver with its source chunks and ledger: the ledger rows in scope must be `done` and chunk
+   pickup-month counts must match silver, exposed as the `replay_reconciliation_ok` gate and the
+   `replay` payload in `silver_validation.json` (the check is skipped when no replay ledger rows
+   exist). `Build_Silver` also gates validity and unknown-zone rates per month before writing;
+   `Ingest_Bronze` rejects cast-null drift above `ingest.json quality.max_cast_null_drift` (`0.01`).
 7. **Build and validate gold (subset first, then full)**. Gold reads
    `lh_silver.dbo.silver_trips` and writes five tables in one full-overwrite pass.
    a. **Subset drill** (yellow + fhvhv, 2026-07): upload a subset `gold.json`:
@@ -1108,8 +1190,12 @@ stops at 2026-07; August 2026 is produced by the 15-minute replay (D8/D9).
       uv run fab job start "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --json
       uv run fab job run-status "ws_dataplatform_dev.Workspace/ops.Folder/Validate_Gold.Notebook" --id <id> --json
       ```
-      The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator writes
-      `lh_gold/Files/_validation/gold_validation.json` and fails the job on any mismatch.
+      The builder writes `lh_gold/Files/_gold_log/summary.json`; the validator reads the same
+      `window.json` and writes `lh_gold/Files/_validation/gold_validation.json`, failing the job
+      on any mismatch. When silver holds a replay month past the configured window end (for
+      example August after the 2019-02 → 2026-07 window), validation extends the effective end
+      month to that replay month, uses it as the hourly sample month and expected-coverage end,
+      and reports the replay month in the daily reconciliation payload.
 8. **End state**: `gold_code_lookup` (41), `gold_taxi_zone` (265), `gold_demand_hourly` (262,816),
    `gold_demand_daily` (10,952) and `gold_features` (1,830,528) for 2019-02 → 2026-07. Measured
    2026-12-05: full build ~4 minutes, full validation ~3.5 minutes; 0 reconciliation mismatches;
@@ -1156,7 +1242,10 @@ rebuilds remains a documented follow-up.
   full history with `gitleaks-action` (pinned by commit SHA). A finding fails the check.
 - **pip-audit** — dependency vulnerability audit: `uv run pip-audit` (project environment) and
   `uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps` (Fabric runtime
-  lock). Both run in CI.
+  lock). Both run in CI. Two advisories have no patched release yet: Pillow 13.0.0
+  (`CVE-2026-137940`, app/forecast transitive via Streamlit/Matplotlib) and LightGBM 4.7.0
+  (`CVE-2026-92786`, forecast lock only); CI ignores exactly those two IDs until upstream releases
+  a fix, and Dependabot alerts track the patched versions so the ignores can be removed.
 - **Dependabot** — monthly `uv`, `github-actions` and `docker` updates in `.github/dependabot.yml`.
   The Docker ecosystem ignores Python minor/major bumps (only 3.12 patch/digest updates), and `uv`
   ignores the pinned forecast-mirror packages (`hierarchicalforecast`, `mlforecast`, `numpy`,
@@ -1290,6 +1379,15 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   `/lakehouse/default/Files/reference/tlc_codes.csv` failed with an ABFS `HEAD 400` on OneLake;
   `Files/reference/tlc_codes.csv` (relative to the default lakehouse) works. Python `open` keeps
   using `/lakehouse/default/Files/...`.
+- **Runtime JSON artifacts are written atomically and validated on read.** Summaries, progress,
+  validation, maintenance, replay and gold JSON under lakehouse `Files/` use
+  `fabric_forecast.atomic_io`: a same-directory temporary file plus `os.replace`, UTF-8 with
+  `ensure_ascii=False`. Readers validate the JSON object shape and raise a classified
+  `JsonArtifactError` for truncated, corrupt or wrongly shaped files; `status` reports that as a
+  clear nonzero error. Same-directory temporary files keep the rename on the same mount so
+  `os.replace` is an atomic rename on Fabric Files (OneLake FUSE); if `os.replace` is unsupported
+  or refused, the write raises `OSError`, leaves the target untouched and removes the temporary
+  file, so rerunning is safe (never fall back to in-place truncation).
 - **Gold timestamps are already New York wall time.** `Build_Gold` and `Validate_Gold` pin
   `spark.sql.session.timeZone = UTC` so Spark does not re-convert the naive labels, and compute the
   US DST transitions with the deterministic rule. Never call `to_utc_timestamp` /
@@ -1307,8 +1405,12 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   persisted `gold_demand_hourly`.
 - **Validation failures preserve their details.** `Validate_Gold` writes
   `gold_validation.json` with per-check counts before it raises; on failure the payload carries a
-  `details` object. The hourly reconciliation mirrors the builder's `year_month` range, so stray
-  trips in an adjacent month partition are not double-counted or missed.
+  `details` object. It loads `window.json` like `Build_Gold` and extends the effective end month to
+  the latest replay month in silver, so the hourly reconciliation filter, sample month and expected
+  coverage include that replay month; the daily check also reports the replay month explicitly.
+  The hourly reconciliation mirrors the builder's `year_month` range, so stray trips in an adjacent
+  month partition are not double-counted or missed. Callers that omit `window.json` and have no
+  legacy month keys in `gold.json` fall back to the default months with a `RuntimeWarning`.
 - **Fabric MLflow creates `MLExperiment`/`MLModel` at the workspace root.** `bootstrap.py` reads the
   `[ml]` block and creates or moves them into `ml/registry` (`scripts/ml_registry.py`). `fab mkdir`
   can create an ML item directly in a nested folder; `fab mv` does not support ML items, so the
@@ -1343,12 +1445,16 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
   month (the July 2026 green file even has 2008 rows and August pickups), and `Build_Gold` counts by
   `pickup_hour` over a `year_month` range, so a stray in the June file with a July pickup belongs to
   July. `Prepare_Replay` now reads the replay month **and the previous month's file**, keeps the rows
-  whose pickup falls in the replay month and tags each with its **source file's** `year_month`, so the
-  pre-split is pickup-month complete; `Replay_Month.write_silver` scopes the `DELETE` to the
-  `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost. Merged in
-  #73 and deployed to Fabric on 2026-12-14; the ~43 dropped August trips were restored live (yellow
-  38, green 5), August gold was reconciled against silver (0 mismatches) and the targeted green T4 is
-  exact. The full-month T4 across all four services remains an optional long run (D20).
+  whose pickup falls in the replay month and tags each with its **source file's** `year_month` and
+  provenance (`_source_url`, `_etag`, `_ingested_at`), so the pre-split is pickup-month complete and
+  boundary strays keep their own file's provenance; `Replay_Month.write_silver` scopes the `DELETE`
+  to the `year_month` values it re-inserts, so a foreign-month stray is neither deleted nor lost.
+  The **next** month's file is deliberately not read: TLC publishes it only after the replay month
+  has ended, so requiring it would block preparation on a file that does not exist yet, and strays
+  in that future file are excluded by policy (#228). Merged in #73 and deployed to Fabric on
+  2026-12-14; the ~43 dropped August trips were restored live (yellow 38, green 5), August gold was
+  reconciled against silver (0 mismatches) and the targeted green T4 is exact. The full-month T4
+  across all four services remains an optional long run (D20).
 - **`SMOKE` is a notebook constant.** The committed notebook has `SMOKE = False` (full budget:
   40 trials/1200 s/8 windows); set it to `True` for the ~17-minute smoke and redeploy the notebook.
   The full run can take hours and, from #37 on, promotes only through the D22 guards.
@@ -1470,7 +1576,7 @@ The Render deploy workflow is active (re-enabled 2026-12-18); see the Render sec
 - [x] Roll out #70: per-combination prediction intervals live since 2026-12-16 (origin bootstrap
       for serving version 3, residuals table + report, Train/Serve wiring, evaluation grouping);
       overall coverage/pinball gates pass; yellow day/week over-cover slightly and the week level
-      has fewer than 10 distinct widths (4 h nodes per origin) — calibration tuning remains a
+      meets its level-aware 4-block width-variation threshold — calibration tuning remains a
       follow-up.
 - [x] Host the external dashboard on Render: Render Blueprint + GitHub Actions deploy
       live at <https://fabric-forecast-dashboard.onrender.com> (health `/_stcore/health`;

@@ -42,6 +42,7 @@ SCHEMA: str = "dbo"
 # Optional comma-separated extra tables (same lakehouse) to enable CDF on.
 EXTRA_TABLES: str = ""
 
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 mssparkutils.notebook.exit(
     json.dumps(run_enable_bronze_cdf(spark, SCHEMA, EXTRA_TABLES), indent=2)
 )

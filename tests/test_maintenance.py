@@ -48,6 +48,29 @@ def test_retention_floor_and_table_validation() -> None:
     ]
 
 
+def test_maintenance_plan_requires_explicit_tables() -> None:
+    """S27: maintenance planning rejects an empty table list with a clear error."""
+    with pytest.raises(ValueError, match="at least one maintenance table is required"):
+        maintenance_helpers.maintenance_plan([], 168)
+    with pytest.raises(ValueError, match="at least one maintenance table is required"):
+        maintenance_helpers.maintenance_plan((), 168)
+
+
+def test_maintenance_layer_embeds_no_workspace_default() -> None:
+    """S27: the maintenance library and shim embed no workspace default symbol."""
+    source: str = (ROOT / "src/fabric_forecast/maintenance.py").read_text(encoding="utf-8")
+    shim: str = (ROOT / "scripts/maintenance_helpers.py").read_text(encoding="utf-8")
+    for identifier in (
+        "ws_dataplatform_dev",
+        "lh_silver",
+        "lh_gold",
+        "DEFAULT_MAINTENANCE_TABLES",
+    ):
+        assert identifier not in source, identifier
+    assert "DEFAULT_MAINTENANCE_TABLES" not in shim
+    assert not hasattr(maintenance_helpers, "DEFAULT_MAINTENANCE_TABLES")
+
+
 def test_replay_slice_day_batches_slot_labels_by_day() -> None:
     """Replay slots map to day partitions while preserving their label."""
     assert maintenance_helpers.replay_slice_day("2026-08-01T0015") == "2026-08-01"

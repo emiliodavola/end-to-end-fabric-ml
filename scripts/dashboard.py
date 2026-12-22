@@ -16,6 +16,7 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from fabric_forecast.config import VALID_SERVICES
 from fabric_forecast.intervals import interval_metrics
 
 DEFAULT_SCHEMA: str = "dbo"
@@ -357,6 +358,71 @@ def load_predictions(
     return frame.loc[:, list(DASHBOARD_COLUMNS)].reset_index(drop=True)
 
 
+def complete_window_totals(
+    windows: pd.DataFrame,
+    hourly: pd.Series,
+) -> tuple[pd.Series, pd.Series]:
+    """Sum observed hourly demand for windows with complete hour coverage.
+
+    A window is covered only when its local bounds lie inside the observed
+    hourly span and every expected local hour is present. A missing interior
+    hour leaves the window uncovered even when its first and last hours exist.
+
+    Args:
+        windows: Window rows with ``start_local`` and ``end_local`` naive local
+            timestamps.
+        hourly: Non-empty observed demand indexed by sorted hourly buckets.
+
+    Returns:
+        ``(sums, covered)`` aligned to ``windows.index``: the summed demand per
+        window and the boolean completeness predicate.
+    """
+    index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
+    prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
+    left: Any = index.searchsorted(windows["start_local"], side="left")
+    right: Any = index.searchsorted(windows["end_local"], side="left")
+    sums: pd.Series = pd.Series(
+        prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy(),
+        index=windows.index,
+        dtype="float64",
+    )
+    observed_start: pd.Timestamp = index.min()
+    observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
+    expected_hours: pd.Series = (
+        (windows["end_local"] - windows["start_local"]).dt.total_seconds() // 3600
+    ).astype(int)
+    present_hours: pd.Series = pd.Series(right - left, index=windows.index, dtype="int64")
+    covered: pd.Series = (
+        (windows["start_local"] >= observed_start)
+        & (windows["end_local"] <= observed_end)
+        & (present_hours == expected_hours)
+    )
+    return sums, covered
+
+
+def _complete_total_hourly(service_hourly: Mapping[str, pd.Series]) -> pd.Series:
+    """Sum expected channels only over hours where every channel is present.
+
+    Args:
+        service_hourly: Per-service hourly demand series indexed by hour bucket.
+
+    Returns:
+        Hourly total demand for complete hours only; empty when any expected
+        channel is absent from the loaded window.
+    """
+    missing: list[str] = [name for name in VALID_SERVICES if name not in service_hourly]
+    if missing:
+        return pd.Series(dtype="float64")
+    aligned: pd.DataFrame = pd.concat(
+        {name: service_hourly[name] for name in VALID_SERVICES},
+        axis=1,
+        join="outer",
+    )
+    complete: pd.Series = aligned.notna().all(axis=1)
+    total: pd.Series = aligned.loc[complete].sum(axis=1).sort_index().astype("float64")
+    return total
+
+
 def load_actuals(
     engine: Engine,
     *,
@@ -370,8 +436,10 @@ def load_actuals(
     ``gold_predictions.target_start_utc``/``target_end_utc`` define the target
     window, while ``gold_demand_hourly.pickup_hour`` is naive New York local
     wall time. Each window is converted from UTC to naive New York time and the
-    observed local hours are summed for the matching channel (``total`` sums all
-    services). Windows without full observed-hour coverage are omitted. Optional
+    observed local hours are summed for the matching channel (``total`` sums
+    every expected channel and only over hours where all of them are present,
+    so an hour missing a channel is excluded from ``total``). Windows without
+    full observed-hour coverage are omitted. Optional
     series and level predicates are pushed into SQL, and a non-total series also
     restricts the observed service rows in SQL.
 
@@ -438,34 +506,24 @@ def load_actuals(
     if actuals.empty:
         return empty
     actuals["hour_bucket"] = actuals["pickup_hour"].dt.floor("h")
-    actuals_by_series: dict[str, pd.Series] = {
-        "total": actuals.groupby("hour_bucket")["trips"].sum().sort_index()
+    service_hourly: dict[str, pd.Series] = {
+        str(service): group.groupby("hour_bucket")["trips"].sum().sort_index()
+        for service, group in actuals.groupby("service", sort=False)
     }
-    for service, group in actuals.groupby("service", sort=False):
-        actuals_by_series[str(service)] = group.groupby("hour_bucket")["trips"].sum().sort_index()
+    actuals_by_series: dict[str, pd.Series] = {
+        **service_hourly,
+        "total": _complete_total_hourly(service_hourly),
+    }
     outputs: list[pd.DataFrame] = []
     for series_name, group in windows.groupby("series", sort=False):
         hourly: pd.Series | None = actuals_by_series.get(str(series_name))
         if hourly is None or hourly.empty:
             continue
-        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
-        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left: Any = index.searchsorted(group["start_local"], side="left")
-        right: Any = index.searchsorted(group["end_local"], side="left")
-        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
-        observed_start: pd.Timestamp = index.min()
-        observed_end: pd.Timestamp = index.max() + pd.Timedelta(1, unit="h")
-        expected_hours: pd.Series = (
-            (group["end_local"] - group["start_local"]).dt.total_seconds() // 3600
-        ).astype(int)
-        present_hours: pd.Series = pd.Series(right - left, index=group.index, dtype="int64")
-        covered: pd.Series = (
-            (group["start_local"] >= observed_start)
-            & (group["end_local"] <= observed_end)
-            & (present_hours == expected_hours)
-        )
+        sums: pd.Series
+        covered: pd.Series
+        sums, covered = complete_window_totals(group, hourly)
         selected: pd.DataFrame = group.loc[covered, ["origin", "series", "level", "h"]].copy()
-        selected["y"] = sums[covered.to_numpy()]
+        selected["y"] = sums[covered.to_numpy()].to_numpy()
         outputs.append(selected)
     if not outputs:
         return empty
@@ -907,16 +965,19 @@ def watermark_freshness(
     The stored ``lag_minutes`` measures the replay-relative lag; staleness here
     is independent wall-clock age since the forecast was actually produced.
     Rows from before the schema extension fall back to ``issued_at`` and are
-    flagged ``legacy`` so the UI degrades gracefully.
+    flagged ``legacy`` so the UI degrades gracefully. A missing or empty
+    watermark row is reported as ``unavailable`` and is never marked stale.
 
     Args:
         latest: Latest watermark row as a mapping, or ``None`` when unavailable.
         now: Current wall-clock instant; defaults to the current UTC time.
 
     Returns:
-        Mapping with ``clock_source``, ``wall_issued_at`` (ISO string or None),
-        ``age_minutes`` (float or None), ``stale`` and ``legacy``.
+        Mapping with ``available``, ``state`` (``fresh``, ``stale`` or
+        ``unavailable``), ``clock_source``, ``wall_issued_at`` (ISO string or
+        None), ``age_minutes`` (float or None), ``stale`` and ``legacy``.
     """
+    available: bool = latest is not None and len(latest) > 0
     clock_source: str = "unknown"
     wall_issued: pd.Timestamp | None = None
     legacy: bool = False
@@ -937,8 +998,15 @@ def watermark_freshness(
     age_minutes: float | None = None
     if wall_issued is not None:
         age_minutes = max(0.0, float((current - wall_issued).total_seconds() / 60.0))
-    stale: bool = True if age_minutes is None else age_minutes > WALL_STALE_MINUTES
+    if available:
+        stale: bool = True if age_minutes is None else age_minutes > WALL_STALE_MINUTES
+        state: str = "stale" if stale else "fresh"
+    else:
+        stale = False
+        state = "unavailable"
     return {
+        "available": available,
+        "state": state,
         "clock_source": clock_source,
         "wall_issued_at": None if wall_issued is None else wall_issued.isoformat(),
         "age_minutes": age_minutes,

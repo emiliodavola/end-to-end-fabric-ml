@@ -42,8 +42,21 @@ PREDICTIONS_QUERY_TEMPLATE: str = """
            p.target_start_local, p.target_end_local
     FROM {table} AS p
     WHERE p.variant = 'reconciled'
+      AND p.reconciliation = :reconciliation
     {origin_filter}
     ORDER BY p.origin, p.level, p.series, p.h
+"""
+ACTIVE_ORIGIN_QUERY_TEMPLATE: str = """
+    SELECT MAX(origin) AS origin
+    FROM {table}
+    WHERE variant = 'reconciled'
+"""
+ACTIVE_RECONCILIATION_QUERY_TEMPLATE: str = """
+    SELECT reconciliation, MAX(created_at) AS latest_created_at
+    FROM {table}
+    WHERE variant = 'reconciled' AND origin = :origin
+    GROUP BY reconciliation
+    ORDER BY latest_created_at DESC, reconciliation DESC
 """
 ACTUALS_QUERY_TEMPLATE: str = """
     SELECT a.service, a.pickup_hour, a.trips
@@ -162,14 +175,11 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
         hourly: pd.Series | None = by_series.get(str(series_name))
         if hourly is None or hourly.empty:
             continue
-        index: pd.DatetimeIndex = pd.DatetimeIndex(hourly.index)
-        prefix: pd.Series = pd.concat([pd.Series([0.0]), hourly.reset_index(drop=True)]).cumsum()
-        left: Any = index.searchsorted(group["start_local"], side="left")
-        right: Any = index.searchsorted(group["end_local"], side="left")
-        sums: Any = prefix.iloc[right].to_numpy() - prefix.iloc[left].to_numpy()
-        matched: pd.Series = pd.Series(right > left, index=group.index)
+        sums: pd.Series
+        covered: pd.Series
+        sums, covered = dashboard.complete_window_totals(group, hourly)
         selected: pd.DataFrame = group.loc[
-            matched,
+            covered,
             [
                 "origin",
                 "series",
@@ -186,7 +196,7 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
         if selected.empty:
             continue
         selected["target_start_local"] = selected["start_local"]
-        selected["y"] = sums[matched.to_numpy()]
+        selected["y"] = sums[covered.to_numpy()].to_numpy()
         outputs.append(selected.loc[:, list(EVALUATION_COLUMNS)])
     if not outputs:
         return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
@@ -197,6 +207,46 @@ def build_evaluation_frame(predictions: pd.DataFrame, actuals: pd.DataFrame) -> 
     )
 
 
+def _active_reconciliation(
+    connection: Any,
+    *,
+    table: str,
+    origin: str | None,
+) -> tuple[str | None, str | None]:
+    """Resolve the active reconciliation method for the rows being read.
+
+    The active method is the newest reconciliation recorded for the requested
+    origin, or for the newest reconciled origin when no origin filter is given.
+    When an origin has legacy rows from several methods, the method with the
+    latest ``created_at`` wins.
+
+    Args:
+        connection: SQLAlchemy connection for the SQL endpoint.
+        table: Validated qualified predictions table.
+        origin: Explicit origin filter, or ``None`` to use the newest origin.
+
+    Returns:
+        ``(origin, reconciliation)``; both ``None`` when no reconciled rows exist.
+    """
+    target_origin: Any = origin
+    if target_origin is None:
+        origin_row: Any = connection.execute(
+            text(ACTIVE_ORIGIN_QUERY_TEMPLATE.format(table=table))
+        ).first()
+        if origin_row is None or origin_row[0] is None:
+            return None, None
+        target_origin = origin_row[0]
+    rows: list[Any] = list(
+        connection.execute(
+            text(ACTIVE_RECONCILIATION_QUERY_TEMPLATE.format(table=table)),
+            {"origin": target_origin},
+        ).fetchall()
+    )
+    if not rows or rows[0][0] is None:
+        return None, None
+    return str(target_origin), str(rows[0][0])
+
+
 def load_evaluation_frame(
     engine: Engine,
     *,
@@ -204,6 +254,9 @@ def load_evaluation_frame(
     origin: str | None = None,
 ) -> pd.DataFrame:
     """Read predictions and actuals from the SQL endpoint and align them locally.
+
+    The predictions read is restricted to the active reconciliation method so
+    rows from different methods are never mixed in the metrics.
 
     Args:
         engine: SQLAlchemy engine for the ``lh_gold`` endpoint.
@@ -218,9 +271,18 @@ def load_evaluation_frame(
     """
     predictions_table: str = dashboard.qualified_table("gold_predictions", schema)
     actuals_table: str = dashboard.qualified_table("gold_demand_hourly", schema)
-    origin_filter: str = "AND p.origin = :origin" if origin else ""
-    params: dict[str, Any] = {"origin": origin} if origin else {}
     with engine.connect() as connection:
+        active_origin: str | None
+        reconciliation: str | None
+        active_origin, reconciliation = _active_reconciliation(
+            connection, table=predictions_table, origin=origin
+        )
+        if active_origin is None or reconciliation is None:
+            return pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+        origin_filter: str = "AND p.origin = :origin" if origin else ""
+        params: dict[str, Any] = {"reconciliation": reconciliation}
+        if origin:
+            params["origin"] = origin
         predictions: pd.DataFrame = pd.read_sql(
             text(
                 PREDICTIONS_QUERY_TEMPLATE.format(

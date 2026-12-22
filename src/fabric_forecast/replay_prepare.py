@@ -2,15 +2,18 @@
 
 The preparation downloads the official monthly parquet files, verifies their
 integrity against the manifest and provenance sidecars, includes boundary strays
-from the previous month and writes day-batched per-slot chunks into the replay
-root. The Spark adapters import PySpark lazily so the pure helpers stay usable
-in an interpreter without PySpark.
+from the previous month with that source file's own provenance (``year_month``,
+``_source_url``, ``_etag`` and ``_ingested_at``) and writes day-batched per-slot
+chunks into the replay root. The next month's file is intentionally not read:
+TLC publishes it only after the replay month has ended, so requiring it would
+block preparation on a file that does not exist yet. The Spark adapters import
+PySpark lazily so the pure helpers stay usable in an interpreter without
+PySpark.
 """
 
 from __future__ import annotations
 
 import csv
-import json
 import os
 import time
 import uuid
@@ -18,6 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.request import Request, urlopen
 
+from fabric_forecast.atomic_io import atomic_write_json, load_json_object
 from fabric_forecast.replay import service_list
 from fabric_forecast.replay_split import (
     DEFAULT_SLICE_MINUTES,
@@ -155,8 +159,7 @@ def write_prepare_summary(summary: dict[str, Any], result_dir: str, month: str) 
         result_dir: Result directory under the lakehouse Files area.
         month: ``YYYY-MM`` replay month.
     """
-    with open(f"{result_dir}/prepare_summary_{month}.json", "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, default=str)
+    atomic_write_json(f"{result_dir}/prepare_summary_{month}.json", summary, indent=2)
 
 
 def download(url: str, destination: str) -> dict[str, Any]:
@@ -200,8 +203,7 @@ def download(url: str, destination: str) -> dict[str, Any]:
                 "last_modified": last_modified,
                 "downloaded_at": datetime.now(UTC).isoformat(),
             }
-            with open(provenance_path(destination), "w", encoding="utf-8") as handle:
-                json.dump(provenance, handle, indent=2)
+            atomic_write_json(provenance_path(destination), provenance, indent=2)
             return provenance
         except Exception:
             if os.path.exists(temporary):
@@ -238,6 +240,8 @@ def load_month_file(
 
     Raises:
         RuntimeError: If a reused or freshly downloaded file fails validation.
+        JsonArtifactError: If an existing provenance sidecar is corrupt or not
+            a JSON object.
     """
     local_path: str = f"{landing_dir}/{service}_{month}.parquet"
     relative_dir: str = landing_dir.removeprefix("/lakehouse/default/")
@@ -246,8 +250,7 @@ def load_month_file(
     expected: dict[str, str] = manifest_expectation(service, month)
     metadata: dict[str, Any] | None = None
     if os.path.exists(meta_path):
-        with open(meta_path, encoding="utf-8") as handle:
-            metadata = json.load(handle)
+        metadata = load_json_object(meta_path, source=meta_path)
     reuse_ok: bool = False
     if (
         os.path.exists(local_path)
@@ -312,6 +315,27 @@ def select_month(
     )
 
 
+def _source_provenance(frame: DataFrame, provenance: dict[str, Any]) -> DataFrame:
+    """Attach the source file's provenance to a selected frame.
+
+    Args:
+        frame: Frame already filtered to the replay window and tagged with its
+            source ``year_month`` and ``_source_url``.
+        provenance: Provenance sidecar mapping of the source landing file, with
+            the ``etag`` and ``downloaded_at`` recorded when it was downloaded.
+
+    Returns:
+        The frame with ``_etag`` and ``_ingested_at`` taken from its own source
+        file so previous-month strays keep distinct provenance.
+    """
+    from pyspark.sql import functions as F
+
+    ingested_at: str = str(provenance.get("downloaded_at") or datetime.now(UTC).isoformat())
+    return frame.withColumn("_etag", F.lit(str(provenance.get("etag", "")))).withColumn(
+        "_ingested_at", F.lit(ingested_at)
+    )
+
+
 def slot_timestamp(column: Column, slice_minutes: int) -> Column:
     """Return the slot start of a pickup timestamp.
 
@@ -363,8 +387,13 @@ def prepare_service(
 
     Boundary strays (pickups that belong to the replay month but live in the
     previous month's file) are included and keep their source file's
-    ``year_month`` so the silver write stays exactly equivalent to the bulk
+    ``year_month`` and provenance (``_source_url``, ``_etag`` and
+    ``_ingested_at``) so the silver write stays exactly equivalent to the bulk
     pipeline: the delete is scoped by ``year_month`` (#72).
+
+    The next month's file is intentionally not read: TLC publishes it only
+    after the replay month has ended, so requiring it would block preparation
+    on a file that does not exist yet (#228).
 
     Args:
         spark: Active Spark session.
@@ -377,6 +406,10 @@ def prepare_service(
 
     Returns:
         The per-service summary.
+
+    Raises:
+        JsonArtifactError: If a landing provenance sidecar is corrupt or not a
+            JSON object.
     """
     from pyspark.sql import functions as F
 
@@ -392,20 +425,28 @@ def prepare_service(
     )
     reused: bool = os.path.exists(local_path) and int(os.path.getmtime(local_path)) == before_mtime
     size_bytes: int = os.path.getsize(local_path)
-    with open(provenance_path(local_path), encoding="utf-8") as handle:
-        provenance: dict[str, Any] = json.load(handle)
+    current_provenance: dict[str, Any] = load_json_object(
+        provenance_path(local_path), source=provenance_path(local_path)
+    )
     null_pickup: int = raw_current.where(F.col(pickup).isNull()).count()
-    frames: list[DataFrame] = [
-        select_month(raw_current, pickup, month, month_start, month_end, current_url)
-    ]
+    selected_current: DataFrame = _source_provenance(
+        select_month(raw_current, pickup, month, month_start, month_end, current_url),
+        current_provenance,
+    )
+    frames: list[DataFrame] = [selected_current]
     previous: str = previous_month(month)
     previous_url: str = source_url(service, previous, base_url=base_url)
+    previous_path: str = f"{landing_dir}/{service}_{previous}.parquet"
     raw_previous: DataFrame = load_month_file(
         spark, service, previous, previous_url, landing_dir=landing_dir
+    )
+    previous_provenance: dict[str, Any] = load_json_object(
+        provenance_path(previous_path), source=provenance_path(previous_path)
     )
     selected_previous: DataFrame = select_month(
         raw_previous, pickup, previous, month_start, month_end, previous_url
     )
+    selected_previous = _source_provenance(selected_previous, previous_provenance)
     boundary_rows: int = selected_previous.count()
     if boundary_rows:
         frames.append(selected_previous)
@@ -414,8 +455,6 @@ def prepare_service(
         combined = combined.unionByName(frame, allowMissingColumns=True)
     enriched: DataFrame = (
         combined.withColumn("service", F.lit(service))
-        .withColumn("_etag", F.lit(str(provenance.get("etag", ""))))
-        .withColumn("_ingested_at", F.lit(datetime.now(UTC).isoformat()))
         .withColumn("_batch_id", F.lit(f"{service}-{month}-{uuid.uuid4().hex[:8]}"))
         .withColumn("slice_label", slot_label(F.col(pickup), slice_minutes))
         .withColumn("slice_day", F.substring(F.col("slice_label"), 1, 10))
@@ -433,8 +472,8 @@ def prepare_service(
         "service": service,
         "source_url": current_url,
         "size_bytes": size_bytes,
-        "etag": provenance.get("etag"),
-        "last_modified": provenance.get("last_modified"),
+        "etag": current_provenance.get("etag"),
+        "last_modified": current_provenance.get("last_modified"),
         "landing_reused": reused,
         "previous_month": previous,
         "previous_url": previous_url,

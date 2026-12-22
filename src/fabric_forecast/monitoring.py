@@ -7,7 +7,9 @@ The monitoring contract (D10/D22/D32):
 - The alert threshold is ``(1 + delta) * r0``, where ``r0`` is the median ``R_k``
   of the out-of-sample validation windows, and it fires after ``N`` consecutive
   breached windows.
-- Incomplete windows (a pipeline outage) never count towards the alert.
+- Incomplete windows (a pipeline outage, or the current partial UTC day) never
+  count towards the alert; they raise a data-quality signal without resetting
+  the breach streak or clearing an alert from completed windows.
 - A challenger is promoted only when it beats the serving champion on the unseen
   holdout by ``delta``, the Diebold-Mariano gain is significant and at most one
   promotion happened in the previous ``min_days`` days.
@@ -303,6 +305,11 @@ def evaluate_windows(
 ) -> pd.DataFrame:
     """Compare every window against ``r0`` and flag consecutive breaches.
 
+    Breach streaks and ``alert`` are computed over completed windows only. An
+    incomplete window keeps the streak and alert state of the latest completed
+    window and raises ``dq_alert`` with an incomplete-window reason instead of
+    counting towards or resetting the streak.
+
     Args:
         windows: Per-series windows from :func:`window_relative_error`.
         baseline: ``r0`` per series, as a frame with ``series``/``r0`` or a map.
@@ -342,12 +349,11 @@ def evaluate_windows(
     for _, indices in evaluated.groupby(series_col, sort=False).groups.items():
         streak: int = 0
         for row in indices:
-            if not bool(evaluated.at[row, complete_col]):
-                streak = 0
-            elif bool(evaluated.at[row, "breach"]):
-                streak += 1
-            else:
-                streak = 0
+            if bool(evaluated.at[row, complete_col]):
+                if bool(evaluated.at[row, "breach"]):
+                    streak += 1
+                else:
+                    streak = 0
             evaluated.at[row, "consecutive_breaches"] = streak
             evaluated.at[row, "alert"] = streak >= policy.consecutive
     evaluated["dq_alert"] = ~complete
@@ -371,6 +377,7 @@ def retrain_decision(
     *,
     series_col: str = "series",
     window_col: str = "window_start",
+    complete_col: str = "complete",
 ) -> dict[str, object]:
     """Summarize the retraining trigger from the evaluated windows.
 
@@ -378,16 +385,25 @@ def retrain_decision(
         evaluated: Windows from :func:`evaluate_windows`.
         series_col: Series identifier column.
         window_col: Window start column.
+        complete_col: Completeness flag column; incomplete windows are ignored
+            so the trigger follows the latest completed window per series.
 
     Returns:
         ``requested`` plus the alerted series and windows as decision context,
-        derived from each series' latest window so an old breach does not keep
-        the trigger active after the latest state clears.
+        derived from each series' latest completed window so an old breach does
+        not keep the trigger active after the latest completed state clears.
     """
     if evaluated.empty:
         return {"requested": False, "series": [], "windows": []}
-    ordered: pd.DataFrame = evaluated.assign(
-        _order=pd.to_datetime(evaluated[window_col], errors="coerce")
+    completed: pd.DataFrame = (
+        evaluated.loc[evaluated[complete_col].astype(bool)]
+        if complete_col in evaluated.columns
+        else evaluated
+    )
+    if completed.empty:
+        return {"requested": False, "series": [], "windows": []}
+    ordered: pd.DataFrame = completed.assign(
+        _order=pd.to_datetime(completed[window_col], errors="coerce")
     ).sort_values([series_col, "_order"], kind="mergesort")
     latest: pd.DataFrame = ordered.groupby(series_col, sort=False).tail(1)
     alerted: pd.DataFrame = latest.loc[latest["alert"].astype(bool)]

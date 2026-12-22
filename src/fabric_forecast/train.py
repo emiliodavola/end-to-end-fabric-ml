@@ -9,7 +9,7 @@ the split slicing and MLflow logging.
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -29,7 +29,8 @@ from fabric_forecast.reconcile import (
     reconcile_cross_sectional,
 )
 from fabric_forecast.schema import NEW_YORK_TIMEZONE
-from fabric_forecast.select import mase_by_series, wape
+from fabric_forecast.select import SEASONALITY_HOURS, mase_by_series, wape
+from fabric_forecast.series import OBSERVATION_FLAG_COLUMNS, filter_for_metrics
 from fabric_forecast.tune import (
     AutomlFactory,
     build_automlforecast,
@@ -38,6 +39,7 @@ from fabric_forecast.tune import (
 )
 
 WINDOW_KINDS: tuple[str, ...] = ("train", "val", "test")
+TUNING_MODEL_COLUMN: str = "model"
 _AUTOML_ONLY_FIT_KEYS: frozenset[str] = frozenset(
     {
         "n_windows",
@@ -60,6 +62,34 @@ _AUTOML_ONLY_FIT_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _observation_columns(frame: pd.DataFrame, columns: Sequence[str]) -> list[str]:
+    """Return model columns plus the DST/missing flags present in ``frame``.
+
+    Args:
+        frame: Source frame that may carry the series flags.
+        columns: Base model columns to keep.
+
+    Returns:
+        The base columns followed by the available flag columns.
+    """
+    flags: list[str] = [flag for flag in OBSERVATION_FLAG_COLUMNS if flag in frame.columns]
+    return [*columns, *flags]
+
+
+def _observed_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows flagged ``is_dst_missing`` or ``is_dst_fold`` when present.
+
+    Args:
+        frame: Observation frame that may carry the series flags.
+
+    Returns:
+        A copy without flagged rows; frames without flag columns pass through.
+    """
+    if not any(flag in frame.columns for flag in OBSERVATION_FLAG_COLUMNS):
+        return frame.copy()
+    return filter_for_metrics(frame)
+
+
 def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.DataFrame:
     """Filter a series frame to a scheme window.
 
@@ -69,7 +99,7 @@ def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.Data
         kind: ``train``, ``val`` or ``test``.
 
     Returns:
-        Rows whose UTC month is inside the inclusive window.
+        Rows whose New York local month is inside the inclusive window.
 
     Raises:
         ValueError: If ``kind`` is unknown.
@@ -78,7 +108,7 @@ def window_frame(scheme: SplitScheme, frame: pd.DataFrame, kind: str) -> pd.Data
         raise ValueError(f"unknown window: {kind}")
     start: str = str(getattr(scheme, f"{kind}_start"))
     end: str = str(getattr(scheme, f"{kind}_end"))
-    months: pd.Series = frame["ds"].dt.strftime("%Y-%m")
+    months: pd.Series = frame["ds"].dt.tz_convert(NEW_YORK_TIMEZONE).dt.strftime("%Y-%m")
     mask: pd.Series = (months >= start) & (months <= end)
     return frame.loc[mask].copy()
 
@@ -216,73 +246,6 @@ def evaluate_base(
     return result
 
 
-def calibration_from_cv(
-    forecast: Any,
-    train: pd.DataFrame,
-    config: ForecastConfig,
-    *,
-    model_name: str,
-    n_windows: int | None = None,
-) -> pd.DataFrame:
-    """Build a held-out calibration frame from rolling-origin predictions.
-
-    Args:
-        forecast: Fitted ``MLForecast``-compatible model.
-        train: In-sample rows.
-        config: Forecast configuration.
-        model_name: Model column to select.
-        n_windows: Override the CV window count (smoke budget).
-
-    Returns:
-        Rows with ``unique_id``, ``ds``, ``y`` and ``y_hat``.
-
-    Raises:
-        ValueError: If the CV output has no model column.
-    """
-    cv: pd.DataFrame = forecast.cross_validation(
-        df=train,
-        n_windows=n_windows or config.cv.n_windows,
-        h=config.raw_steps,
-        step_size=config.cv.step_size,
-        refit=False,
-    )
-    if model_name not in cv.columns:
-        raise ValueError(f"model column {model_name!r} is missing from cross_validation()")
-    merged: pd.DataFrame = (
-        cv
-        if "y" in cv.columns
-        else cv.merge(train[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner")
-    )
-    return merged.rename(columns={model_name: "y_hat"})[["unique_id", "ds", "y", "y_hat"]]
-
-
-def rolling_origin_mase(
-    forecast: Any,
-    train: pd.DataFrame,
-    config: ForecastConfig,
-    *,
-    model_name: str,
-    n_windows: int | None = None,
-) -> float:
-    """Compute the mean rolling-origin MASE per channel.
-
-    Args:
-        forecast: Fitted ``MLForecast``-compatible model.
-        train: In-sample rows.
-        config: Forecast configuration.
-        model_name: Model column to select.
-        n_windows: Override the CV window count (smoke budget).
-
-    Returns:
-        The mean MASE across channels.
-    """
-    calibration: pd.DataFrame = calibration_from_cv(
-        forecast, train, config, model_name=model_name, n_windows=n_windows
-    )
-    by_series: pd.DataFrame = mase_by_series(calibration, calibration, train)
-    return float(by_series["mase"].mean())
-
-
 def build_calibration_frame(
     champion: Any,
     frame: pd.DataFrame,
@@ -296,17 +259,21 @@ def build_calibration_frame(
     estimator) is cloned and refit on the data before the last ``weeks`` weeks;
     the held-out window is then predicted and merged with the realized target.
     The result is the calibration input for the reconciled conformal intervals.
+    Flagged ``is_dst_missing``/``is_dst_fold`` rows stay in the gap-free model
+    input (with their imputed values) but are excluded from the returned
+    calibration observations.
 
     Args:
         champion: Fitted final ``MLForecast``.
-        frame: Train plus validation rows (``unique_id``, ``ds``, ``y``).
+        frame: Train plus validation rows (``unique_id``, ``ds``, ``y`` and
+            optionally the DST/missing flags).
         model_name: Model column to select.
         weeks: Held-out calibration length in weeks.
 
     Returns:
-        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows; ``y`` and ``y_hat``
-        are cast to ``float64`` so the Delta table keeps a stable schema across
-        model families.
+        ``unique_id``, ``ds``, ``y`` and ``y_hat`` rows without flagged
+        observations; ``y`` and ``y_hat`` are cast to ``float64`` so the Delta
+        table keeps a stable schema across model families.
 
     Raises:
         ValueError: If the calibration split leaves no rows or the model column
@@ -316,7 +283,12 @@ def build_calibration_frame(
         raise ValueError("weeks must be positive")
     end: pd.Timestamp = pd.Timestamp(frame["ds"].max())
     start: pd.Timestamp = end - pd.Timedelta(hours=weeks * 7 * 24) + pd.Timedelta(hours=1)
-    fit_frame: pd.DataFrame = frame.loc[frame["ds"] < start]
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(frame, base_columns)
+    input_columns: list[str] = [
+        column for column in frame.columns if column not in OBSERVATION_FLAG_COLUMNS
+    ]
+    fit_frame: pd.DataFrame = frame.loc[frame["ds"] < start, input_columns]
     calibration_window: pd.DataFrame = frame.loc[frame["ds"] >= start]
     if fit_frame.empty or calibration_window.empty:
         raise ValueError("the calibration split leaves no rows")
@@ -330,12 +302,14 @@ def build_calibration_frame(
         predictions[["unique_id", "ds", model_name]]
         .rename(columns={model_name: "y_hat"})
         .merge(
-            calibration_window[["unique_id", "ds", "y"]],
+            calibration_window[observation_columns],
             on=["unique_id", "ds"],
             how="inner",
         )
     )
-    calibration: pd.DataFrame = merged[["unique_id", "ds", "y", "y_hat"]].copy()
+    calibration: pd.DataFrame = (
+        _observed_rows(merged).loc[:, ["unique_id", "ds", "y", "y_hat"]].copy()
+    )
     calibration["y"] = calibration["y"].astype("float64")
     calibration["y_hat"] = calibration["y_hat"].astype("float64")
     return calibration
@@ -363,18 +337,25 @@ def fit_weekly_lag_candidate(
     config: ForecastConfig,
     estimator: Any,
     *,
+    budget: TuningBudget,
     model_name: str = "weekly_lag",
 ) -> Any:
     """Fit an explicit ``lags=[24, 168]`` candidate.
+
+    The candidate is fitted with the same conformal ``prediction_intervals``
+    configuration as :func:`fit_final` so
+    :func:`fabric_forecast.horizon.forecast_path` produces interval columns when
+    the candidate becomes the champion.
 
     Args:
         train: In-sample rows.
         config: Forecast configuration.
         estimator: Fitted estimator to clone for the candidate.
+        budget: Tuning budget supplying the conformal prediction-interval config.
         model_name: Candidate column name.
 
     Returns:
-        A fitted ``MLForecast`` with the weekly lag.
+        A fitted ``MLForecast`` with the weekly lag and calibrated intervals.
     """
     from mlforecast import MLForecast
     from mlforecast.lag_transforms import RollingMean
@@ -386,7 +367,10 @@ def fit_weekly_lag_candidate(
         lag_transforms={1: [RollingMean(24)], 24: [RollingMean(168)]},
         date_features=["hour", "dayofweek", "month"],
     )
-    candidate.fit(train)
+    candidate.fit(
+        train,
+        prediction_intervals=prediction_intervals(budget.n_windows, config.raw_steps),
+    )
     return candidate
 
 
@@ -441,24 +425,32 @@ def august_walk_forward(
     target-hour series that mixes origins, so the later Diebold-Mariano and
     ``R_k`` windows are not independent across overlapping origin horizons; the
     overlap is documented in ``docs/runbook.md`` rather than adjusted here.
+    Model updates keep the imputed gap-free August rows, while rows flagged
+    ``is_dst_missing`` or ``is_dst_fold`` are excluded from the returned
+    predictions and from the August MASE/WAPE observations.
 
     Args:
         champion: Model fitted on ``train + val``.
-        train_val: Rows used for the final fit.
-        august: Realized August rows.
+        train_val: Rows used for the final fit (may carry the DST/missing flags).
+        august: Realized August rows (may carry the DST/missing flags).
         config: Forecast configuration.
         model_name: Model column to select.
         step_hours: Distance between origins.
         max_origins: Optional cap for tests and smoke runs.
 
     Returns:
-        Walk-forward predictions and metrics.
+        Walk-forward predictions without flagged observations and metrics.
 
     Raises:
         ValueError: If there is no origin with a full product window.
     """
     train_end: pd.Timestamp = pd.Timestamp(train_val["ds"].max())
     august_end: pd.Timestamp = pd.Timestamp(august["ds"].max())
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(august, base_columns)
+    input_columns: list[str] = [
+        column for column in august.columns if column not in OBSERVATION_FLAG_COLUMNS
+    ]
     first_origin: pd.Timestamp = train_end + timedelta(hours=config.d_max_hours + 1)
     origins: list[pd.Timestamp] = []
     origin: pd.Timestamp = first_origin
@@ -480,7 +472,7 @@ def august_walk_forward(
         )
         finalized: pd.Timestamp = pd.Timestamp(forecast_origin.last_finalized)
         new_rows: pd.DataFrame = august.loc[
-            (august["ds"] > last_seen) & (august["ds"] <= finalized)
+            (august["ds"] > last_seen) & (august["ds"] <= finalized), input_columns
         ]
         if not new_rows.empty:
             champion.update(new_rows, validate_new_data=True)
@@ -488,18 +480,20 @@ def august_walk_forward(
         path: pd.DataFrame = forecast_path(champion, forecast_origin, model_name=model_name)
         path = path.rename(columns={model_name: "y_hat"})
         merged: pd.DataFrame = path[["unique_id", "ds", "y_hat"]].merge(
-            august[["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+            august[observation_columns], on=["unique_id", "ds"], how="inner"
         )
         frames.append(merged)
     predictions: pd.DataFrame = pd.concat(frames, ignore_index=True).drop_duplicates(
         subset=["unique_id", "ds"], keep="last"
     )
-    by_series: pd.DataFrame = mase_by_series(predictions, predictions, train_val)
+    observed: pd.DataFrame = _observed_rows(predictions).loc[:, ["unique_id", "ds", "y_hat", "y"]]
+    scale_source: pd.DataFrame = _observed_rows(train_val).loc[:, base_columns]
+    by_series: pd.DataFrame = mase_by_series(observed, observed, scale_source)
     metrics: dict[str, float] = {"august_mase_mean": float(by_series["mase"].mean())}
     for _, row in by_series.iterrows():
         metrics[f"august_mase_{row['series']}"] = float(row["mase"])
-    metrics.update(wape_by_level(predictions, predictions))
-    return WalkForwardResult(predictions=predictions, metrics=metrics)
+    metrics.update(wape_by_level(observed, observed))
+    return WalkForwardResult(predictions=observed, metrics=metrics)
 
 
 RESIDUAL_COLUMNS: tuple[str, ...] = (
@@ -539,13 +533,17 @@ def build_interval_residuals(
     Origins are weekly issuance hours whose full ``product_horizon`` window is
     realized inside the frame. The champion configuration is reused without
     retuning: it is refit from scratch every ``refit_weeks`` origins and updated
-    with the new observations between refits.
+    with the new observations between refits. Rows flagged ``is_dst_missing``
+    or ``is_dst_fold`` keep their imputed values in the model fit/update inputs
+    but are excluded from residual observations; an origin whose product window
+    contains a flagged row is skipped as incomplete.
 
     Args:
         champion: Fitted champion (``MLForecast``-compatible with ``fit``,
             ``update`` and ``predict``).
         frame: Calibration history with ``unique_id``, ``ds`` and ``y`` for the
-            four channels; no test-month rows.
+            four channels (optionally with the DST/missing flags); no test-month
+            rows.
         config: Forecast configuration (horizon, D_max, frequency).
         model_name: Model column produced by ``predict``.
         model_version: Registered model version the residuals belong to.
@@ -570,7 +568,9 @@ def build_interval_residuals(
     required: set[str] = {"unique_id", "ds", "y"}
     if not required <= set(frame.columns):
         raise ValueError(f"frame needs columns: {', '.join(sorted(required))}")
-    data: pd.DataFrame = frame.loc[:, ["unique_id", "ds", "y"]].copy()
+    base_columns: list[str] = ["unique_id", "ds", "y"]
+    observation_columns: list[str] = _observation_columns(frame, base_columns)
+    data: pd.DataFrame = frame.loc[:, observation_columns].copy()
     data["unique_id"] = data["unique_id"].astype(str)
     data["ds"] = pd.to_datetime(data["ds"], utc=True)
     data["y"] = data["y"].astype("float64")
@@ -612,7 +612,7 @@ def build_interval_residuals(
         )
         finalized: pd.Timestamp = pd.Timestamp(forecast_origin.last_finalized)
         if model is None or index % refit_weeks == 0:
-            fit_frame: pd.DataFrame = data.loc[data["ds"] <= finalized, ["unique_id", "ds", "y"]]
+            fit_frame: pd.DataFrame = data.loc[data["ds"] <= finalized, base_columns]
             if fit_frame.empty:
                 continue
             model = copy.deepcopy(champion)
@@ -621,8 +621,7 @@ def build_interval_residuals(
         else:
             if last_seen is not None:
                 new_rows: pd.DataFrame = data.loc[
-                    (data["ds"] > last_seen) & (data["ds"] <= finalized),
-                    ["unique_id", "ds", "y"],
+                    (data["ds"] > last_seen) & (data["ds"] <= finalized), base_columns
                 ]
                 if not new_rows.empty:
                     model.update(new_rows, validate_new_data=True)
@@ -632,8 +631,9 @@ def build_interval_residuals(
             :, ["unique_id", "ds", "h", "target_hour_utc", model_name]
         ].rename(columns={model_name: "y_hat"})
         merged: pd.DataFrame = path_rows.merge(
-            data.loc[:, ["unique_id", "ds", "y"]], on=["unique_id", "ds"], how="inner"
+            data.loc[:, observation_columns], on=["unique_id", "ds"], how="inner"
         )
+        merged = _observed_rows(merged)
         if len(merged) != expected_rows:
             continue
         merged["origin"] = origin_ts
@@ -681,6 +681,8 @@ REPORT_COLUMNS: tuple[str, ...] = (
 # Documented calibration gates (docs/interval-calibration.md).
 INTERVAL_GATE_COVERAGE_85_BAND: tuple[float, float] = (0.82, 0.88)
 INTERVAL_GATE_COVERAGE_90_BAND: tuple[float, float] = (0.87, 0.93)
+# Preferred minimum bucket size for the floor gates; the enforced threshold is
+# capped at the largest bucket present in the report (the holdout origin count).
 INTERVAL_GATE_BUCKET_MIN_N: int = 60
 INTERVAL_GATE_MIN_DISTINCT_WIDTHS: int = 10
 
@@ -697,20 +699,32 @@ def evaluate_interval_gates(
 
     Gates: overall coverage 85 in ``[0.82, 0.88]`` and coverage 90 in
     ``[0.87, 0.93]``; overall pinball 85/90 no worse than the legacy baseline;
-    no ``backoff`` rows; buckets with ``n >= 60`` no lower than the overall
-    coverage lower bounds (conservative over-coverage is allowed); and at least
-    ten distinct ``width_85`` values per series x level.
+    no ``backoff`` rows; evaluated buckets no lower than the overall coverage
+    lower bounds (conservative over-coverage is allowed); and at least
+    ``min(min_distinct_widths, blocks_for_level)`` distinct ``width_85`` values
+    per series x level, where ``blocks_for_level`` is the number of distinct
+    ``h`` blocks achievable for that level (the week level has 4 for a 672-hour
+    horizon).
+
+    The bucket floor is ``min(min_bucket_n, largest bucket n)`` so the floor
+    gates evaluate the largest buckets the configured holdout can produce
+    instead of passing vacuously when the holdout has fewer than
+    ``min_bucket_n`` origins.
 
     Args:
         report: Rows from :func:`build_interval_report`.
         coverage_85_band: Inclusive coverage band for the 85% interval.
         coverage_90_band: Inclusive coverage band for the 90% interval.
-        min_bucket_n: Minimum bucket size for the per-bucket floor gates.
-        min_distinct_widths: Minimum distinct ``width_85`` per series x level.
+        min_bucket_n: Preferred minimum bucket size for the per-bucket floor
+            gates; capped at the largest bucket count in ``report``.
+        min_distinct_widths: Maximum distinct ``width_85`` requirement per
+            series x level; capped at the level's achievable block count.
 
     Returns:
         Mapping with ``passed``, ``gates`` (booleans by gate name), ``failing``
-        (names of failed gates) and the weighted overall metrics.
+        (names of failed gates), ``overall`` (weighted overall metrics),
+        ``buckets_evaluated`` (number of buckets in the floor gates) and
+        ``thresholds`` (including the effective ``min_bucket_n``).
 
     Raises:
         ValueError: If the report is empty or lacks required columns.
@@ -736,6 +750,8 @@ def evaluate_interval_gates(
     weights: np.ndarray = report["n"].astype(float).to_numpy()
     if not bool((weights > 0).all()):
         raise ValueError("interval report rows must have positive n")
+    largest_bucket_n: int = int(report["n"].max())
+    effective_min_bucket_n: int = min(min_bucket_n, largest_bucket_n)
     overall: dict[str, float] = {
         column: float(np.average(report[column].astype(float), weights=weights))
         for column in (
@@ -747,9 +763,20 @@ def evaluate_interval_gates(
             "pinball_legacy_90",
         )
     }
-    buckets: pd.DataFrame = report.loc[report["n"] >= min_bucket_n]
-    width_counts: pd.Series = report.groupby(["series", "level"])["width_85"].apply(
+    buckets: pd.DataFrame = report.loc[report["n"] >= effective_min_bucket_n]
+    buckets_evaluated: int = len(buckets)
+    grouped: Any = report.groupby(["series", "level"])
+    width_counts: pd.Series = grouped["width_85"].apply(
         lambda values: int(pd.Series(values).round(9).nunique())
+    )
+    block_counts: pd.Series | None = grouped["h"].nunique() if "h" in report.columns else None
+    width_checks: pd.DataFrame = pd.DataFrame({"observed": width_counts})
+    if block_counts is not None:
+        width_checks["required"] = block_counts.clip(upper=min_distinct_widths)
+    else:
+        width_checks["required"] = min_distinct_widths
+    width_variation_ok: bool = bool(
+        width_checks.empty or bool((width_checks["observed"] >= width_checks["required"]).all())
     )
     gates: dict[str, bool] = {
         "overall_coverage_85": bool(
@@ -767,9 +794,7 @@ def evaluate_interval_gates(
         "bucket_coverage_90_floor": bool(
             buckets["coverage_90"].astype(float).ge(coverage_90_band[0]).all()
         ),
-        "width_variation": bool(
-            width_counts.empty or int(width_counts.min()) >= min_distinct_widths
-        ),
+        "width_variation": width_variation_ok,
     }
     failing: list[str] = [name for name, passed in gates.items() if not passed]
     return {
@@ -777,10 +802,11 @@ def evaluate_interval_gates(
         "gates": gates,
         "failing": failing,
         "overall": overall,
+        "buckets_evaluated": buckets_evaluated,
         "thresholds": {
             "coverage_85_band": list(coverage_85_band),
             "coverage_90_band": list(coverage_90_band),
-            "min_bucket_n": min_bucket_n,
+            "min_bucket_n": effective_min_bucket_n,
             "min_distinct_widths": min_distinct_widths,
         },
     }
@@ -1061,6 +1087,73 @@ def build_interval_report(
     return report.loc[:, list(REPORT_COLUMNS)].sort_values(group_columns).reset_index(drop=True)
 
 
+def _tuning_loss(metric: str) -> Callable[[pd.DataFrame, pd.DataFrame], float]:
+    """Build the ``AutoMLForecast`` loss callable for a selection metric.
+
+    The mapping is pinned to the selection contract (D21): ``mase`` scores each
+    channel's hourly forecast with the lag-168 naive train scale and averages
+    the channels; ``wape`` sums the channels per timestamp and scores the city
+    total as ``sum|y - y_hat| / sum|y|``. mlforecast calls the loss as
+    ``loss(validation, train_df=train)`` where ``validation`` carries the
+    ``model`` prediction column.
+
+    Args:
+        metric: Configured ``selection.primary_metric`` (``mase`` or ``wape``).
+
+    Returns:
+        A callable ``(validation, train_df) -> float`` suitable for
+        ``AutoMLForecast.fit(loss=...)``.
+
+    Raises:
+        ValueError: If ``metric`` is not a supported selection metric.
+    """
+    if metric == "mase":
+
+        def mase_loss(validation: pd.DataFrame, train_df: pd.DataFrame) -> float:
+            """Return the mean per-channel hourly MASE with the lag-168 scale.
+
+            Args:
+                validation: Validation rows with ``unique_id``, ``ds``, ``y``
+                    and the ``model`` prediction column.
+                train_df: Training rows used for the naive lag-168 scale.
+
+            Returns:
+                The mean MASE across channels.
+            """
+            actuals: pd.DataFrame = validation.loc[:, ["unique_id", "ds", "y"]]
+            predictions: pd.DataFrame = validation.loc[
+                :, ["unique_id", "ds", TUNING_MODEL_COLUMN]
+            ].rename(columns={TUNING_MODEL_COLUMN: "y_hat"})
+            by_series: pd.DataFrame = mase_by_series(
+                actuals, predictions, train_df, seasonality=SEASONALITY_HOURS
+            )
+            return float(by_series["mase"].mean())
+
+        return mase_loss
+    if metric == "wape":
+
+        def wape_loss(validation: pd.DataFrame, train_df: pd.DataFrame) -> float:
+            """Return the city-total hourly WAPE over validation rows.
+
+            Args:
+                validation: Validation rows with ``unique_id``, ``ds``, ``y``
+                    and the ``model`` prediction column.
+                train_df: Unused; kept for the mlforecast loss signature.
+
+            Returns:
+                ``sum|total_y - total_y_hat| / sum|total_y|`` per timestamp.
+            """
+            del train_df
+            frame: pd.DataFrame = validation.loc[:, ["unique_id", "ds", "y", TUNING_MODEL_COLUMN]]
+            totals: pd.DataFrame = frame.groupby("ds", as_index=False)[
+                ["y", TUNING_MODEL_COLUMN]
+            ].sum()
+            return float(wape(totals["y"], totals[TUNING_MODEL_COLUMN]))
+
+        return wape_loss
+    raise ValueError(f"unknown selection.primary_metric {metric!r}; expected 'mase' or 'wape'")
+
+
 def _fit(
     frame: pd.DataFrame,
     config: ForecastConfig,
@@ -1069,7 +1162,13 @@ def _fit(
     models: Mapping[str, Any] | None,
     factory: AutomlFactory | None,
 ) -> Any:
-    """Fit an ``AutoMLForecast`` with the shared interval configuration.
+    """Fit an ``AutoMLForecast`` with the selection objective and intervals.
+
+    The tuning loss is derived from ``config.selection.primary_metric`` via
+    :func:`_tuning_loss` and the CV cadence uses ``config.cv.step_size``
+    (weekly origins). mlforecast has no CV ``mode`` switch: its backtest is a
+    rolling/expanding-origin split, so ``config.cv.mode`` must be ``rolling``
+    and any other value is rejected instead of being silently ignored.
 
     Args:
         frame: Training rows (``unique_id``, ``ds``, ``y``).
@@ -1080,13 +1179,26 @@ def _fit(
 
     Returns:
         The fitted ``AutoMLForecast``.
+
+    Raises:
+        ValueError: If ``config.cv.mode`` is not ``rolling`` or the configured
+            selection metric has no tuning loss.
     """
+    if config.cv.mode != "rolling":
+        raise ValueError(
+            f"unsupported cv.mode {config.cv.mode!r}: mlforecast backtests are rolling-origin only"
+        )
+    loss: Callable[[pd.DataFrame, pd.DataFrame], float] = _tuning_loss(
+        config.selection.primary_metric
+    )
     auto_forecast: Any = build_automlforecast(config, models=models, factory=factory)
     auto_forecast.fit(
         df=frame,
         n_windows=budget.n_windows,
         h=config.raw_steps,
         num_samples=budget.num_samples,
+        step_size=config.cv.step_size,
+        loss=loss,
         optimize_kwargs={"timeout": budget.timeout_s},
         fitted=True,
         prediction_intervals=prediction_intervals(budget.n_windows, config.raw_steps),
@@ -1245,8 +1357,8 @@ def scheme_window(scheme: SplitScheme, frame: pd.DataFrame) -> pd.DataFrame:
         frame: Model series with ``ds``.
 
     Returns:
-        Rows whose UTC month is inside ``[train_start, train_end]``.
+        Rows whose New York local month is inside ``[train_start, train_end]``.
     """
-    months: pd.Series = frame["ds"].dt.strftime("%Y-%m")
+    months: pd.Series = frame["ds"].dt.tz_convert(NEW_YORK_TIMEZONE).dt.strftime("%Y-%m")
     mask: pd.Series = (months >= scheme.train_start) & (months <= scheme.train_end)
     return frame.loc[mask].copy()

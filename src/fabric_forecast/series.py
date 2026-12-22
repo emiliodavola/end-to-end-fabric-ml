@@ -6,13 +6,14 @@ channel onto an hourly grid. Absent hours are zero-filled to preserve the public
 forecast grid shape but are flagged ``is_dst_missing``; the fall-back repeated
 01:00 (assigned to the first occurrence, the merged gold bucket) inserts the
 second real hour with ``is_dst_missing = True`` and ``is_dst_fold = True``.
-Training, refit, interval calibration, monitoring and serving updates exclude
-flagged rows from metrics through :func:`filter_for_metrics`; because
-``mlforecast`` needs a gap-free regular series, model inputs use
-:func:`impute_missing_hours` to replace flagged rows with deterministic time
-interpolation instead of training on synthetic zeros. :func:`missing_hour_counts`
-and :func:`assert_missing_hours` surface the missing-hour count and enforce the
-configured threshold. Calendar features come from New York local time.
+Training, refit, interval calibration, August metrics, monitoring and serving
+updates exclude flagged rows from observation frames through
+:func:`filter_for_metrics`; because ``mlforecast`` needs a gap-free regular
+series, model inputs and updates use :func:`impute_missing_hours` to replace
+flagged rows with deterministic time interpolation instead of training on
+synthetic zeros. :func:`missing_hour_counts` and :func:`assert_missing_hours`
+surface the missing-hour count and enforce the configured threshold. Calendar
+features come from New York local time.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import pandas as pd
 
 NEW_YORK_TIMEZONE: str = "America/New_York"
+OBSERVATION_FLAG_COLUMNS: tuple[str, ...] = ("is_dst_missing", "is_dst_fold")
 REQUIRED_INPUT_COLUMNS: tuple[str, ...] = ("service", "pickup_hour", "trips")
 MODEL_COLUMNS: tuple[str, ...] = (
     "unique_id",
@@ -134,15 +136,20 @@ def _complete_series(series: str, group: pd.DataFrame, timezone: str) -> pd.Data
 
 
 def filter_for_metrics(frame: pd.DataFrame) -> pd.DataFrame:
-    """Drop zero-filled missing and fold hours from any observation frame.
+    """Drop rows flagged ``is_dst_missing`` or ``is_dst_fold`` from observations.
 
     Args:
-        frame: Model series with ``is_dst_missing`` and ``is_dst_fold``.
+        frame: Observation frame that may carry ``is_dst_missing`` and
+            ``is_dst_fold``; absent flag columns count as unflagged.
 
     Returns:
         The rows that carry a real observation.
     """
-    return frame.loc[~frame["is_dst_missing"]].copy()
+    flagged: pd.Series = pd.Series(False, index=frame.index, dtype=bool)
+    for column in OBSERVATION_FLAG_COLUMNS:
+        if column in frame.columns:
+            flagged = flagged | frame[column].fillna(False).astype(bool)
+    return frame.loc[~flagged].copy()
 
 
 def impute_missing_hours(
@@ -157,8 +164,9 @@ def impute_missing_hours(
     ``mlforecast`` requires a gap-free regular series, so training, refit and
     serving-update inputs impute flagged missing/fold hours from their observed
     neighbours (linear interpolation, nearest valid value at the edges) instead
-    of training on synthetic zeros. Flags are preserved; metrics and diagnostics
-    still use :func:`filter_for_metrics`.
+    of training on synthetic zeros. Flags are preserved; calibration, residual,
+    August metric and diagnostic observations still use
+    :func:`filter_for_metrics`.
 
     Args:
         frame: Model series with ``is_dst_missing`` and the target column.

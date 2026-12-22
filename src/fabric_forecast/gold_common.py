@@ -9,9 +9,10 @@ them.
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any
+
+from fabric_forecast.atomic_io import atomic_write_json, load_json_object
 
 __all__: list[str] = [
     "GOLD_TABLES",
@@ -43,12 +44,11 @@ def _load_json_object(path: str, *, upload_hint: str) -> dict[str, Any]:
 
     Raises:
         FileNotFoundError: If the file was not uploaded.
+        JsonArtifactError: If the file is corrupt, truncated or not a JSON object.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"missing {path}; {upload_hint}")
-    with open(path, encoding="utf-8") as handle:
-        raw: dict[str, Any] = json.load(handle)
-    return raw
+    return load_json_object(path, source=path)
 
 
 def load_gold_config(config_path: str) -> dict[str, Any]:
@@ -134,11 +134,10 @@ def latest_silver_month(
 
 
 def write_json(path: str, payload: dict[str, Any]) -> None:
-    """Write a JSON payload to the lakehouse Files area.
+    """Atomically write a JSON payload to the lakehouse Files area.
 
     Args:
         path: Destination JSON path.
         payload: Mapping to serialise.
     """
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
+    atomic_write_json(path, payload, indent=2)

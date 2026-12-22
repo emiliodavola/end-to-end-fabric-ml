@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import tomllib
 from pathlib import Path
@@ -41,6 +42,118 @@ def _render_workflow() -> dict[str, Any]:
     if "on" not in workflow and "True" in workflow:
         workflow["on"] = workflow.pop("True")
     return workflow
+
+
+def _dockerignore_patterns() -> list[str]:
+    """Return the active pattern lines from ``.dockerignore``.
+
+    Returns:
+        Stripped, non-empty, non-comment lines in file order.
+    """
+    return [
+        line.strip()
+        for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _component_matches(pattern_component: str, path_component: str) -> bool:
+    """Match one path component against a single glob component.
+
+    Args:
+        pattern_component: One segment of a dockerignore pattern.
+        path_component: One segment of the candidate relative path.
+
+    Returns:
+        ``True`` when the component glob matches the path segment.
+    """
+    return fnmatch.fnmatchcase(path_component, pattern_component)
+
+
+def _glob_matches(pattern_parts: list[str], path_parts: list[str]) -> bool:
+    """Match dockerignore component globs, including ``**``, against a path.
+
+    Args:
+        pattern_parts: Slash-separated pattern components.
+        path_parts: Slash-separated candidate path components.
+
+    Returns:
+        ``True`` when the pattern covers the whole candidate path.
+    """
+    if not pattern_parts:
+        return not path_parts
+    head: str = pattern_parts[0]
+    if head == "**":
+        return _glob_matches(pattern_parts[1:], path_parts) or (
+            bool(path_parts) and _glob_matches(pattern_parts, path_parts[1:])
+        )
+    if not path_parts:
+        return False
+    return _component_matches(head, path_parts[0]) and _glob_matches(
+        pattern_parts[1:], path_parts[1:]
+    )
+
+
+def _dockerignore_excludes(patterns: list[str], relative_path: str) -> bool:
+    """Return whether ``.dockerignore`` patterns exclude a build-context path.
+
+    Args:
+        patterns: Active pattern lines from ``.dockerignore``.
+        relative_path: POSIX path relative to the build context root.
+
+    Returns:
+        ``True`` when an exclusion pattern matches the path or one of its parents.
+    """
+    path_parts: list[str] = [part for part in relative_path.split("/") if part]
+    prefixes: list[list[str]] = [path_parts[:index] for index in range(1, len(path_parts) + 1)]
+    excluded: bool = False
+    for raw in patterns:
+        negated: bool = raw.startswith("!")
+        body: str = raw[1:].strip() if negated else raw
+        cleaned: str = body.removeprefix("./").strip("/")
+        if not cleaned:
+            continue
+        pattern_parts: list[str] = cleaned.split("/")
+        if any(_glob_matches(pattern_parts, prefix) for prefix in prefixes):
+            excluded = not negated
+    return excluded
+
+
+def _deployable_patterns() -> list[str]:
+    """Return the path patterns from the workflow's ``is_deployable`` case branch.
+
+    Returns:
+        Component glob patterns in the order the workflow lists them.
+    """
+    workflow: dict[str, Any] = _render_workflow()
+    steps: list[dict[str, Any]] = list(workflow["jobs"]["gate"]["steps"])
+    decide: dict[str, Any] = next(
+        step for step in steps if "Decide whether" in str(step.get("name", ""))
+    )
+    run: str = str(decide["run"])
+    match: re.Match[str] | None = re.search(
+        r'is_deployable\(\)\s*\{\s*case "\$1" in\s*\n\s*([^\n)]+)\)',
+        run,
+    )
+    assert match is not None
+    return [pattern.strip() for pattern in match.group(1).split("|")]
+
+
+def _deployable_path(path: str, patterns: list[str]) -> bool:
+    """Return whether a changed path matches one of the deployable patterns.
+
+    Args:
+        path: POSIX repository-relative path.
+        patterns: Component glob patterns from the workflow's case branch.
+
+    Returns:
+        ``True`` when any pattern covers the whole path.
+    """
+    path_parts: list[str] = [part for part in path.split("/") if part]
+    return any(
+        _glob_matches([part for part in pattern.split("/") if part], path_parts)
+        for pattern in patterns
+    )
 
 
 def test_render_blueprint_declares_free_docker_service() -> None:
@@ -228,6 +341,67 @@ def test_dockerignore_excludes_secrets_and_non_runtime_files() -> None:
         assert required in entries
 
 
+def test_dockerignore_mirrors_gitignore_log_tmp_scratch_and_ide_patterns() -> None:
+    """Local log, temp, scratch and IDE artifacts are excluded from the build context."""
+    dockerignore: set[str] = set(_dockerignore_patterns())
+    gitignore: set[str] = {
+        line.strip()
+        for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for pattern in (
+        "*.log",
+        "logs/",
+        "tmp/",
+        ".tmp/",
+        "scratch/",
+        "*.tmp",
+        "*.bak",
+        ".idea/",
+        ".vscode/",
+        "*.swp",
+        "*.swo",
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert pattern in gitignore
+        assert pattern in dockerignore
+    patterns: list[str] = _dockerignore_patterns()
+    for artifact in (
+        "serve.log",
+        "logs/serve.log",
+        "tmp/upload.json",
+        ".tmp/state.json",
+        "scratch/probe.py",
+        "run.tmp",
+        "backup.bak",
+        ".idea/workspace.xml",
+        ".vscode/settings.json",
+        "swap.swp",
+        "swap.swo",
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    ):
+        assert _dockerignore_excludes(patterns, artifact), artifact
+
+
+def test_dockerignore_keeps_required_runtime_files_included() -> None:
+    """Runtime files copied into the dashboard image remain in the build context."""
+    patterns: list[str] = _dockerignore_patterns()
+    for runtime_file in (
+        "pyproject.toml",
+        "uv.lock",
+        "app/streamlit_app.py",
+        "app/readiness.py",
+        "scripts/dashboard.py",
+        "src/fabric_forecast/__init__.py",
+        ".streamlit/config.toml",
+    ):
+        assert not _dockerignore_excludes(patterns, runtime_file), runtime_file
+
+
 def test_ignore_files_cover_secret_patterns() -> None:
     """Both ignore files exclude secret patterns; gitignore covers nested parameter files."""
     gitignore: str = (ROOT / ".gitignore").read_text(encoding="utf-8")
@@ -334,9 +508,9 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
     assert 'if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]' in run
     assert "git diff --name-only" in run
     for pattern in (
-        "app/*",
+        "app/**",
         "scripts/dashboard.py",
-        "src/fabric_forecast/*",
+        "src/fabric_forecast/**",
         "Dockerfile",
         ".dockerignore",
         "render.yaml",
@@ -346,6 +520,48 @@ def test_deploy_workflow_gate_requires_successful_ci_for_main_push() -> None:
         ".github/workflows/deploy-render.yml",
     ):
         assert pattern in run
+
+
+def test_deployable_paths_include_shared_package_and_image_runtime() -> None:
+    """Shared-library and every other image runtime path trigger the Render deploy."""
+    patterns: list[str] = _deployable_patterns()
+    assert "src/fabric_forecast/**" in patterns
+    assert "app/**" in patterns
+    for path in (
+        "app/streamlit_app.py",
+        "app/readiness.py",
+        "app/nested/helper.py",
+        "scripts/dashboard.py",
+        "src/fabric_forecast/intervals.py",
+        "src/fabric_forecast/atomic_io.py",
+        "src/fabric_forecast/nested/module.py",
+        ".streamlit/config.toml",
+        "pyproject.toml",
+        "uv.lock",
+        "Dockerfile",
+        ".dockerignore",
+        "render.yaml",
+        ".github/workflows/deploy-render.yml",
+    ):
+        assert _deployable_path(path, patterns), path
+
+
+def test_deployable_paths_exclude_non_runtime_files() -> None:
+    """Documentation, tests, Fabric definitions and unrelated scripts stay excluded."""
+    patterns: list[str] = _deployable_patterns()
+    for path in (
+        "docs/runbook.md",
+        "docs/render-deployment.md",
+        "tests/test_render_deploy.py",
+        "odd/tasks/bug-sweep-2026-12.md",
+        "fabric/dataplatform/bronze/Ingest_Bronze.Notebook/notebook-content.py",
+        "conf/ingest.json",
+        "scripts/status.py",
+        ".github/workflows/ci.yml",
+        "README.md",
+        "AGENTS.md",
+    ):
+        assert not _deployable_path(path, patterns), path
 
 
 def test_deploy_workflow_skips_a_commit_superseded_on_main() -> None:
@@ -460,7 +676,7 @@ def test_deploy_workflow_uses_pinned_render_cli_and_secrets() -> None:
     assert deploy["env"]["SRV"] == "${{ secrets.RENDER_SERVICE_ID }}"
     assert deploy["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     failure_logs: dict[str, Any] = next(
-        step for step in steps if "Dump recent logs" in str(step.get("name", ""))
+        step for step in steps if "recent logs" in str(step.get("name", "")).lower()
     )
     assert failure_logs["if"] == "failure()"
     assert 'render logs -r "$SRV"' in str(failure_logs["run"])
@@ -528,10 +744,54 @@ def test_deploy_workflow_verifies_dashboard_readiness() -> None:
     assert 'grep "commit=${COMMIT}"' in readiness_run
     assert "dashboard readiness" in readiness_run
     assert "status=ready category=ok" in readiness_run
+    assert "redact_render_logs" in readiness_run
+    assert "tail -n 40" in readiness_run
+    assert "cut -c1-400" in readiness_run
+    assert "printf '%s\\n' \"$logs\"\n" not in readiness_run
     assert readiness_step["env"]["DEPLOY_STARTED_AT"] == "${{ steps.deploy.outputs.started_at }}"
     assert readiness_step["env"]["COMMIT"] == "${{ needs.gate.outputs.commit }}"
     assert "healthCheckPath" in (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "/_stcore/health" in (ROOT / "render.yaml").read_text(encoding="utf-8")
+
+
+def test_deploy_workflow_redacts_failure_logs_and_never_dumps_raw_output() -> None:
+    """Public failure steps print bounded redacted excerpts, never raw Render logs."""
+    workflow: dict[str, Any] = _render_workflow()
+    deploy_steps: list[dict[str, Any]] = list(workflow["jobs"]["deploy"]["steps"])
+    readiness_step: dict[str, Any] = next(
+        step for step in deploy_steps if "readiness" in str(step.get("name", "")).lower()
+    )
+    failure_step: dict[str, Any] = next(
+        step for step in deploy_steps if "recent logs" in str(step.get("name", "")).lower()
+    )
+    deploy_step: dict[str, Any] = next(
+        step for step in deploy_steps if str(step.get("name", "")) == "Trigger Render deploy"
+    )
+    deploy_run: str = str(deploy_step["run"])
+    assert "cat /tmp/render-deploy.json" not in deploy_run
+    assert "raw body not printed" in deploy_run
+    for step in (readiness_step, failure_step):
+        run: str = str(step["run"])
+        assert "redact_render_logs()" in run
+        assert "sed -E" in run
+        assert "tail -n 40" in run
+        assert "cut -c1-400" in run
+        assert "[redacted-url]" in run
+        assert "[redacted-email]" in run
+        assert "[redacted-id]" in run
+        assert "[redacted-host]" in run
+        assert "[redacted-service]" in run
+        assert "[redacted-token]" in run
+        assert "[redacted-jwt]" in run
+        assert "render logs" in run
+    readiness_run: str = str(readiness_step["run"])
+    assert "| tail -n 40 | redact_render_logs | cut -c1-400" in readiness_run
+    assert "grep 'dashboard readiness ' | grep \"commit=${COMMIT}\"" in readiness_run
+    failure_step_run: str = str(failure_step["run"])
+    assert 'render logs -r "$SRV" --start 30m --limit 200 > "$raw" 2>&1 || true' in failure_step_run
+    assert 'tail -n 40 "$raw" | redact_render_logs | cut -c1-400' in failure_step_run
+    assert "cat " not in failure_step_run
+    assert "Render dashboard" in failure_step_run
 
 
 def test_render_docs_describe_the_readiness_probe() -> None:
@@ -556,7 +816,7 @@ def test_deploy_workflow_resolves_render_workspace_before_reading_logs() -> None
         index for index, name in enumerate(names) if "readiness" in name.lower()
     )
     failure_logs_index: int = next(
-        index for index, name in enumerate(names) if "Dump recent logs" in name
+        index for index, name in enumerate(names) if "recent logs" in name.lower()
     )
     assert resolve_index < readiness_index < failure_logs_index
     resolve: dict[str, Any] = steps[resolve_index]

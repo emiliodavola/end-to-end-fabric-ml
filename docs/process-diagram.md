@@ -228,16 +228,18 @@ declarations.
   (`A_full`, `B_postcovid`) over `lgb/xgb/cat/enet`, selects on `val` by MASE/WAPE, refits
   the winner on `train + val`, registers `demand`, and (on promotion) writes
   `forecast_calibration`. It writes `forecast_monitoring_baseline`, the rolling-origin
-  `forecast_interval_residuals` and `_train_log/interval_report.json`, and the
-  `Files/_train_log/summary.json` (recording `interval_method`). The August walk-forward +
+  `forecast_interval_residuals` (keyed by the effective serving version/method) and
+  `_train_log/interval_report.json`, and `Files/_train_log/summary.json` (champion block
+  records `interval_method`; a retained candidate cannot override it). The August walk-forward +
   D22 guards ran on a full window on 2026-12-15 (candidate v4 retained) and 2026-12-16
   (candidate v5 retained; champion remains `demand` v3, 672 h).
 - `Serve_Forecast` derives `H = f + (D_max + 1)` from the last finalized hour, resolves the
   replay clock, takes a lease in `forecast_watermark`, updates the champion, predicts
   `raw_steps` and keeps the last `product_horizon`, reconciles cross-sectional + temporal,
-  applies `origin_bootstrap_v1` from the training summary with the served-version residuals,
-  validates the schema, and writes `gold_predictions` (delete+insert by origin, partitioned
-  by local date/hour). It is scheduled hourly and live at origin `2026-09-01 06:00`.
+  reads the interval method from the champion block (legacy fallback for old summaries) and
+  applies it with the served-version residuals, validates the schema, and writes `gold_predictions`
+  (delete+insert by origin, partitioned by local date/hour). It is scheduled hourly and live at
+  origin `2026-09-01 06:00`.
 - `Monitor_Forecast` reads `gold_demand_hourly` + `gold_predictions` (latest origin per
   hour) + the baseline, computes `R_k` on 24 h windows, applies `δ=20%`, `N=3` and writes
   `gold_monitoring` (32 windows for serving v3, hourly schedule `ae2f96e6`); `retrain_requested`

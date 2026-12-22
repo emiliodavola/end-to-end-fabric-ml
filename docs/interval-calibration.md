@@ -89,7 +89,7 @@ flowchart TD
   P1 --> S{"origin_count < min_origins?"}
   R1 --> S
   S -- "no" --> B["Draw 'samples' origin indices (seed)\ny_sim[c,h] = point[c,h] + r[o,c,h]"]
-  S -- "yes" --> B2["Backoff: scale_h = median |r|\nnormalize, sample, rescale; backoff=true"]
+  S -- "yes" --> B2["Backoff: sample origin rows directly\nbackoff=true; bounds unchanged"]
   B --> T["total path = sum of channel paths"]
   B2 --> T
   T --> H1["hour: each h"]
@@ -134,11 +134,10 @@ to the simulated paths, not to the bounds.
 ## Backoff and validation
 
 - If the number of common origins is **fewer than `min_origins`**, the function
-  marks every row `backoff = true` and samples **normalized** scores instead:
-  per channel and per `h`, `scale = median(|r|)` (a zero scale is replaced by
-  1), the residuals are divided by the scale, sampled and multiplied back. This
-  keeps the shape when the origin count is small and makes the limitation
-  visible to the caller.
+  marks every row `backoff = true` and still samples the origin residual rows
+  directly with the same bounds: the flag is informational only and performs no
+  normalization or rescaling. It makes the small-origin limitation visible to
+  the caller.
 - **Zero** common origins, a missing channel, an incomplete `h = 1..H` coverage,
   a horizon not divisible by 168, non-finite inputs or an unknown level raise
   `ValueError`; the caller never serves uncalibrated bounds silently.
@@ -153,18 +152,30 @@ to the simulated paths, not to the bounds.
   `holdout_fraction`), parsed and validated by `fabric_forecast.config`.
 - `Train_Forecast` runs the rolling-origin backtest (`build_interval_residuals`),
   writes `forecast_interval_residuals` (partitioned by
-  `model_version`/`interval_method`) and `_train_log/interval_report.json`
-  (`build_interval_report`), and records `interval_method` in the training
-  summary.
+  `model_version`/`interval_method`) under the effective serving version/method
+  (recalibrating a retained champion when it uses the bootstrap method), writes
+  `_train_log/interval_report.json` (`build_interval_report`), and records
+  `interval_method` in the champion block (plus the training summary); a
+  retained candidate cannot override the champion's method.
+- Residual observations exclude DST/missing rows. `build_interval_residuals`
+  carries `is_dst_missing`/`is_dst_fold` from the model series, keeps the
+  imputed gap-free values only in the model fit/update inputs, drops flagged
+  rows from residual observations and skips an origin whose product window
+  contains a flagged row (an incomplete window cannot calibrate). The legacy
+  `build_calibration_frame` likewise drops flagged held-out observations, and
+  `august_walk_forward` excludes flagged rows from the August MASE/WAPE
+  observations while model updates still consume the imputed values. This
+  matches the `series.py` `filter_for_metrics` contract.
 - `reconcile_cross_temporal` accepts `interval_method` (`legacy` default in the
   library, or `origin_bootstrap_v1`), plus `interval_residuals`,
   `interval_samples`, `interval_seed` and `min_origins`. With
   `origin_bootstrap_v1` it runs the existing point reconciliation, calls
   `bootstrap_interval_paths` with the reconciled hourly points and replaces the
   `lo_*/hi_*` columns for hour, day and week.
-- `Serve_Forecast` selects the method from the training summary (legacy
-  fallback), loads the residuals for the served model version and records
-  `interval_method`/`calibration_run_id` in the serving summary.
+- `Serve_Forecast` reads `interval_method` from the champion block (legacy
+  fallback for old summaries), loads the residuals for the served model version
+  and method and records `interval_method`/`calibration_run_id` in the serving
+  summary.
 - `scripts/evaluate_intervals.py` groups coverage and pinball by level/series,
   `h`, `hour_of_day` and `weekday_iso`, and compares against the legacy
   fixed-width baseline.
@@ -191,12 +202,16 @@ Holdout results:
 - **Overall**: coverage 85 = **0.861** (gate 0.82-0.88) and coverage 90 =
   **0.910** (gate 0.87-0.93); pinball 85/90 = **1016/923**, below the legacy
   baseline 1078/964; `backoff = false` on every row.
-- **Per series x level (n >= 60)**: all buckets are inside the bands except
-  **yellow day** (cov85 0.910, cov90 0.946) and **yellow week** (cov90 0.964),
-  which over-cover slightly; no bucket is below the under-coverage floors.
-- **Width variation**: hour has 672 distinct widths per series and day has 28;
-  week has 4 served distinct widths (only 4 h nodes per origin; 8 in the report),
-  below the literal >= 10 criterion.
+- **Per series x level**: the rollout used 21 holdout origins, so every report
+  bucket has `n <= 21`. The `n >= 60` floor in force at the time matched no
+  rows and passed vacuously (#204); the enforced floor is now capped at the
+  largest bucket present (see below) and the result reports
+  `buckets_evaluated`. Recorded series-by-level coverage showed conservative
+  over-coverage for **yellow day** (cov85 0.910, cov90 0.946) and **yellow
+  week** (cov90 0.964); no bucket was below the under-coverage floors.
+- **Width variation**: hour has 672 distinct widths per series, day has 28 and
+  week has 4 in the report (the week level has 4 achievable `h` blocks per
+  origin). The week level meets its level-aware threshold of `min(10, 4) = 4`.
 
 ## Calibration gates (enforced)
 
@@ -205,8 +220,9 @@ Holdout results:
 promotion decision (`promotion_with_interval_gates`): a failing gate forces
 `retain` with reason `interval-gates` while the existing margin/DM/cooldown/
 smoke/holdout guards remain. The gate booleans, failing names, overall weighted
-metrics and thresholds are persisted in the training summary and in
-`interval_report.json` (object with `gates` and `rows`).
+metrics, thresholds and the `buckets_evaluated` count are persisted in the
+training summary and in `interval_report.json` (object with `gates` and
+`rows`).
 
 | Gate | Threshold |
 | --- | --- |
@@ -215,14 +231,30 @@ metrics and thresholds are persisted in the training summary and in
 | `pinball_85_le_legacy` | overall `pinball_85 <= pinball_legacy_85` |
 | `pinball_90_le_legacy` | overall `pinball_90 <= pinball_legacy_90` |
 | `no_backoff` | every report row has `backoff = false` |
-| `bucket_coverage_85_floor` | buckets with `n >= 60` have `coverage_85 >= 0.82` |
-| `bucket_coverage_90_floor` | buckets with `n >= 60` have `coverage_90 >= 0.87` |
-| `width_variation` | at least 10 distinct `width_85` values per series x level |
+| `bucket_coverage_85_floor` | evaluated buckets have `coverage_85 >= 0.82` |
+| `bucket_coverage_90_floor` | evaluated buckets have `coverage_90 >= 0.87` |
+| `width_variation` | at least `min(10, blocks for that level)` distinct `width_85` values per series x level (hour/day 10 for a 672-hour horizon, week 4) |
 
-The week-level width caveat above is below the literal 10-width gate, so a
-candidate with that report is retained as `interval-gates` rather than promoted
-until the width criterion is met; conservative over-coverage above the band is
-allowed per bucket (the overall band still applies).
+The bucket floor gates evaluate report rows with
+`n >= min(min_bucket_n, largest bucket n)`. The default preferred floor is 60,
+but the effective floor is capped at the largest bucket achievable in the
+report (at most the holdout origin count: with `origins=104` and
+`holdout_fraction=0.2`, about 21 holdout origins and `n <= 21`). With the live
+configuration the enforced floor is therefore at most 21 instead of an
+unreachable 60; the effective threshold never exceeds the largest bucket, so
+the evaluated set is non-empty and a bucket at that achievable size below the
+coverage floor fails its gate. The gate result reports how many rows were
+checked as `buckets_evaluated` and the effective threshold as
+`thresholds.min_bucket_n`. An explicit `min_bucket_n` below the largest bucket
+still narrows the evaluated set as before.
+
+The width-variation threshold is capped by the number of `h` blocks a level can
+produce: with a 672-hour horizon hour has 672 blocks, day has 28 and week has 4.
+The week level can never produce ten distinct widths, so its threshold is
+`min(10, 4) = 4`; hour and day still require ten distinct widths. A level with
+fewer distinct widths than its capped threshold fails the gate. Ordering,
+coverage and pinball gates are unchanged; conservative over-coverage above the
+band is allowed per bucket (the overall band still applies).
 
 `Serve_Forecast` reissued origin `2026-09-01 06:00` with
 `interval_method=origin_bootstrap_v1` and

@@ -14,6 +14,11 @@ from typing import Any
 
 from fabric_forecast.quality import normalize_services
 from fabric_forecast.timegrid import month_range
+from fabric_forecast.validation import (
+    validate_manifest_url,
+    validate_service,
+    validate_year_month,
+)
 
 LOG_COLUMNS: tuple[str, ...] = (
     "service",
@@ -34,6 +39,7 @@ LOG_SCHEMA: str = (
     "batch_id string, status string, reason string"
 )
 REQUIRED_MANIFEST_COLUMNS: frozenset[str] = frozenset({"service", "year_month", "status"})
+REQUIRED_MANIFEST_VALUE_COLUMNS: frozenset[str] = frozenset({"service", "year_month", "url"})
 
 
 @dataclass(frozen=True)
@@ -98,18 +104,55 @@ def parse_ingest_config(config: Mapping[str, Any]) -> IngestSettings:
     )
 
 
+def validate_manifest_entry(service: str, year_month: str, url: str) -> tuple[str, str, str]:
+    """Validate one manifest row before any SQL, path or network operation.
+
+    Args:
+        service: Manifest service/channel value.
+        year_month: Manifest month key.
+        url: Manifest source URL.
+
+    Returns:
+        The validated ``(service, year_month, url)`` tuple.
+
+    Raises:
+        ValueError: If the service, month or URL is invalid.
+    """
+    validated_service: str = validate_service(service)
+    validated_year_month: str = validate_year_month(year_month)
+    validated_url: str = validate_manifest_url(url)
+    return validated_service, validated_year_month, validated_url
+
+
 def load_manifest(path: str) -> Any:
-    """Read the ingestion manifest CSV with empty strings for missing values.
+    """Read and validate the ingestion manifest CSV.
 
     Args:
         path: Lakehouse path of ``manifest.csv``.
 
     Returns:
         The manifest as a pandas DataFrame with string columns.
+
+    Raises:
+        ValueError: If required value columns are missing or any row has an
+            invalid service, month or URL.
     """
     import pandas as pd
 
-    return pd.read_csv(path, dtype=str).fillna("")
+    manifest: Any = pd.read_csv(path, dtype=str).fillna("")
+    missing_columns: set[str] = set(REQUIRED_MANIFEST_VALUE_COLUMNS) - set(manifest.columns)
+    if missing_columns:
+        raise ValueError(f"manifest is missing columns: {sorted(missing_columns)}")
+    for index, row in enumerate(manifest.itertuples(index=False), start=1):
+        try:
+            validate_manifest_entry(
+                service=str(row.service),
+                year_month=str(row.year_month),
+                url=str(row.url),
+            )
+        except ValueError as exc:
+            raise ValueError(f"manifest row {index}: {exc}") from exc
+    return manifest
 
 
 def select_manifest(
