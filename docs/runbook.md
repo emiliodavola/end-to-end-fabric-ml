@@ -541,8 +541,11 @@ uv run python scripts/versions.py
 uv run python scripts/versions.py --check
 ```
 
-`--check` compares the committed manifest against the live workspace and exits non-zero on drift; it
-requires an authenticated `fab` session and is not part of CI.
+`--check` exits non-zero on drift; it requires an authenticated `fab` session and is not part of
+CI. It compares the committed manifest against the live workspace and validates the snapshot's
+provenance: a valid UTC `generated_at`, a matching SHA-256 `content_hash`, and a
+`docs/fabric-versions.md` whose timestamp and rendered content match the JSON snapshot. Missing or
+corrupt snapshot files also fail with a clear message.
 
 ## Training and registry (#31)
 
