@@ -17,6 +17,13 @@ workspace: its recorded workspace name must equal the configured workspace and
 its recorded workspace id must equal the live workspace id. A stale file is
 rejected with a message to rerun ``scripts/bootstrap.py``.
 
+The pre-publish item-tree check removes generated Python caches
+(``__pycache__``, ``*.pyc``) and rejects scratch notebooks (``*.ipynb``),
+notebook checkpoints and temporary files left under the item tree, because
+``fabric-cicd`` publishes every file in an item folder and ``.gitignore``
+ignores those artifacts. Unexpected files are reported and left on disk; the
+deploy stops before publishing or building credentials.
+
 Authentication uses ``DefaultAzureCredential``: an Azure CLI session
 (``az login``), a service principal in ``AZURE_*`` environment variables, or a
 managed identity, whichever is available. ``fab auth login`` is not an Azure
@@ -26,6 +33,7 @@ credential and is not used here; ``fabric-cicd`` needs a ``TokenCredential``.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import re
 import shutil
@@ -55,6 +63,22 @@ CUSTOM_LIBRARIES_PARTS: tuple[str, ...] = ("Libraries", "CustomLibraries")
 PARAMETER_METADATA_PATTERN: re.Pattern[str] = re.compile(
     r"^#\s*(?P<key>workspace_name|workspace_id|generated_at):\s*(?P<value>.+?)\s*$"
 )
+UNEXPECTED_ITEM_PATTERNS: tuple[str, ...] = (
+    "*.ipynb",
+    "*.tmp",
+    "*.temp",
+    "*.bak",
+    "*.orig",
+    "*.rej",
+    "*.swp",
+    "*.swo",
+    "*.log",
+    "*~",
+    ".ds_store",
+    "thumbs.db",
+    "desktop.ini",
+)
+CHECKPOINT_DIR_NAME: str = ".ipynb_checkpoints"
 
 
 def profile_root(profile: str) -> Path:
@@ -172,6 +196,54 @@ def clean_generated_caches(root: Path) -> int:
         bytecode.unlink()
         removed += 1
     return removed
+
+
+def unexpected_item_files(root: Path) -> list[Path]:
+    """Return publishable artifacts that must not remain in an item tree.
+
+    ``fabric-cicd`` publishes every file in an item folder, and ``.gitignore``
+    ignores locally imported ``*.ipynb`` files and temporary editor artifacts.
+    Leaving one under the item tree would publish it accidentally, so deploy
+    refuses to continue until they are removed or moved outside.
+
+    Args:
+        root: Directory to scan, normally the profile root.
+
+    Returns:
+        Sorted unexpected files and notebook checkpoint directories.
+    """
+    if not root.is_dir():
+        return []
+    unexpected: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if CHECKPOINT_DIR_NAME in path.relative_to(root).parts:
+            if path.is_dir() and path.name == CHECKPOINT_DIR_NAME:
+                unexpected.append(path)
+            continue
+        lowered: str = path.name.lower()
+        if any(fnmatch.fnmatch(lowered, pattern) for pattern in UNEXPECTED_ITEM_PATTERNS):
+            unexpected.append(path)
+    return unexpected
+
+
+def validate_item_tree(root: Path) -> None:
+    """Reject unexpected publishable files in an item tree before publishing.
+
+    Args:
+        root: Directory to scan, normally the profile root.
+
+    Raises:
+        SystemExit: If scratch notebooks, notebook checkpoints or temporary
+            files remain under the item tree, listing every offending path.
+    """
+    unexpected: list[Path] = unexpected_item_files(root)
+    if not unexpected:
+        return
+    listed: str = "\n".join(f"  - {path.relative_to(root)}" for path in unexpected)
+    raise SystemExit(
+        f"unexpected publishable files under {root}:\n{listed}\n"
+        "remove or move them outside the item tree before deploying"
+    )
 
 
 def wheel_distribution_name(wheel: Path) -> str:
@@ -494,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     removed: int = clean_generated_caches(fabric_dir)
     if removed:
         print(f"Removed {removed} generated cache entries from {fabric_dir}.")
+    validate_item_tree(fabric_dir)
     publishing_environment: bool = ENVIRONMENT_ITEM_TYPE in item_types
     if publishing_environment:
         if not environment_dirs(fabric_dir):

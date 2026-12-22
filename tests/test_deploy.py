@@ -97,6 +97,103 @@ def test_clean_generated_caches_removes_pycache_and_bytecode(tmp_path: Path) -> 
     assert not stray.exists()
 
 
+def test_unexpected_item_files_lists_ipynb_and_temp_files(tmp_path: Path) -> None:
+    """Scratch notebooks and temporary files in item folders are reported.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    item: Path = tmp_path / "dataplatform" / "ops" / "Validate_Gold.Notebook"
+    item.mkdir(parents=True)
+    (item / ".platform").write_text("{}", encoding="utf-8")
+    (item / "notebook-content.py").write_text("", encoding="utf-8")
+    unexpected: list[Path] = [
+        item / ".DS_Store",
+        item / ".ipynb_checkpoints",
+        item / "draft.ipynb",
+        item / "notebook-content.py~",
+        item / "notes.tmp",
+        item / "old.bak",
+    ]
+    for path in unexpected:
+        if path.name == ".ipynb_checkpoints":
+            path.mkdir()
+            (path / "checkpoint.ipynb").write_text("{}", encoding="utf-8")
+        else:
+            path.write_text("x", encoding="utf-8")
+    libraries: Path = (
+        tmp_path
+        / "dataplatform"
+        / "ops"
+        / "Dataplatform_Environment.Environment"
+        / "Libraries"
+        / "CustomLibraries"
+    )
+    libraries.mkdir(parents=True)
+    (libraries / "fabric_forecast-0.1.0-py3-none-any.whl").write_bytes(b"wheel")
+    (tmp_path / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+
+    assert deploy.unexpected_item_files(tmp_path) == sorted(unexpected)
+
+
+def test_validate_item_tree_accepts_expected_item_files(tmp_path: Path) -> None:
+    """Expected source files and staged wheels pass the item-tree check.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    item: Path = tmp_path / "ops" / "Validate_Gold.Notebook"
+    item.mkdir(parents=True)
+    (item / ".platform").write_text("{}", encoding="utf-8")
+    (item / "notebook-content.py").write_text("", encoding="utf-8")
+    libraries: Path = (
+        tmp_path / "ops" / "Dataplatform_Environment.Environment" / "Libraries" / "CustomLibraries"
+    )
+    libraries.mkdir(parents=True)
+    (libraries / "fabric_forecast-0.1.0-py3-none-any.whl").write_bytes(b"wheel")
+    (tmp_path / "parameter.yml").write_text("find_replace: []\n", encoding="utf-8")
+
+    assert deploy.unexpected_item_files(tmp_path) == []
+    deploy.validate_item_tree(tmp_path)
+
+
+def test_main_rejects_unexpected_item_files_before_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scratch notebooks and temp files fail deploy loudly and are left on disk.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    fabric_dir: Path = tmp_path / "fabric" / "dataplatform"
+    _write_parameter(fabric_dir)
+    item: Path = fabric_dir / "ops" / "Validate_Gold.Notebook"
+    item.mkdir(parents=True)
+    (item / "notebook-content.py").write_text("", encoding="utf-8")
+    scratch: Path = item / "scratch.ipynb"
+    scratch.write_text("{}", encoding="utf-8")
+    temporary: Path = item / "notes.tmp"
+    temporary.write_text("x", encoding="utf-8")
+    published: list[object] = []
+    monkeypatch.setattr(deploy, "profile_root", lambda _: fabric_dir)
+    monkeypatch.setattr(deploy, "load_config", lambda *_: {"workspace": "ws_test"})
+    monkeypatch.setattr(deploy, "publish_all_items", published.append)
+    monkeypatch.setattr(deploy, "DefaultAzureCredential", lambda: pytest.fail("credential"))
+    monkeypatch.setattr(deploy, "ensure_azure_cli_on_path", lambda: False)
+    monkeypatch.setattr(deploy, "azure_cli_hint", lambda: None)
+
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main([])
+    message: str = str(excinfo.value)
+    assert "unexpected publishable files" in message
+    assert "scratch.ipynb" in message
+    assert "notes.tmp" in message
+    assert published == []
+    assert scratch.exists()
+    assert temporary.exists()
+
+
 def test_azure_cli_hint_reports_missing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing az with no service-principal variables produces a hint.
 

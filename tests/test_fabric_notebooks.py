@@ -8,6 +8,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import deploy
+
 ROOT: Path = Path(__file__).resolve().parents[1]
 NOTEBOOKS: list[Path] = sorted((ROOT / "fabric").rglob("notebook-content.py"))
 
@@ -60,6 +62,12 @@ def test_no_generated_caches_under_fabric() -> None:
     bytecode: list[Path] = list((ROOT / "fabric").rglob("*.pyc"))
     assert not caches, caches
     assert not bytecode, bytecode
+
+
+def test_no_unexpected_publishable_files_under_fabric() -> None:
+    """Item folders must not carry scratch notebooks or temporary files."""
+    unexpected: list[Path] = deploy.unexpected_item_files(ROOT / "fabric")
+    assert not unexpected, unexpected
 
 
 def test_every_item_has_a_non_zero_logical_id() -> None:
