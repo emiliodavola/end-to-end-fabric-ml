@@ -4103,3 +4103,245 @@ def test_serving_identity_and_missing_summary(tmp_path: Path) -> None:
     )
     legacy: Any = load_serving_identity(str(path))
     assert legacy.reconciliation == "bottom_up"
+
+
+def test_select_serving_configuration_rejects_crafted_summary_values() -> None:
+    """Serving selection rejects crafted reconciliation, interval and model URI values."""
+    valid: Any = select_serving_configuration(
+        {
+            "champion": {
+                "model_uri": "models:/demand@champion",
+                "reconciliation": "mint_ols",
+                "interval_method": "origin_bootstrap_v1",
+            }
+        },
+        default_model_uri="models:/demand/Production",
+        default_reconciliation="bottom_up",
+    )
+    assert valid.model_uri == "models:/demand@champion"
+    assert valid.reconciliation == "mint_ols"
+    assert valid.interval_method == "origin_bootstrap_v1"
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {"champion": {"reconciliation": "bottom_up' OR '1'='1"}},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {"reconciliation": "bottom_up'; DROP TABLE gold_predictions;--"},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        select_serving_configuration(
+            {},
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="not_a_method",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        select_serving_configuration(
+            {
+                "champion": {
+                    "model_uri": "models:/demand/5",
+                    "interval_method": "legacy'; DROP TABLE gold_predictions;--",
+                }
+            },
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        select_serving_configuration(
+            {
+                "interval_method": "not_a_method",
+                "champion": {"model_uri": "models:/demand/5"},
+            },
+            default_model_uri="models:/demand/Production",
+            default_reconciliation="bottom_up",
+        )
+    malformed_uris: tuple[str, ...] = (
+        "file:///tmp/model",
+        "runs:/abc/model",
+        "models:/demand/5; DROP TABLE gold_predictions",
+        "models:/other/5",
+        "models:/demand",
+        "models:/demand/../production",
+    )
+    for bad_uri in malformed_uris:
+        with pytest.raises(ValueError, match="invalid model uri"):
+            select_serving_configuration(
+                {"champion": {"model_uri": bad_uri}},
+                default_model_uri="models:/demand/Production",
+                default_reconciliation="bottom_up",
+            )
+    with pytest.raises(ValueError, match="invalid model uri"):
+        select_serving_configuration(
+            {},
+            default_model_uri="file:///tmp/model",
+            default_reconciliation="bottom_up",
+        )
+
+
+def test_serving_calibration_and_residual_loaders_validate_inputs() -> None:
+    """Residual and calibration adapters validate methods and table names before reads."""
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    with pytest.raises(ValueError, match="invalid interval method"):
+        load_interval_residuals(
+            spark,
+            table="forecast_interval_residuals",
+            model_version="5",
+            interval_method="origin_bootstrap_v1'; DROP TABLE x;--",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_interval_residuals(
+            spark,
+            table="forecast_interval_residuals; DROP TABLE x",
+            model_version="5",
+            interval_method="origin_bootstrap_v1",
+        )
+    with pytest.raises(ValueError, match="invalid interval method"):
+        load_serving_calibration(
+            spark,
+            interval_method="not_a_method",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals",
+            calibration_table="forecast_calibration",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_serving_calibration(
+            spark,
+            interval_method="legacy",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals; DROP TABLE x",
+            calibration_table="forecast_calibration",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_serving_calibration(
+            spark,
+            interval_method="legacy",
+            serving_version="5",
+            residuals_table="forecast_interval_residuals",
+            calibration_table="forecast_calibration; DROP TABLE x",
+        )
+    assert spark.read.calls == []
+    qualified: Any = load_interval_residuals(
+        spark,
+        table="ws.lh.dbo.forecast_interval_residuals",
+        model_version="5",
+        interval_method="origin_bootstrap_v1",
+    )
+    assert qualified.residuals is None
+
+
+def test_monitoring_loaders_validate_reconciliation_and_tables() -> None:
+    """Monitoring adapters reject crafted reconciliation methods and table names."""
+    data_through: pd.Timestamp = pd.Timestamp("2026-08-01 12:00", tz="UTC")
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        load_monitoring_predictions(
+            spark,
+            table="gold_predictions",
+            lookback_days=35,
+            data_through=data_through,
+            reconciliation="bottom_up' OR '1'='1",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_predictions(
+            spark,
+            table="gold_predictions; DROP TABLE x",
+            lookback_days=35,
+            data_through=data_through,
+            reconciliation="bottom_up",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_data_through(spark, table="gold_demand_hourly; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_actuals(spark, table="gold_demand_hourly; DROP TABLE x", cutoff=None)
+    with pytest.raises(ValueError, match="invalid table name"):
+        load_monitoring_baseline(
+            spark,
+            table="forecast_monitoring_baseline; DROP TABLE x",
+            version="5",
+        )
+    assert spark.read.calls == []
+
+
+def test_monitoring_and_baseline_writers_validate_table_names() -> None:
+    """Table-writing adapters validate table names before any write or SQL."""
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    rows: pd.DataFrame = pd.DataFrame({"series": ["yellow"]})
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_monitoring_table(
+            spark,
+            rows,
+            schema=None,
+            table_name="gold_monitoring; DROP TABLE x",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_baseline_table(
+            spark,
+            rows,
+            table="forecast_monitoring_baseline; DROP TABLE x",
+        )
+    legacy_interval: IntervalCalibration = IntervalCalibration(
+        method="legacy",
+        residuals=None,
+        report=None,
+        gates=None,
+    )
+    with pytest.raises(ValueError, match="invalid table name"):
+        persist_interval_artifacts(
+            spark,
+            calibration=pd.DataFrame(),
+            calibration_table="forecast_calibration; DROP TABLE x",
+            promoted=False,
+            interval=legacy_interval,
+            model_version="5",
+            result_dir="unused",
+            residuals_table="forecast_interval_residuals",
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        persist_interval_artifacts(
+            spark,
+            calibration=pd.DataFrame(),
+            calibration_table="forecast_calibration",
+            promoted=False,
+            interval=legacy_interval,
+            model_version="5",
+            result_dir="unused",
+            residuals_table="forecast_interval_residuals; DROP TABLE x",
+        )
+    assert spark.writes == []
+    assert spark.queries == []
+
+
+def test_serving_identity_validates_crafted_summary_values(tmp_path: Path) -> None:
+    """Monitoring identity rejects crafted summary model URIs and reconciliation methods.
+
+    Args:
+        tmp_path: Temporary directory for the training summary file.
+    """
+    with pytest.raises(ValueError, match="invalid model uri"):
+        serving_identity({"champion": {"model_uri": "file:///tmp/model"}})
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        serving_identity({"champion": {"reconciliation": "bottom_up' OR '1'='1"}})
+    path: Path = tmp_path / "summary.json"
+    write_summary_json(
+        str(path),
+        {"champion": {"model_uri": "runs:/abc/model", "reconciliation": "bottom_up"}},
+    )
+    with pytest.raises(ValueError, match="invalid model uri"):
+        load_serving_identity(str(path))
+    write_summary_json(
+        str(path),
+        {
+            "champion": {
+                "registered_version": 6,
+                "model_uri": "models:/demand/6",
+                "reconciliation": "mint_ols",
+            }
+        },
+    )
+    valid: Any = load_serving_identity(str(path))
+    assert valid.model_uri == "models:/demand/6"
+    assert valid.reconciliation == "mint_ols"

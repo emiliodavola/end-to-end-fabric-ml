@@ -32,6 +32,7 @@ from fabric_forecast.orchestration import (
     load_serving_calibration,
     load_summary_json,
     select_serving_configuration,
+    sql_literal,
     write_summary_json,
 )
 from fabric_forecast.series import (
@@ -40,6 +41,7 @@ from fabric_forecast.series import (
     common_last_finalized,
     impute_missing_hours,
 )
+from fabric_forecast.validation import validate_reconciliation, validate_table_name
 from fabric_forecast.watermark import (
     Lease,
     Watermark,
@@ -91,17 +93,21 @@ def ensure_watermark_columns(spark: SparkLike, *, table: str) -> None:
     Args:
         spark: Spark session adapter.
         table: Watermark table name.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    if not spark.catalog.tableExists(table_name):
         return
-    existing: set[str] = set(spark.read.table(table).columns)
+    existing: set[str] = set(spark.read.table(table_name).columns)
     additions: list[str] = []
     if "clock_source" not in existing:
         additions.append("clock_source STRING")
     if "issued_wall_at" not in existing:
         additions.append("issued_wall_at TIMESTAMP")
     if additions:
-        spark.sql(f"ALTER TABLE {table} ADD COLUMNS ({', '.join(additions)})")
+        spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({', '.join(additions)})")
 
 
 def read_watermark(spark: SparkLike, origin_sql: str, *, table: str) -> Watermark | None:
@@ -114,14 +120,18 @@ def read_watermark(spark: SparkLike, origin_sql: str, *, table: str) -> Watermar
 
     Returns:
         The watermark row, or ``None`` when the table or row is absent.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    if not spark.catalog.tableExists(table_name):
         return None
-    ensure_watermark_columns(spark, table=table)
+    ensure_watermark_columns(spark, table=table_name)
     rows: list[Any] = spark.sql(
         f"SELECT origin, data_through, issued_at, status, lag_minutes, run_id, "
-        f"lease_owner, lease_until, clock_source, issued_wall_at FROM {table} "
-        f"WHERE origin = TIMESTAMP '{origin_sql}' LIMIT 1"
+        f"lease_owner, lease_until, clock_source, issued_wall_at FROM {table_name} "
+        f"WHERE origin = TIMESTAMP {sql_literal(origin_sql)} LIMIT 1"
     ).collect()
     if not rows:
         return None
@@ -178,9 +188,10 @@ def _watermark_row(spark: SparkLike, origin_sql: str, *, table: str) -> Any | No
     Returns:
         The Spark row or ``None``.
     """
+    table_name: str = validate_table_name(table)
     rows: list[Any] = spark.sql(
-        f"SELECT status, run_id, lease_owner, lease_until FROM {table} "
-        f"WHERE origin = TIMESTAMP '{origin_sql}' LIMIT 1"
+        f"SELECT status, run_id, lease_owner, lease_until FROM {table_name} "
+        f"WHERE origin = TIMESTAMP {sql_literal(origin_sql)} LIMIT 1"
     ).collect()
     return rows[0] if rows else None
 
@@ -206,11 +217,15 @@ def claim_watermark(
 
     Returns:
         ``True`` only when this run owns the running row after the MERGE.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    ensure_watermark_columns(spark, table=table)
+    table_name: str = validate_table_name(table)
+    ensure_watermark_columns(spark, table=table_name)
     frame: Any = spark.createDataFrame([watermark_payload(watermark)])
-    if not spark.catalog.tableExists(table):
-        frame.write.format("delta").saveAsTable(table)
+    if not spark.catalog.tableExists(table_name):
+        frame.write.format("delta").saveAsTable(table_name)
         return True
     view: str = f"_forecast_watermark_claim_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
@@ -224,15 +239,15 @@ def claim_watermark(
             "target.status <> 'running' "
             "OR target.lease_owner = source.run_id "
             "OR target.lease_until IS NULL "
-            f"OR target.lease_until <= TIMESTAMP '{now_sql}')"
+            f"OR target.lease_until <= TIMESTAMP {sql_literal(now_sql)})"
         )
     spark.sql(
-        f"MERGE INTO {table} AS target USING {view} AS source "
+        f"MERGE INTO {table_name} AS target USING {view} AS source "
         "ON target.origin = source.origin "
         f"WHEN MATCHED AND ({matched_condition}) THEN UPDATE SET * "
         "WHEN NOT MATCHED THEN INSERT *"
     )
-    row: Any | None = _watermark_row(spark, origin_sql, table=table)
+    row: Any | None = _watermark_row(spark, origin_sql, table=table_name)
     return bool(
         row is not None
         and str(row["status"]) == "running"
@@ -261,11 +276,13 @@ def write_watermark(
 
     Raises:
         RuntimeError: If ownership was lost while finalizing the row.
+        ValueError: If the table name is invalid.
     """
-    ensure_watermark_columns(spark, table=table)
+    table_name: str = validate_table_name(table)
+    ensure_watermark_columns(spark, table=table_name)
     frame: Any = spark.createDataFrame([watermark_payload(watermark)])
-    if not spark.catalog.tableExists(table):
-        frame.write.format("delta").saveAsTable(table)
+    if not spark.catalog.tableExists(table_name):
+        frame.write.format("delta").saveAsTable(table_name)
         return
     view: str = f"_forecast_watermark_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
@@ -276,13 +293,13 @@ def write_watermark(
         else "WHEN MATCHED THEN UPDATE SET * "
     )
     spark.sql(
-        f"MERGE INTO {table} AS target USING {view} AS source "
+        f"MERGE INTO {table_name} AS target USING {view} AS source "
         "ON target.origin = source.origin "
         f"{matched}WHEN NOT MATCHED THEN INSERT *"
     )
     if require_owner:
         origin_sql: str = watermark.origin.strftime("%Y-%m-%d %H:%M:%S")
-        row: Any | None = _watermark_row(spark, origin_sql, table=table)
+        row: Any | None = _watermark_row(spark, origin_sql, table=table_name)
         if (
             row is None
             or str(row["run_id"]) != watermark.run_id
@@ -300,10 +317,14 @@ def read_replay_clock(spark: SparkLike, *, table: str) -> tuple[str | None, date
 
     Returns:
         ``(mode, simulated_now)``; both ``None`` when the table is absent.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    if not spark.catalog.tableExists(table_name):
         return None, None
-    rows: list[Any] = spark.read.table(table).limit(1).collect()
+    rows: list[Any] = spark.read.table(table_name).limit(1).collect()
     if not rows:
         return None, None
     row: Any = rows[0]
@@ -335,17 +356,23 @@ def write_predictions(
         reconciliation: Reconciliation method selected at training time; kept for
             caller compatibility because the delete is method-agnostic.
         table: Predictions table name.
+
+    Raises:
+        ValueError: If the reconciliation method or table name is invalid.
     """
+    table_name: str = validate_table_name(table)
+    validate_reconciliation(reconciliation)
     origin_sql: str = origin.strftime("%Y-%m-%d %H:%M:%S")
     partitions: tuple[str, ...] = ("origin_date_local", "origin_hour_local")
     frame: Any = spark.createDataFrame(predictions)
-    if not spark.catalog.tableExists(table):
-        frame.write.format("delta").partitionBy(*partitions).saveAsTable(table)
+    if not spark.catalog.tableExists(table_name):
+        frame.write.format("delta").partitionBy(*partitions).saveAsTable(table_name)
         return
     spark.sql(
-        f"DELETE FROM {table} WHERE origin = TIMESTAMP '{origin_sql}' AND variant = 'reconciled'"
+        f"DELETE FROM {table_name} WHERE origin = TIMESTAMP {sql_literal(origin_sql)} "
+        f"AND variant = {sql_literal('reconciled')}"
     )
-    frame.write.mode("append").format("delta").partitionBy(*partitions).saveAsTable(table)
+    frame.write.mode("append").format("delta").partitionBy(*partitions).saveAsTable(table_name)
 
 
 def _serve_forecast(
@@ -395,7 +422,16 @@ def _serve_forecast(
 
     Returns:
         The serving summary mapping.
+
+    Raises:
+        ValueError: If a table name or summary-derived serving value is invalid.
     """
+    hourly_name: str = validate_table_name(hourly_table)
+    replay_clock_name: str = validate_table_name(replay_clock_table)
+    watermark_name: str = validate_table_name(watermark_table)
+    calibration_name: str = validate_table_name(calibration_table)
+    residuals_name: str = validate_table_name(interval_residuals_table)
+    predictions_name: str = validate_table_name(predictions_table)
     summary_path: str = f"{result_dir}/summary.json"
     config: ForecastConfig = load_forecast_config(config_path)
     train_summary: dict[str, Any] = load_summary_json(train_summary_path)
@@ -409,7 +445,7 @@ def _serve_forecast(
     serving_version: str = selection.serving_version
     interval_method: str = selection.interval_method
     gold: pd.DataFrame = (
-        spark.read.table(hourly_table).select("service", "pickup_hour", "trips").toPandas()
+        spark.read.table(hourly_name).select("service", "pickup_hour", "trips").toPandas()
     )
     raw_series: pd.DataFrame = build_model_series(gold)
     missing_counts: dict[str, int] = assert_missing_hours(
@@ -424,14 +460,14 @@ def _serve_forecast(
     wall_time: datetime = wall_now if wall_now is not None else datetime.now(UTC)
     clock_mode: str | None
     clock_value: datetime | None
-    clock_mode, clock_value = read_replay_clock(spark, table=replay_clock_table)
+    clock_mode, clock_value = read_replay_clock(spark, table=replay_clock_name)
     now: datetime
     clock_source: str
     now, clock_source = resolve_clock(wall_time, clock_mode, clock_value)
     run_identifier: str = run_id if run_id is not None else str(uuid.uuid4())
     origin_sql: str = origin.issuance_hour.strftime("%Y-%m-%d %H:%M:%S")
-    ensure_watermark_columns(spark, table=watermark_table)
-    existing: Watermark | None = read_watermark(spark, origin_sql, table=watermark_table)
+    ensure_watermark_columns(spark, table=watermark_name)
+    existing: Watermark | None = read_watermark(spark, origin_sql, table=watermark_name)
     if not force_reissue and watermark_decision(existing, now) == "skip":
         skipped: dict[str, Any] = build_serving_skip_summary(
             reason="origin already issued or a live lease is held",
@@ -457,7 +493,7 @@ def _serve_forecast(
         clock_source=clock_source,
         issued_wall_at=wall_time,
     )
-    if not claim_watermark(spark, running, table=watermark_table, force=force_reissue):
+    if not claim_watermark(spark, running, table=watermark_name, force=force_reissue):
         skipped = build_serving_skip_summary(
             reason="another run claimed this origin lease",
             origin_sql=origin_sql,
@@ -488,8 +524,8 @@ def _serve_forecast(
             spark,
             interval_method=interval_method,
             serving_version=serving_version,
-            residuals_table=interval_residuals_table,
-            calibration_table=calibration_table,
+            residuals_table=residuals_name,
+            calibration_table=calibration_name,
         )
         calibration: pd.DataFrame = calibration_state.calibration
         interval_residuals: pd.DataFrame | None = calibration_state.interval_residuals
@@ -517,7 +553,7 @@ def _serve_forecast(
             result.predictions,
             origin.issuance_hour,
             reconciliation_method,
-            table=predictions_table,
+            table=predictions_name,
         )
         issued: Watermark = build_watermark(
             origin,
@@ -529,7 +565,7 @@ def _serve_forecast(
             clock_source=clock_source,
             issued_wall_at=wall_time,
         )
-        write_watermark(spark, issued, table=watermark_table, require_owner=True)
+        write_watermark(spark, issued, table=watermark_name, require_owner=True)
         summary: dict[str, Any] = build_serving_issued_summary(
             origin_sql=origin_sql,
             last_finalized=last_finalized,
@@ -562,7 +598,7 @@ def _serve_forecast(
                     clock_source=clock_source,
                     issued_wall_at=wall_time,
                 ),
-                table=watermark_table,
+                table=watermark_name,
                 require_owner=True,
             )
         failure: dict[str, Any] = build_failure_summary(

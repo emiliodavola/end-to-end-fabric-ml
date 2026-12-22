@@ -41,6 +41,7 @@ from fabric_forecast.serving_store import (
     claim_watermark,
     ensure_watermark_columns,
     read_replay_clock,
+    read_watermark,
     run_serve_forecast,
     write_predictions,
     write_watermark,
@@ -2064,3 +2065,268 @@ def test_shared_analytics_modules_import_without_pyspark() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_serving_store_validates_tables_and_reconciliation_before_sql() -> None:
+    """Serving adapters reject crafted table names and reconciliation methods."""
+    origin: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    issued_at: datetime = datetime(2026, 8, 1, 12, 5, tzinfo=UTC)
+    watermark: Watermark = Watermark(
+        origin=origin,
+        data_through=datetime(2026, 8, 1, 9, tzinfo=UTC),
+        issued_at=issued_at,
+        status="running",
+        lag_minutes=0,
+        run_id="run-1",
+        lease_owner="run-1",
+        lease_until=datetime(2026, 8, 1, 14, 5, tzinfo=UTC),
+        clock_source="wall",
+        issued_wall_at=issued_at,
+    )
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"],
+            "origin": [pd.Timestamp("2026-08-01 12:00", tz="UTC")],
+            "origin_date_local": ["2026-08-01"],
+            "origin_hour_local": [8],
+        }
+    )
+    spark: FakeSpark = FakeSpark({}, existing=[])
+    with pytest.raises(ValueError, match="invalid table name"):
+        ensure_watermark_columns(spark, table="forecast_watermark; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        read_watermark(spark, "2026-08-01 12:00:00", table="forecast_watermark; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        claim_watermark(spark, watermark, table="forecast_watermark; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_watermark(spark, watermark, table="forecast_watermark; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        read_replay_clock(spark, table="gold_replay_clock; DROP TABLE x")
+    with pytest.raises(ValueError, match="invalid table name"):
+        write_predictions(
+            spark,
+            predictions,
+            origin,
+            "mint_ols",
+            table="gold_predictions; DROP TABLE x",
+        )
+    with pytest.raises(ValueError, match="invalid reconciliation"):
+        write_predictions(
+            spark,
+            predictions,
+            origin,
+            "mint_ols'; DROP TABLE gold_predictions;--",
+            table="gold_predictions",
+        )
+    assert spark.queries == []
+    assert spark.writes == []
+    assert spark.read.calls == []
+
+
+def test_write_predictions_accepts_qualified_table_and_configured_method() -> None:
+    """Valid qualified prediction tables and configured methods keep serving unchanged."""
+    existing: FakeSpark = FakeSpark(
+        {"ws.lh.dbo.gold_predictions": pd.DataFrame({"origin": ["old"]})}
+    )
+    predictions: pd.DataFrame = pd.DataFrame(
+        {
+            "series": ["yellow"],
+            "origin": [pd.Timestamp("2026-08-01 12:00", tz="UTC")],
+            "origin_date_local": ["2026-08-01"],
+            "origin_hour_local": [8],
+        }
+    )
+    origin: datetime = datetime(2026, 8, 1, 12, tzinfo=UTC)
+    write_predictions(
+        existing,
+        predictions,
+        origin,
+        "bottom_up",
+        table="ws.lh.dbo.gold_predictions",
+    )
+    assert existing.queries == [
+        "DELETE FROM ws.lh.dbo.gold_predictions "
+        "WHERE origin = TIMESTAMP '2026-08-01 12:00:00' "
+        "AND variant = 'reconciled'"
+    ]
+    assert existing.writes[0]["table"] == "ws.lh.dbo.gold_predictions"
+
+
+def test_run_serve_forecast_rejects_crafted_summary_before_sql_or_model_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Serving rejects crafted summary fields before any SQL, read or model load.
+
+    Args:
+        tmp_path: Temporary directory for the summary files.
+        capsys: Pytest standard-output capture.
+    """
+    hourly: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "reconciliation",
+            {
+                "champion": {
+                    "model_uri": "models:/demand/5",
+                    "reconciliation": "bottom_up' OR '1'='1",
+                }
+            },
+            "invalid reconciliation",
+        ),
+        (
+            "interval_method",
+            {
+                "interval_method": "legacy'; DROP TABLE gold_predictions;--",
+                "champion": {"model_uri": "models:/demand/5"},
+            },
+            "invalid interval method",
+        ),
+        (
+            "model_uri",
+            {"champion": {"model_uri": "file:///tmp/model"}},
+            "invalid model uri",
+        ),
+    ]
+    for index, (label, payload, match) in enumerate(cases):
+        run_dir: Path = tmp_path / f"serve-{label}-{index}"
+        run_dir.mkdir()
+        summary_path: Path = run_dir / "train_summary.json"
+        summary_path.write_text(json.dumps(payload), encoding="utf-8")
+        spark: FakeSpark = FakeSpark({hourly: gold_hourly_frame()})
+        flavor: RecordingFlavor = RecordingFlavor(SimpleNamespace())
+        kwargs: dict[str, Any] = serve_kwargs(spark, run_dir, flavor)
+        with pytest.raises(ValueError, match=match):
+            run_serve_forecast(**kwargs)
+        assert spark.queries == []
+        assert spark.read.calls == []
+        assert flavor.loaded_uris == []
+        persisted: dict[str, Any] = json.loads(
+            (run_dir / "summary.json").read_text(encoding="utf-8")
+        )
+        assert persisted["status"] == "failed"
+    capsys.readouterr()
+
+
+def test_run_serve_forecast_rejects_crafted_table_before_sql_or_model_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Serving rejects crafted table arguments before any SQL, read or model load.
+
+    Args:
+        tmp_path: Temporary directory for the summary file.
+        capsys: Pytest standard-output capture.
+    """
+    run_dir: Path = tmp_path / "serve"
+    run_dir.mkdir()
+    hourly: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+    spark: FakeSpark = FakeSpark({hourly: gold_hourly_frame()})
+    flavor: RecordingFlavor = RecordingFlavor(SimpleNamespace())
+    kwargs: dict[str, Any] = serve_kwargs(spark, run_dir, flavor)
+    kwargs["predictions_table"] = "gold_predictions; DROP TABLE x"
+    with pytest.raises(ValueError, match="invalid table name"):
+        run_serve_forecast(**kwargs)
+    assert spark.queries == []
+    assert spark.read.calls == []
+    assert flavor.loaded_uris == []
+    persisted: dict[str, Any] = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert persisted["status"] == "failed"
+    capsys.readouterr()
+
+
+def test_run_monitor_forecast_rejects_crafted_summary_and_tables_before_sql(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Monitoring rejects crafted summary values and table names before any SQL.
+
+    Args:
+        tmp_path: Temporary directory for the summary files.
+        capsys: Pytest standard-output capture.
+    """
+    hourly: str = "ws_dataplatform_dev.lh_gold.dbo.gold_demand_hourly"
+    summary_cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "reconciliation",
+            {
+                "champion": {
+                    "registered_version": "5",
+                    "model_uri": "models:/demand/5",
+                    "reconciliation": "bottom_up' OR '1'='1",
+                }
+            },
+            "invalid reconciliation",
+        ),
+        (
+            "model_uri",
+            {"champion": {"registered_version": "5", "model_uri": "runs:/abc/model"}},
+            "invalid model uri",
+        ),
+    ]
+    for index, (label, payload, match) in enumerate(summary_cases):
+        run_dir: Path = tmp_path / f"monitor-{label}-{index}"
+        run_dir.mkdir()
+        (run_dir / "train_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+        spark: FakeSpark = FakeSpark(
+            {hourly: gold_hourly_frame(periods=2)},
+            existing=[hourly],
+        )
+        kwargs: dict[str, Any] = monitor_kwargs(spark, run_dir)
+        with pytest.raises(ValueError, match=match):
+            run_monitor_forecast(**kwargs)
+        assert spark.read.calls == []
+        assert spark.queries == []
+        persisted: dict[str, Any] = json.loads(
+            (run_dir / "summary.json").read_text(encoding="utf-8")
+        )
+        assert persisted["status"] == "failed"
+    table_dir: Path = tmp_path / "monitor-table"
+    table_dir.mkdir()
+    table_spark: FakeSpark = FakeSpark(
+        {hourly: gold_hourly_frame(periods=2)},
+        existing=[hourly],
+    )
+    table_kwargs: dict[str, Any] = monitor_kwargs(table_spark, table_dir)
+    table_kwargs["baseline_table"] = "forecast_monitoring_baseline; DROP TABLE x"
+    with pytest.raises(ValueError, match="invalid table name"):
+        run_monitor_forecast(**table_kwargs)
+    assert table_spark.read.calls == []
+    assert table_spark.queries == []
+    capsys.readouterr()
+
+
+def test_run_train_forecast_rejects_invalid_table_before_config_or_sql(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Training rejects crafted table arguments before config load, SQL or model load.
+
+    Args:
+        tmp_path: Temporary directory for the summary file.
+        capsys: Pytest standard-output capture.
+    """
+    result_dir: Path = tmp_path / "train"
+    result_dir.mkdir()
+    spark: FakeSpark = FakeSpark()
+    stub: Any = SimpleNamespace()
+    with pytest.raises(ValueError, match="invalid table name"):
+        run_train_forecast(
+            spark,
+            config_path=str(tmp_path / "missing.json"),
+            result_dir=str(result_dir),
+            hourly_table="gold_demand_hourly; DROP TABLE x",
+            experiment="demand",
+            registered_model="demand",
+            champion_alias="champion",
+            baseline_table="forecast_monitoring_baseline",
+            calibration_table="forecast_calibration",
+            interval_residuals_table="forecast_interval_residuals",
+            smoke=False,
+            logger=stub,
+            client=stub,
+            flavor=stub,
+        )
+    assert spark.read.calls == []
+    assert spark.queries == []
+    persisted: dict[str, Any] = json.loads(
+        (result_dir / "summary.json").read_text(encoding="utf-8")
+    )
+    assert persisted["status"] == "failed"
+    capsys.readouterr()

@@ -72,6 +72,12 @@ from fabric_forecast.train import (
     window_frame,
 )
 from fabric_forecast.tune import selected_configuration
+from fabric_forecast.validation import (
+    validate_interval_method,
+    validate_model_uri,
+    validate_reconciliation,
+    validate_table_name,
+)
 from fabric_forecast.watermark import Watermark
 
 TRAIN_MODEL_COLUMNS: list[str] = ["unique_id", "ds", "y"]
@@ -1174,15 +1180,19 @@ def write_baseline_table(spark: SparkLike, rows: pd.DataFrame, *, table: str) ->
         spark: Spark session adapter.
         rows: Baseline rows to write.
         table: Target baseline table.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    table_name: str = validate_table_name(table)
     frame: Any = spark.createDataFrame(rows)
-    if not spark.catalog.tableExists(table):
-        frame.write.format("delta").saveAsTable(table)
+    if not spark.catalog.tableExists(table_name):
+        frame.write.format("delta").saveAsTable(table_name)
         return
     view: str = f"_forecast_baseline_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
     spark.sql(
-        f"MERGE INTO {table} AS target USING {view} AS source "
+        f"MERGE INTO {table_name} AS target USING {view} AS source "
         "ON target.registered_version = source.registered_version "
         "AND target.series = source.series "
         "AND target.level = source.level "
@@ -1525,13 +1535,16 @@ def persist_interval_artifacts(
         The persistence flags and row counts.
 
     Raises:
-        ValueError: If a non-legacy method is missing its computed artifacts.
+        ValueError: If a non-legacy method is missing its computed artifacts or
+            a table name is invalid.
     """
+    calibration_name: str = validate_table_name(calibration_table)
+    residuals_name: str = validate_table_name(residuals_table)
     calibration_written: bool = False
     if promoted:
         spark.createDataFrame(calibration).write.mode("overwrite").option(
             "overwriteSchema", "true"
-        ).format("delta").saveAsTable(calibration_table)
+        ).format("delta").saveAsTable(calibration_name)
         calibration_written = True
     residuals_interval: IntervalCalibration = serving_interval or interval
     interval_residuals_written: bool = False
@@ -1567,7 +1580,7 @@ def persist_interval_artifacts(
         spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
         spark.createDataFrame(residuals_frame).write.mode("overwrite").partitionBy(
             "model_version", "interval_method"
-        ).format("delta").saveAsTable(residuals_table)
+        ).format("delta").saveAsTable(residuals_name)
         interval_residuals_written = True
     return IntervalArtifactsResult(
         calibration_written=calibration_written,
@@ -1686,22 +1699,32 @@ def select_serving_configuration(
 
     Returns:
         The resolved serving selection.
+
+    Raises:
+        ValueError: If the model URI, reconciliation method or interval method
+            is malformed or outside the configured allowlist.
     """
+    default_uri: str = validate_model_uri(default_model_uri)
+    default_method: str = validate_reconciliation(default_reconciliation)
+    registered_model: str = default_uri[len("models:/") :].replace("@", "/", 1).split("/", 1)[0]
     champion: Any = train_summary.get("champion") or {}
     if not isinstance(champion, Mapping):
         champion = {}
-    model_uri: str = str(champion.get("model_uri") or default_model_uri)
-    reconciliation: str = str(
-        champion.get("reconciliation")
-        or train_summary.get("reconciliation")
-        or default_reconciliation
+    model_uri: str = validate_model_uri(
+        str(champion.get("model_uri") or default_uri),
+        registered_model=registered_model,
+    )
+    reconciliation: str = validate_reconciliation(
+        str(champion.get("reconciliation") or train_summary.get("reconciliation") or default_method)
     )
     serving_version: str = str(champion.get("registered_version") or "")
     champion_method: str = str(champion.get("interval_method") or "")
     if champion_method:
-        interval_method: str = champion_method
+        interval_method: str = validate_interval_method(champion_method)
     elif champion:
-        interval_method = str(train_summary.get("interval_method") or "") or "legacy"
+        interval_method = validate_interval_method(
+            str(train_summary.get("interval_method") or "") or "legacy"
+        )
     else:
         interval_method = "legacy"
     return ServingSelection(
@@ -1733,15 +1756,19 @@ def load_interval_residuals(
 
     Returns:
         The filtered residuals and their calibration run id.
+
+    Raises:
+        ValueError: If the interval method or table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    method: str = validate_interval_method(interval_method)
+    if not spark.catalog.tableExists(table_name):
         return IntervalResiduals(residuals=None, calibration_run_id=None)
     predicate: str = (
-        f"model_version = {sql_literal(model_version)} "
-        f"AND interval_method = {sql_literal(interval_method)}"
+        f"model_version = {sql_literal(model_version)} AND interval_method = {sql_literal(method)}"
     )
     frame: pd.DataFrame = (
-        spark.read.table(table)
+        spark.read.table(table_name)
         .filter(predicate)
         .select(*INTERVAL_RESIDUAL_SERVING_COLUMNS)
         .toPandas()
@@ -1771,21 +1798,27 @@ def load_serving_calibration(
 
     Returns:
         The calibration frame and optional bootstrap residuals/run id.
+
+    Raises:
+        ValueError: If the interval method or a table name is invalid.
     """
-    if interval_method == "origin_bootstrap_v1":
+    method: str = validate_interval_method(interval_method)
+    residuals_name: str = validate_table_name(residuals_table)
+    calibration_name: str = validate_table_name(calibration_table)
+    if method == "origin_bootstrap_v1":
         calibration: pd.DataFrame = pd.DataFrame(columns=["unique_id", "ds", "y", "y_hat"])
         loaded: IntervalResiduals = load_interval_residuals(
             spark,
-            table=residuals_table,
+            table=residuals_name,
             model_version=serving_version,
-            interval_method=interval_method,
+            interval_method=method,
         )
         return ServingCalibration(
             calibration=calibration,
             interval_residuals=loaded.residuals,
             calibration_run_id=loaded.calibration_run_id,
         )
-    legacy: pd.DataFrame = spark.read.table(calibration_table).toPandas()
+    legacy: pd.DataFrame = spark.read.table(calibration_name).toPandas()
     legacy["ds"] = pd.to_datetime(legacy["ds"], utc=True)
     return ServingCalibration(calibration=legacy, interval_residuals=None, calibration_run_id=None)
 
@@ -1943,14 +1976,20 @@ def serving_identity(summary: Mapping[str, Any]) -> ServingIdentity:
 
     Returns:
         The registered version, model URI and active reconciliation method.
+
+    Raises:
+        ValueError: If the summary model URI or reconciliation method is
+            malformed or outside the allowlist.
     """
     champion: Any = summary.get("champion") or {}
     if not isinstance(champion, Mapping):
         champion = {}
+    model_uri: str = str(champion.get("model_uri") or "")
+    reconciliation: str = str(champion.get("reconciliation") or summary.get("reconciliation") or "")
     return ServingIdentity(
         registered_version=str(champion.get("registered_version") or ""),
-        model_uri=str(champion.get("model_uri") or ""),
-        reconciliation=str(champion.get("reconciliation") or summary.get("reconciliation") or ""),
+        model_uri=validate_model_uri(model_uri) if model_uri else "",
+        reconciliation=validate_reconciliation(reconciliation) if reconciliation else "",
     )
 
 
@@ -1987,11 +2026,15 @@ def load_monitoring_data_through(
     Returns:
         The latest finalized UTC hour, or ``None`` when the table is absent or
         has no finalized rows.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    if not spark.catalog.tableExists(table):
+    table_name: str = validate_table_name(table)
+    if not spark.catalog.tableExists(table_name):
         return None
     services_sql: str = ", ".join(sql_literal(service) for service in services)
-    base: Any = spark.read.table(table).filter(f"service IN ({services_sql})")
+    base: Any = spark.read.table(table_name).filter(f"service IN ({services_sql})")
     rows: list[Any] = base.agg({"pickup_hour": "max"}).collect()
     if not rows or rows[0][0] is None or bool(pd.isna(rows[0][0])):
         return None
@@ -2018,7 +2061,8 @@ def load_monitoring_predictions(
     level/variant predicates, the active reconciliation method, the required
     series list and the ``target_start_utc >= data_through - lookback_days``
     cutoff; only the four prediction columns are collected before latest-origin
-    selection.
+    selection. An empty reconciliation (a legacy summary without an active
+    method) yields no predictions.
 
     Args:
         spark: Spark session adapter.
@@ -2032,7 +2076,12 @@ def load_monitoring_predictions(
 
     Returns:
         The latest-origin predictions and the UTC cutoff applied.
+
+    Raises:
+        ValueError: If the reconciliation method or table name is invalid.
     """
+    table_name: str = validate_table_name(table)
+    method: str = validate_reconciliation(reconciliation) if reconciliation else ""
     empty: pd.DataFrame = pd.DataFrame(columns=["series", "ds", "y_hat"])
     if data_through is None:
         return LoadedPredictions(predictions=empty, cutoff=None)
@@ -2040,13 +2089,13 @@ def load_monitoring_predictions(
     if anchor.tzinfo is None:
         anchor = anchor.tz_localize("UTC")
     cutoff: pd.Timestamp = anchor - timedelta(days=lookback_days)
-    if not spark.catalog.tableExists(table):
+    if not method or not spark.catalog.tableExists(table_name):
         return LoadedPredictions(predictions=empty, cutoff=cutoff)
-    base: Any = spark.read.table(table).where("level = 'hour' AND variant = 'reconciled'")
+    base: Any = spark.read.table(table_name).where("level = 'hour' AND variant = 'reconciled'")
     services_sql: str = ", ".join(sql_literal(service) for service in services)
     predicate: str = (
-        f"series IN ({services_sql}) AND reconciliation = {sql_literal(reconciliation)} "
-        f"AND target_start_utc >= TIMESTAMP '{sql_timestamp(cutoff)}'"
+        f"series IN ({services_sql}) AND reconciliation = {sql_literal(method)} "
+        f"AND target_start_utc >= TIMESTAMP {sql_literal(sql_timestamp(cutoff))}"
     )
     frame: pd.DataFrame = base.filter(predicate).select(*MONITORING_PREDICTION_COLUMNS).toPandas()
     if frame.empty:
@@ -2084,8 +2133,12 @@ def load_monitoring_actuals(
 
     Returns:
         Rows with ``series``, UTC ``ds`` and ``y``.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
-    source: Any = spark.read.table(table)
+    table_name: str = validate_table_name(table)
+    source: Any = spark.read.table(table_name)
     gold: pd.DataFrame
     if cutoff is not None:
         threshold: pd.Timestamp = pd.Timestamp(cutoff)
@@ -2096,7 +2149,7 @@ def load_monitoring_actuals(
         services_sql: str = ", ".join(sql_literal(service) for service in services)
         predicate: str = (
             f"service IN ({services_sql}) "
-            f"AND pickup_hour >= TIMESTAMP '{sql_timestamp(local_threshold)}'"
+            f"AND pickup_hour >= TIMESTAMP {sql_literal(sql_timestamp(local_threshold))}"
         )
         filtered_gold: pd.DataFrame = (
             source.filter(predicate).select("service", "pickup_hour", "trips").toPandas()
@@ -2121,12 +2174,16 @@ def load_monitoring_baseline(spark: SparkLike, *, table: str, version: str) -> p
 
     Returns:
         Rows with ``series`` and ``r0``; empty when no baseline is available.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    table_name: str = validate_table_name(table)
     columns: list[str] = ["series", "r0"]
-    if not version or not spark.catalog.tableExists(table):
+    if not version or not spark.catalog.tableExists(table_name):
         return pd.DataFrame(columns=columns)
     frame: pd.DataFrame = (
-        spark.read.table(table)
+        spark.read.table(table_name)
         .filter(f"registered_version = {sql_literal(version)}")
         .select("series", "r0")
         .toPandas()
@@ -2353,19 +2410,23 @@ def write_monitoring_table(
         table: Rows from :func:`build_monitoring_table`.
         schema: Schema for the empty first run.
         table_name: Target monitoring table.
+
+    Raises:
+        ValueError: If the table name is invalid.
     """
+    name: str = validate_table_name(table_name)
     if table.empty:
-        if not spark.catalog.tableExists(table_name):
-            spark.createDataFrame([], schema=schema).write.format("delta").saveAsTable(table_name)
+        if not spark.catalog.tableExists(name):
+            spark.createDataFrame([], schema=schema).write.format("delta").saveAsTable(name)
         return
     frame: Any = spark.createDataFrame(table)
-    if not spark.catalog.tableExists(table_name):
-        frame.write.format("delta").saveAsTable(table_name)
+    if not spark.catalog.tableExists(name):
+        frame.write.format("delta").saveAsTable(name)
         return
     view: str = f"_gold_monitoring_{uuid.uuid4().hex}"
     frame.createOrReplaceTempView(view)
     spark.sql(
-        f"MERGE INTO {table_name} AS target USING {view} AS source "
+        f"MERGE INTO {name} AS target USING {view} AS source "
         "ON target.series = source.series "
         "AND target.level = source.level "
         "AND target.window_start = source.window_start "
@@ -2423,10 +2484,14 @@ def run_train_forecast(
     """
     summary_path: str = f"{result_dir}/summary.json"
     try:
+        hourly_name: str = validate_table_name(hourly_table)
+        baseline_name: str = validate_table_name(baseline_table)
+        calibration_name: str = validate_table_name(calibration_table)
+        residuals_name: str = validate_table_name(interval_residuals_table)
         config: ForecastConfig = load_forecast_config(config_path)
         budget: TuningBudget = config.tuning["smoke" if smoke else "full"]
         gold: pd.DataFrame = (
-            spark.read.table(hourly_table).select("service", "pickup_hour", "trips").toPandas()
+            spark.read.table(hourly_name).select("service", "pickup_hour", "trips").toPandas()
         )
         raw_series: pd.DataFrame = build_model_series(gold)
         missing_counts: dict[str, int] = assert_missing_hours(
@@ -2500,7 +2565,7 @@ def run_train_forecast(
             run_id=run_id,
         )
         baseline_rows: pd.DataFrame = baseline.baseline_rows
-        write_baseline_table(spark, baseline_rows, table=baseline_table)
+        write_baseline_table(spark, baseline_rows, table=baseline_name)
         previous_summary: dict[str, Any] = load_summary_json(summary_path)
         serving_block: dict[str, Any] = dict(previous_summary.get("champion") or {})
         holdout: HoldoutResult = evaluate_august_holdout(
@@ -2601,13 +2666,13 @@ def run_train_forecast(
         artifacts: IntervalArtifactsResult = persist_interval_artifacts(
             spark,
             calibration=calibration,
-            calibration_table=calibration_table,
+            calibration_table=calibration_name,
             promoted=promotion.decision.action == "promote",
             interval=interval,
             serving_interval=serving_interval,
             model_version=effective_version,
             result_dir=result_dir,
-            residuals_table=interval_residuals_table,
+            residuals_table=residuals_name,
         )
         completed_at: datetime = finished_at if finished_at is not None else datetime.now(UTC)
         summary: dict[str, Any] = build_training_summary(
@@ -2685,24 +2750,28 @@ def run_monitor_forecast(
     """
     summary_path: str = f"{result_dir}/summary.json"
     try:
+        hourly_name: str = validate_table_name(hourly_table)
+        predictions_name: str = validate_table_name(predictions_table)
+        monitoring_name: str = validate_table_name(monitoring_table)
+        baseline_name: str = validate_table_name(baseline_table)
         current: datetime = now if now is not None else datetime.now(UTC)
         monitor_run_id: str = run_id if run_id is not None else str(uuid.uuid4())
         identity: ServingIdentity = load_serving_identity(train_summary_path)
         version: str = identity.registered_version
         model_uri: str = identity.model_uri
         data_through: pd.Timestamp | None = None
-        if spark.catalog.tableExists(predictions_table):
-            data_through = load_monitoring_data_through(spark, table=hourly_table)
+        if spark.catalog.tableExists(predictions_name):
+            data_through = load_monitoring_data_through(spark, table=hourly_name)
         loaded_predictions: LoadedPredictions = load_monitoring_predictions(
             spark,
-            table=predictions_table,
+            table=predictions_name,
             lookback_days=lookback_days,
             data_through=data_through,
             reconciliation=identity.reconciliation,
         )
         predictions: pd.DataFrame = loaded_predictions.predictions
         actuals: pd.DataFrame = load_monitoring_actuals(
-            spark, table=hourly_table, cutoff=loaded_predictions.cutoff
+            spark, table=hourly_name, cutoff=loaded_predictions.cutoff
         )
         if actuals.empty:
             raise ValueError("gold_demand_hourly has no finalized rows")
@@ -2718,7 +2787,7 @@ def run_monitor_forecast(
             print(json.dumps(no_predictions, indent=2, default=str))
             return no_predictions
         baseline: pd.DataFrame = load_monitoring_baseline(
-            spark, table=baseline_table, version=version
+            spark, table=baseline_name, version=version
         )
         evaluation: MonitoringEvaluation = evaluate_monitoring_run(
             predictions,
@@ -2735,9 +2804,9 @@ def run_monitor_forecast(
             spark,
             evaluation.table,
             schema=monitoring_schema,
-            table_name=monitoring_table,
+            table_name=monitoring_name,
         )
-        table_exists: bool = bool(spark.catalog.tableExists(monitoring_table))
+        table_exists: bool = bool(spark.catalog.tableExists(monitoring_name))
         if evaluation.table.empty:
             empty: dict[str, Any] = build_monitoring_no_windows_summary(
                 version=version,

@@ -13,7 +13,11 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from fabric_forecast.config import VALID_SERVICES
+from fabric_forecast.config import (
+    VALID_INTERVAL_METHODS,
+    VALID_RECONCILIATIONS,
+    VALID_SERVICES,
+)
 from fabric_forecast.timegrid import (
     DEFAULT_D_MAX_HOURS,
     DEFAULT_HORIZON_HOURS,
@@ -33,11 +37,16 @@ RESET_TABLE_PATTERN: re.Pattern[str] = re.compile(
 )
 MANIFEST_URL_HOST: str = "d37ci6vzurychx.cloudfront.net"
 MANIFEST_URL_PATH_PREFIX: str = "/trip-data/"
+MODEL_URI_PATTERN: re.Pattern[str] = re.compile(
+    r"^models:/[A-Za-z0-9_][A-Za-z0-9_.-]*"
+    r"(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*|@[A-Za-z0-9_][A-Za-z0-9_.-]*)$"
+)
 
 __all__: list[str] = [
     "IDENTIFIER_PATTERN",
     "MANIFEST_URL_HOST",
     "MANIFEST_URL_PATH_PREFIX",
+    "MODEL_URI_PATTERN",
     "PATH_COMPONENT_PATTERN",
     "RESET_TABLE_PATTERN",
     "SLICE_LABEL_PATTERN",
@@ -46,8 +55,11 @@ __all__: list[str] = [
     "VALID_SERVICES",
     "validate_gold_config",
     "validate_identifier",
+    "validate_interval_method",
     "validate_manifest_url",
+    "validate_model_uri",
     "validate_path_component",
+    "validate_reconciliation",
     "validate_relative_path",
     "validate_reset_table",
     "validate_service",
@@ -128,6 +140,79 @@ def validate_service(value: str) -> str:
     text: str = str(value).strip().lower()
     if text not in VALID_SERVICES:
         raise ValueError(f"invalid service: {value!r}")
+    return text
+
+
+def validate_reconciliation(value: str) -> str:
+    """Validate a reconciliation method against the configured allowlist.
+
+    Args:
+        value: Candidate reconciliation method.
+
+    Returns:
+        The trimmed reconciliation method.
+
+    Raises:
+        ValueError: If the method is not one of the configured allowlist.
+    """
+    text: str = str(value).strip()
+    if text not in VALID_RECONCILIATIONS:
+        raise ValueError(
+            f"invalid reconciliation method: {value!r}; expected one of {VALID_RECONCILIATIONS}"
+        )
+    return text
+
+
+def validate_interval_method(value: str) -> str:
+    """Validate an interval method against the configured allowlist.
+
+    Args:
+        value: Candidate interval method.
+
+    Returns:
+        The trimmed interval method.
+
+    Raises:
+        ValueError: If the method is not one of the configured allowlist.
+    """
+    text: str = str(value).strip()
+    if text not in VALID_INTERVAL_METHODS:
+        raise ValueError(
+            f"invalid interval method: {value!r}; expected one of {VALID_INTERVAL_METHODS}"
+        )
+    return text
+
+
+def validate_model_uri(value: str, *, registered_model: str | None = None) -> str:
+    """Validate an MLflow model URI against the expected registry pattern.
+
+    Accepted URIs reference a registered model as
+    ``models:/<registered>/<version-or-stage>`` or
+    ``models:/<registered>@<alias>``.
+
+    Args:
+        value: Candidate model URI.
+        registered_model: Optional expected registered model name.
+
+    Returns:
+        The trimmed model URI.
+
+    Raises:
+        ValueError: If the URI is malformed or names a different registered
+            model than expected.
+    """
+    text: str = str(value).strip()
+    if not MODEL_URI_PATTERN.fullmatch(text):
+        raise ValueError(
+            f"invalid model uri: {value!r}; expected models:/<registered>/<version-or-stage>"
+        )
+    if registered_model is not None:
+        expected: str = str(registered_model).strip()
+        name: str = text[len("models:/") :].replace("@", "/", 1).split("/", 1)[0]
+        if not expected or name != expected:
+            raise ValueError(
+                f"invalid model uri: {value!r}; expected registered model {expected!r}"
+            )
     return text
 
 
