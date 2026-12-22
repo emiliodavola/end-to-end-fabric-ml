@@ -1242,7 +1242,10 @@ rebuilds remains a documented follow-up.
   full history with `gitleaks-action` (pinned by commit SHA). A finding fails the check.
 - **pip-audit** — dependency vulnerability audit: `uv run pip-audit` (project environment) and
   `uv run pip-audit -r conf/forecast-requirements.lock --disable-pip --no-deps` (Fabric runtime
-  lock). Both run in CI.
+  lock). Both run in CI. Two advisories have no patched release yet: Pillow 13.0.0
+  (`CVE-2026-137940`, app/forecast transitive via Streamlit/Matplotlib) and LightGBM 4.7.0
+  (`CVE-2026-92786`, forecast lock only); CI ignores exactly those two IDs until upstream releases
+  a fix, and Dependabot alerts track the patched versions so the ignores can be removed.
 - **Dependabot** — monthly `uv`, `github-actions` and `docker` updates in `.github/dependabot.yml`.
   The Docker ecosystem ignores Python minor/major bumps (only 3.12 patch/digest updates), and `uv`
   ignores the pinned forecast-mirror packages (`hierarchicalforecast`, `mlforecast`, `numpy`,
