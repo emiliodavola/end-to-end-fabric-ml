@@ -108,7 +108,7 @@ Objective: fix all 50 open GitHub `bug` issues (#199–#267) with one bounded su
 | T47 | S47 | #262 | delegated (gentle-ai-worker) | done | commit `aa8878b`; deploy rejects unexpected `*.ipynb`/temp files under item folders before publish; 46 focused passed; Risk: item 3 |
 | T48 | S48 | #264 | delegated (gentle-ai-worker) | done | commit `16d5855`; pre-commit Ruff pin aligned to locked v0.17.7 with parity test; 7 focused passed; Risk: item 3 |
 | T49 | S49 | #267 | delegated (gentle-ai-worker) | done | commit `a8f7624`; snapshot regenerated with authenticated `fab` (no runtime drift), `--check` validates provenance/hash/doc parity; 21 focused passed; docs in commit; Risk: item 3 |
-| T50 | S50 | #234 | delegated (gentle-ai-worker) | pending | |
+| T50 | S50 | #234 | delegated (gentle-ai-worker) | done | commit `a061c7c`; summary-derived reconciliation/interval_method/model_uri validated, all table args `validate_table_name`, SQL literals escaped; 91 focused passed; Risk: item 3 |
 
 ## Log
 
@@ -171,3 +171,5 @@ L22 (2026-12-21): Wave 10 specs S46-S49 added (issues #212, #262, #264, #267); d
 L23 (2026-12-21): Wave 10 committed per issue: `087d14c` (#212), `aa8878b` (#262), `16d5855` (#264), `a8f7624` (#267). Parent verification: `uv run pytest -q` 972 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green; scratch paths from #212/#262 removed. #267 regenerated `conf/fabric-versions.json` and `docs/fabric-versions.md` with an authenticated `fab` session (`generated_at` 2026-12-21T22:10:34.779676+00:00, no runtime drift).
 
 L24 (2026-12-21): Wave 11 spec S50 added (issue #234); delegated to one `gentle-ai-worker` subagent. Native assess `b9d67cb..HEAD`: risk `medium`, `review_due: false`, `review_due_reason: under_budget`.
+
+L25 (2026-12-21): Wave 11 committed: `a061c7c` (#234). Parent verification: `uv run pytest -q` 983 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green. All 50 open `bug` issues (#199-#267) implemented, one subagent per issue, max 5 concurrent, on `fix/bug-sweep-wave-1`. Delivery (push/PR) remains a human decision.
