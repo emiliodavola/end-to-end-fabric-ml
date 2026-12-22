@@ -103,10 +103,10 @@ Objective: fix all 50 open GitHub `bug` issues (#199–#267) with one bounded su
 | T43 | S43 | #242 | delegated (gentle-ai-worker) | done | commit `0c26a01`; `load_actuals` derives `total` only from hours with all expected channels; 22 focused passed; Risk: item 3 |
 | T44 | S44 | #247 | delegated (gentle-ai-worker) | done | commit `3385c2b`; all-series legend flags derived from non-null rendered values; 46 focused passed; Risk: none |
 | T45 | S45 | #261 | delegated (gentle-ai-worker) | done | commit `3d381f8`; lazy profile loading, dead globals removed, per-profile duplicate item keys, `--help` works with malformed profiles; 20 focused passed; Risk: item 3 |
-| T46 | S46 | #212 | delegated (gentle-ai-worker) | pending | |
-| T47 | S47 | #262 | delegated (gentle-ai-worker) | pending | |
-| T48 | S48 | #264 | delegated (gentle-ai-worker) | pending | |
-| T49 | S49 | #267 | delegated (gentle-ai-worker) | pending | |
+| T46 | S46 | #212 | delegated (gentle-ai-worker) | done | commit `087d14c`; reissue deletes all reconciled methods for the origin, evaluation/monitoring filter to active reconciliation; 88 focused passed; Risk: item 1 + item 3 |
+| T47 | S47 | #262 | delegated (gentle-ai-worker) | done | commit `aa8878b`; deploy rejects unexpected `*.ipynb`/temp files under item folders before publish; 46 focused passed; Risk: item 3 |
+| T48 | S48 | #264 | delegated (gentle-ai-worker) | done | commit `16d5855`; pre-commit Ruff pin aligned to locked v0.17.7 with parity test; 7 focused passed; Risk: item 3 |
+| T49 | S49 | #267 | delegated (gentle-ai-worker) | done | commit `a8f7624`; snapshot regenerated with authenticated `fab` (no runtime drift), `--check` validates provenance/hash/doc parity; 21 focused passed; docs in commit; Risk: item 3 |
 
 ## Log
 
@@ -165,3 +165,5 @@ L20 (2026-12-21): Wave 9 committed per issue: `d50b82a` (#206), `b9d67cb` (#241)
 L21 (2026-12-21): Native assess `b86a60f..HEAD` became `high` (`shell_source` on `.github/workflows/deploy-render.yml` from #241). The accumulated candidate exceeded the review budget, so the review was scoped to commit `b9d67cb` (#241) in a temporary worktree (`review-241`, removed). User chose "Skip this time" (`declined_this_candidate`); no review record created and future reviews remain enabled.
 
 L22 (2026-12-21): Wave 10 specs S46-S49 added (issues #212, #262, #264, #267); delegated to four `gentle-ai-worker` subagents on disjoint surfaces. #267 snapshot regeneration requires an authenticated `fab` session; if unavailable the worker must fix drift checking/tests and report the exact blocker instead of fabricating a timestamp.
+
+L23 (2026-12-21): Wave 10 committed per issue: `087d14c` (#212), `aa8878b` (#262), `16d5855` (#264), `a8f7624` (#267). Parent verification: `uv run pytest -q` 972 passed; ruff check, ruff format --check, check_conventions.py, mypy scripts src tests green; scratch paths from #212/#262 removed. #267 regenerated `conf/fabric-versions.json` and `docs/fabric-versions.md` with an authenticated `fab` session (`generated_at` 2026-12-21T22:10:34.779676+00:00, no runtime drift).
